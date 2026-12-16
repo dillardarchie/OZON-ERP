@@ -343,18 +343,29 @@ def recheck_batch(session: Session, ids: Iterable[int],
 # ---------------------------------------------------------------- 一键自动优化
 
 #: 缺口动作 → 既有批量优化的开关（只映射可自动执行的动作）。
+#: 标题改写（rewrite_title / variant_fill）不在自动集合内：改标题必须人工显式授权。
 ACTION_FLAGS: dict[str, tuple[str, ...]] = {
     "add_images": ("optimizeImages", "completeImageSet"),
     "add_video": ("generateVideo",),
     "extend_description": ("optimizeDescription",),
     "add_rich_content": ("optimizeRichContent",),
     "fill_attributes": ("optimizeAttributes",),
-    "rewrite_title": ("optimizeTitle",),
 }
+
+#: 自动路径绝不选择的动作类型（含内部别名映射后的 rewrite_title）。
+AUTO_EXCLUDED_ACTIONS: frozenset[str] = frozenset({"rewrite_title"})
+
+
+class AutoOptimizeBlocked(ValueError):
+    """自动优化真实执行前置条件未就绪；携带可读 checks 供路由返回 409。"""
+
+    def __init__(self, message: str, checks: list[dict[str, Any]]):
+        super().__init__(message)
+        self.checks = checks
 
 
 def _auto_gaps(card: dict[str, Any], modules: set[str] | None = None) -> list[dict[str, Any]]:
-    """可自动执行的缺口：``auto`` 为真、未被 blocked、有增益。"""
+    """可自动执行的缺口：``auto`` 为真、未被 blocked、有增益、不属于需授权动作。"""
     rows: list[dict[str, Any]] = []
     for gap in card.get("gaps") or []:
         if not gap.get("auto") or gap.get("blocked"):
@@ -363,7 +374,10 @@ def _auto_gaps(card: dict[str, Any], modules: set[str] | None = None) -> list[di
             continue
         if modules and str(gap.get("module") or "") not in modules:
             continue
-        if _action_kind(gap) not in ACTION_FLAGS:
+        kind = _action_kind(gap)
+        if kind in AUTO_EXCLUDED_ACTIONS or kind not in ACTION_FLAGS:
+            continue
+        if not contract.is_auto_action((gap.get("action") or {}).get("type")):
             continue
         rows.append(gap)
     return rows
@@ -376,12 +390,14 @@ def _action_kind(gap: dict[str, Any]) -> str:
 
 
 def flags_for(cards: Iterable[dict[str, Any]], modules: Iterable[str] | None = None) -> dict[str, Any]:
-    """评分卡上的自动缺口 → 批量优化 ``flags``（多个缺口的开关取并集）。"""
+    """评分卡上的自动缺口 → 批量优化 ``flags``（多个缺口的开关取并集，排除改标题）。"""
     wanted = {str(key) for key in (modules or []) if str(key).strip()}
     flags: dict[str, Any] = {}
     for card in cards:
         for gap in _auto_gaps(card, wanted or None):
             for flag in ACTION_FLAGS.get(_action_kind(gap), ()):
+                if flag == "optimizeTitle":
+                    continue
                 flags[flag] = True
     return flags
 
@@ -425,7 +441,8 @@ def auto_optimize(session: Session, ids: Iterable[Any] | None = None,
         chosen = _auto_gaps(card, wanted or None)
         item_flags = flags_for([card], wanted)
         if item_flags:
-            per_item_flags[item_id] = item_flags
+            # 完整逐商品快照：后端独立归一化，禁止稀疏 true 与组级并集合并导致串项。
+            per_item_flags[item_id] = optimizer_service.normalize_flags(item_flags)
         gain = round(sum(float(gap.get("deltaPoints") or 0.0) for gap in chosen), 1)
         expected += gain
         rows.append({
@@ -460,17 +477,28 @@ def auto_optimize(session: Session, ids: Iterable[Any] | None = None,
     if not runnable:
         payload["reason"] = "选中商品都已达标或暂无可自动执行的缺口。"
         return payload
+
+    from .. import router as co_router
+
+    checks, readiness = co_router._readiness_checks(session, runnable, flags, item_flags=per_item_flags)
+    payload["readiness"] = {"ready": readiness.get("ready"), "checks": checks}
+    payload["ready"] = bool(readiness.get("ready"))
     if dry_run:
         payload["reason"] = "dryRun：只返回将要执行的动作。"
         return payload
+    if not readiness.get("ready"):
+        blocking = [check for check in checks if check.get("required") and not check.get("ok")]
+        detail = "；".join(f"{check.get('label')}（{check.get('message')}）" for check in blocking) or "前置条件未就绪"
+        raise AutoOptimizeBlocked(f"优化前置条件未就绪：{detail}", checks)
 
     from sqlalchemy.orm import sessionmaker
 
     from ....core.database import engine
     from .. import batch
 
-    group = batch.start_batch(sessionmaker(bind=engine(), expire_on_commit=False), runnable, flags,
-                              item_flags=per_item_flags)
+    bind = session.get_bind() if hasattr(session, "get_bind") else None
+    factory = sessionmaker(bind=bind or engine(), expire_on_commit=False)
+    group = batch.start_batch(factory, runnable, flags, item_flags=per_item_flags)
     payload.update({"started": True, "groupId": group.get("groupId"), "total": group.get("total")})
     payload["recheck"] = {"endpoint": "/api/content-optimizer/recheck", "ids": [row["id"] for row in rows]}
     return payload

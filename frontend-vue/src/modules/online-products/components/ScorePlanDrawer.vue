@@ -17,17 +17,18 @@ import { RefreshCw, XCircle } from 'lucide-vue-next'
 import { toast } from '@/shared/toast'
 
 import {
-  actionTypesToFlags,
   fetchPlan,
   recheckScores,
+  SCORE_REQUEST_CHUNK_SIZE,
 } from '../api/contentOptimizer'
 import { useScoreOptimizeFlow } from '../composables/useScoreOptimizeFlow'
+import { buildPlanExecutionPayload } from '../utils/planExecution'
 import type {
-  BatchProgress,
   GapActionType,
   RecheckResponse,
   ScoreAction,
   ScoreModuleKey,
+  ScorePlanItem,
   ScorePlanResponse,
 } from '../types'
 import { deltaClass, formatPoints, moduleName, num } from '../utils/scoreFormat'
@@ -88,6 +89,8 @@ const GROUP_ORDER: GroupKey[] = ['media', 'text', 'other_attributes', 'misc']
 const loading = ref(false)
 const executing = ref(false)
 const errorText = ref('')
+const chunkErrors = ref<string[]>([])
+const confirmCancel = ref(false)
 const planData = ref<ScorePlanResponse | null>(null)
 const selected = ref<Set<string>>(new Set())
 const recheck = ref<RecheckResponse | null>(null)
@@ -191,18 +194,53 @@ function toggleAll(value: unknown) {
 }
 
 async function load() {
-  flow.stopPolling()
+  flow.reset()
   planData.value = null
   recheck.value = null
   selected.value = new Set()
   errorText.value = ''
+  chunkErrors.value = []
+  confirmCancel.value = false
   if (!props.ids.length) {
     errorText.value = '请先选择商品，再生成提拉计划'
     return
   }
   loading.value = true
   try {
-    const plan = await fetchPlan({ ids: props.ids })
+    const ids = [...new Set(props.ids)]
+    const chunks: number[][] = []
+    for (let i = 0; i < ids.length; i += SCORE_REQUEST_CHUNK_SIZE) chunks.push(ids.slice(i, i + SCORE_REQUEST_CHUNK_SIZE))
+    const merged: ScorePlanItem[] = []
+    let expectedGainTotal = 0
+    const byModule: Partial<Record<ScoreModuleKey, number>> = {}
+    const errors: string[] = []
+    for (let index = 0; index < chunks.length; index += 1) {
+      const chunk = chunks[index]
+      try {
+        const plan = await fetchPlan({ ids: chunk })
+        merged.push(...(plan.items ?? []))
+        expectedGainTotal += num(plan.expectedGainTotal)
+        for (const [key, value] of Object.entries(plan.byModule ?? {})) {
+          const moduleKey = key as ScoreModuleKey
+          byModule[moduleKey] = num(byModule[moduleKey]) + num(value)
+        }
+        if (Array.isArray(plan.errors)) {
+          for (const entry of plan.errors) {
+            const message = typeof entry === 'string' ? entry : JSON.stringify(entry)
+            errors.push(chunks.length > 1 ? `第 ${index + 1}/${chunks.length} 批：${message}` : message)
+          }
+        }
+      } catch (error) {
+        const message = (error as Error)?.message || '计划请求失败'
+        errors.push(chunks.length > 1 ? `第 ${index + 1}/${chunks.length} 批计划失败：${message}` : message)
+      }
+    }
+    chunkErrors.value = errors
+    const plan: ScorePlanResponse = {
+      items: merged,
+      expectedGainTotal: Math.round(expectedGainTotal * 10) / 10,
+      byModule,
+    }
     planData.value = plan
     const preselected = new Set<string>()
     plan.items.forEach((item) => {
@@ -211,7 +249,9 @@ async function load() {
       })
     })
     selected.value = preselected
-    if (!plan.items.length) {
+    if (!plan.items.length && errors.length) {
+      errorText.value = '计划生成失败：' + errors.join('；')
+    } else if (!plan.items.length) {
       errorText.value = '当前商品没有可执行的提拉动作（评分条件已满足，或缺口只能人工处理）'
     }
   } catch (error) {
@@ -228,43 +268,73 @@ async function execute() {
     toast('请至少勾选一项动作', 'info')
     return
   }
-  const ids = [...new Set(rows.map((row) => row.id))]
-  const types = [...new Set(rows.map((row) => row.action.type))]
-  const flags = actionTypesToFlags(types)
+  // 逐商品汇总选中动作：A 只选视频、B 只选属性时各自只收到自己的 flags；
+  // sync_rating 只进入复评集合，不混入带动作 items。
+  const payload = buildPlanExecutionPayload(
+    rows.map((row) => ({ id: row.id, actionType: row.action.type })),
+  )
+  const recheckIds = payload.recheckIds
+  const batchItems = payload.batchItems
+  const batchIds = payload.batchIds
   executing.value = true
   errorText.value = ''
   recheck.value = null
+  confirmCancel.value = false
   const startedAt = Date.now()
   try {
     let failed = 0
-    if (Object.keys(flags).length > 0) {
-      // 执行路径统一走 useScoreOptimizeFlow（v2 M5）：分批建组 + 统一轮询 + 活跃任务键共写。
-      // onFinish 里只记录失败数，不提前复评；复评在 start() 返回（已轮询到终态或首轮）后统一执行。
-      let finishProgresses: BatchProgress[] = []
+    let effectiveRecheckIds = recheckIds
+    let partialMessage = ''
+    let pendingConfirmation = false
+    if (batchItems.length) {
       const started = await flow.start(
-        { ids, flags },
-        { onFinish: (progresses) => { finishProgresses = progresses } },
+        { ids: batchIds, flags: payload.flags, items: batchItems },
+        { source: 'plan' },
       )
       if (!started) throw new Error('启动失败：没有可提交的商品')
-      toast(`已启动评分优化：${started.total} 个商品`, 'success')
-      // 等待全部批次终态（分批串行建组后统一轮询已在 composable 内完成，这里等终态回调）
-      if (flow.isRunning.value) {
-        await new Promise<void>((resolve) => {
-          const check = () => {
-            if (finishProgresses.length || !flow.isRunning.value) resolve()
-            else window.setTimeout(check, 500)
-          }
-          check()
-        })
+      if (started.partialError) partialMessage = started.partialError
+      if (!started.groupIds.length) {
+        throw new Error(started.partialError || '提交结果未知，请到任务进度/优化历史核对')
       }
-      failed = (finishProgresses.length ? finishProgresses : flow.progressList.value)
-        .reduce((sum, item) => sum + num(item.failed), 0)
+      const waited = await flow.waitForTerminal(started.taskId, 30 * 60 * 1000)
+      if (!waited.terminal) {
+        throw new Error('任务仍在执行或等待平台确认，未完成复评；请在任务进度中查看，勿重复提交')
+      }
+      const current = waited.task
+      if (current?.unknown) {
+        throw new Error(current.error || '提交结果未知，请到任务进度/优化历史核对')
+      }
+      const createdIds = new Set((current?.groups ?? []).flatMap((group) => group.ids))
+      if (current?.incomplete && createdIds.size) {
+        effectiveRecheckIds = recheckIds.filter((id) => createdIds.has(id))
+      }
+      failed = current?.terminalSummary?.failed ?? 0
+      pendingConfirmation = current?.status === 'pending_confirmation'
+        || (current?.terminalSummary?.pendingSubmission ?? 0) > 0
+      if (partialMessage) errorText.value = partialMessage
       if (failed > 0) toast(`${failed} 个商品执行失败，其余已进入复评`, 'warning')
     }
 
-    const result = await recheckScores(ids)
+    const result = await recheckScores(effectiveRecheckIds)
     recheck.value = result
     emit('rechecked', result)
+    const chunkErrors = result.errors ?? []
+    if (chunkErrors.length) {
+      const message = '复评部分失败：' + chunkErrors.join('；')
+      errorText.value = errorText.value ? `${errorText.value}；${message}` : message
+      toast('复评未全部完成，请在任务/优化历史复查后再确认结果', 'error')
+      return
+    }
+    if (partialMessage) {
+      toast('部分任务已提交，未创建分组未执行；请在任务进度中查看', 'warning')
+      return
+    }
+    if (pendingConfirmation) {
+      const message = '任务本地处理结束，部分商品待平台确认；已触发复评，但官方分可能尚未更新，请在任务进度/优化历史复查。'
+      errorText.value = errorText.value ? `${errorText.value}；${message}` : message
+      toast(message, 'warning')
+      return
+    }
     const delta = result.items.reduce((sum, item) => sum + num(item.delta), 0)
     const seconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000))
     toast(
@@ -276,11 +346,12 @@ async function execute() {
     toast(errorText.value, 'error')
   } finally {
     executing.value = false
-    flow.stopPolling()
   }
 }
 
 async function cancel() {
+  if (flow.cancelling.value) return
+  confirmCancel.value = false
   await flow.cancel()
 }
 
@@ -316,6 +387,13 @@ watch(
         show-icon
         class="plan-alert"
       />
+      <el-alert
+        v-if="chunkErrors.length && planData && planData.items.length"
+        :title="`部分批次计划读取失败：${chunkErrors.join('；')}`"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
 
       <div v-if="planData" class="plan-kpis">
         <div class="kpi">
@@ -339,7 +417,7 @@ watch(
       <template v-else-if="groups.length">
         <div class="plan-tools">
           <el-checkbox :model-value="allSelected" @change="toggleAll">全选可自动执行的动作</el-checkbox>
-          <span class="tools-hint">「重新同步官方评级」不写商品，执行结束后统一复评</span>
+          <span class="tools-hint">逐商品按所选动作提交；「重新同步官方评级」不写商品，只进入复评</span>
         </div>
 
         <section v-for="group in groups" :key="group.key" class="plan-group">
@@ -375,10 +453,17 @@ watch(
           </span>
         </div>
         <el-progress :percentage="progressPercent" :status="progressStatus || undefined" />
-        <el-button v-if="executing && flow.activeGroupIds.value.length" size="small" text type="danger" @click="cancel">
-          <XCircle :size="13" />
-          取消剩余商品
-        </el-button>
+        <div v-if="executing && flow.activeGroupIds.value.length" class="cancel-row">
+          <el-button v-if="!confirmCancel" size="small" text type="danger" @click="confirmCancel = true">
+            <XCircle :size="13" />
+            取消剩余商品
+          </el-button>
+          <template v-else>
+            <span class="tools-hint">确认取消？当前商品完成后停止</span>
+            <el-button size="small" text type="danger" :loading="flow.cancelling.value" @click="cancel">确认取消</el-button>
+            <el-button size="small" text @click="confirmCancel = false">不取消</el-button>
+          </template>
+        </div>
       </section>
 
       <section v-if="recheck" class="plan-recheck">
@@ -478,6 +563,7 @@ watch(
   white-space: nowrap;
 }
 .row-delta { font-size: 13px; font-weight: 600; color: #67c23a; font-variant-numeric: tabular-nums; }
+.cancel-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .plan-progress {
   display: flex;
   flex-direction: column;

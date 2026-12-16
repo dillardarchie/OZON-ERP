@@ -29,36 +29,70 @@ _STAGE = {
 }
 
 
+class BatchDispatchError(RuntimeError):
+    """任务组已落库，但后台线程未能启动；携带 groupId 供调用方保留跟踪。"""
+
+    def __init__(self, group_id: str, message: str):
+        super().__init__(message)
+        self.group_id = group_id
+
+
+def _item_flags_for_snapshot(item_id: int, *, flags: dict[str, Any],
+                             item_flags: dict[int, dict[str, Any]] | None) -> dict[str, Any]:
+    """单件开关独立归一化；绝不把组级动作并集或其他商品的动作合并进来。"""
+    if item_flags is None:
+        return service.normalize_flags(flags)
+    shared = service.shared_flags(flags)
+    override = item_flags.get(int(item_id))
+    if override is None:
+        return service.normalize_flags(shared)
+    return service.normalize_flags({**shared, **override})
+
+
 def start_batch(factory: sessionmaker, items: list[dict[str, Any]], flags: dict[str, Any],
                 item_flags: dict[int, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Persist task and item snapshots before dispatching the worker thread.
 
-    ``item_flags`` 允许逐商品覆盖开关：批量勾选时每个商品的评分缺口不同，
-    共用一份并集会让无关动作也跑（白烧 AI 调用、把能跑完的商品拖成超时）。
+    ``item_flags`` 为逐商品完整开关映射：每个商品独立归一化并原样写入
+    ``ContentOptimizeItem.flags``，执行时只读该快照；组级 ``flags`` 只保留共享策略。
     """
     group_id = uuid.uuid4().hex
-    normalized = service.normalize_flags(flags)
-    overrides = item_flags or {}
-
-    def _item_flags(item: dict[str, Any]) -> dict[str, Any]:
-        extra = overrides.get(int(item["id"])) or {}
-        return service.normalize_flags({**normalized, **extra}) if extra else normalized
+    normalized_shared = service.shared_flags(flags)
 
     with factory() as db:
         group = ContentOptimizeGroup(id=group_id, status="running", total=len(items),
-                                     flags=json.dumps(normalized, ensure_ascii=False), started_at=datetime.now())
+                                     flags=json.dumps(normalized_shared, ensure_ascii=False),
+                                     started_at=datetime.now())
         db.add(group)
         db.add_all(ContentOptimizeItem(
             group_id=group_id, product_id=int(item["id"]), sku=str(item.get("sku") or ""),
             title=str(item.get("title") or ""), image=str(item.get("image") or ""), status="pending",
             offer_id=str(item.get("ozonOfferId") or ""),
-            flags=json.dumps(_item_flags(item), ensure_ascii=False),
+            flags=json.dumps(_item_flags_for_snapshot(int(item["id"]), flags=flags, item_flags=item_flags),
+                             ensure_ascii=False),
             previously_optimized=service.has_successful_history(db, str(item.get("sku") or ""), item.get("storeId")),
         ) for item in items)
         db.commit()
-    thread = threading.Thread(target=_run_group, args=(group_id, factory, normalized),
+    thread = threading.Thread(target=_run_group, args=(group_id, factory, normalized_shared),
                               daemon=True, name=f"content-optimize-{group_id[:12]}")
-    thread.start()
+    try:
+        thread.start()
+    except Exception as exc:
+        message = f"后台任务线程启动失败：{type(exc).__name__}: {exc}"
+        with factory() as db:
+            group = db.get(ContentOptimizeGroup, group_id)
+            if group:
+                group.status = "failed"
+                group.error = message
+                group.finished_at = datetime.now()
+                for entry in db.query(ContentOptimizeItem).filter_by(group_id=group_id).all():
+                    if entry.status in ("pending", "running"):
+                        entry.status = "failed"
+                        entry.note = message
+                        entry.stage = "finished"
+                _refresh_counts(db, group)
+                db.commit()
+        raise BatchDispatchError(group_id, message) from exc
     return {"groupId": group_id, "total": len(items)}
 
 
@@ -100,16 +134,15 @@ def _run_group(group_id: str, factory: sessionmaker, flags: dict[str, Any]) -> N
             entry.note = _STAGE[entry.stage][1]
             db.commit()
             product_id = entry.product_id
-            effective_flags = flags
             try:
                 stored = json.loads(entry.flags or "{}")
             except ValueError:
                 stored = {}
             if stored:
-                # 逐商品快照优先：只沿用合法开关，避免历史脏键污染 optimize_one。
-                effective_flags = {**flags, **{k: bool(v) for k, v in stored.items() if k in service.VALID_FLAGS}}
-                if stored.get("retouchTemplateId") and effective_flags.get("optimizeImages"):
-                    effective_flags["retouchTemplateId"] = stored["retouchTemplateId"]
+                # 逐商品快照为准，独立归一化（含套图/补图模板保留），不叠加其他商品的动作。
+                effective_flags = service.normalize_flags(stored)
+            else:
+                effective_flags = service.normalize_flags(flags)
 
         result: dict[str, Any]
         try:
@@ -178,13 +211,28 @@ def progress(group_id: str, db: Session) -> dict[str, Any] | None:
     status = group.status
     if status in {"finished", "finished_pending"}:
         status = "finished_pending" if counts.get("pending_submission") else "finished"
+    terminal_count = sum(counts.get(key, 0) for key in
+                         ("done", "skipped", "failed", "partial", "cancelled", "interrupted"))
+    awaiting_confirmation = bool(counts.get("pending_submission"))
+    if status == "finished_pending":
+        phase = "pending_confirmation"
+    elif status in {"finished", "cancelled", "interrupted", "failed"}:
+        phase = "finished"
+    else:
+        phase = "processing"
     return {
-        "groupId": group.id, "status": status, "total": group.total,
+        "groupId": group.id, "status": status, "phase": phase, "total": group.total,
         "previouslyOptimized": sum(row.previously_optimized for row in entries),
-        "percent": sum(100 if row["status"] in _TERMINAL else _STAGE.get(row["stage"], (0, ""))[0]
-                       for row in items) // len(items) if items else 0,
+        "percent": sum(
+            (75 if row["status"] == "pending_submission" else
+             100 if row["status"] in _TERMINAL else _STAGE.get(row["stage"], (0, ""))[0])
+            for row in items
+        ) // len(items) if items else 0,
+        "settled": terminal_count,
+        "awaitingConfirmation": awaiting_confirmation,
         "done": counts.get("done", 0), "running": counts.get("running", 0), "skipped": counts.get("skipped", 0),
         "failed": counts.get("failed", 0), "partial": counts.get("partial", 0), "cancelled": counts.get("cancelled", 0),
+        "interrupted": counts.get("interrupted", 0),
         "pending_submission": counts.get("pending_submission", 0),
         "createdAt": group.created_at.strftime("%Y-%m-%d %H:%M:%S") if group.created_at else "",
         "finishedAt": group.finished_at.strftime("%Y-%m-%d %H:%M:%S") if group.finished_at else "",

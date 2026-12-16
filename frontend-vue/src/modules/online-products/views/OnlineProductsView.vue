@@ -22,6 +22,16 @@ import MaterialsAutofillDialog from '../components/MaterialsAutofillDialog.vue'
 import ContentRatingDialog from '../components/ContentRatingDialog.vue'
 import PriceDetailDialog from '../components/PriceDetailDialog.vue'
 import ProductOptimizationStatus, { type ListingOptimizationStatus } from '../components/ProductOptimizationStatus.vue'
+import { writeSelectionHandoff } from '../composables/useScoreOptimizeFlow'
+import {
+  buildScopeSnapshot,
+  getTask,
+  isActiveTaskStatus,
+  listTasks,
+  loadTaskRegistry,
+  removeTask,
+} from '../composables/scoreTaskStore'
+import type { OptimizeScopeItem } from '../types'
 
 interface WarehouseItem {
   warehouseId: string
@@ -64,6 +74,7 @@ interface OnlineItem {
   stocks?: WarehouseItem[] | null
   category: string
   store: string
+  storeId?: string | number
   publisher: string
   time: string
   note: string
@@ -112,7 +123,6 @@ const groups = ref<string[]>([])
 const stores = ref<string[]>([])
 let requestId = 0
 
-const allSelected = computed(() => rows.value.length > 0 && rows.value.every(r => selected.value.has(r.id)))
 /** 页签计数（v2 M8 契约）：优先 WS3 的 count-by-filter 口径；未就绪时兼容旧 /stats（全量分组）；
  *  「全部」在无其他筛选时取全量总数，有筛选时取当前 total，避免搜索无结果时页签与列表矛盾。 */
 const filteredCounts = ref<{ stats: Record<string, number>; total: number; filteredTotal?: number } | null>(null)
@@ -237,6 +247,7 @@ function inRatingRange(row: OnlineItem, value: string) {
 function onAdvancedRatingChange() {
   // 后端 rating 字段是文本精确匹配（OnlineProduct.rating 文本），不支持区间；
   // 此处仅本地按区间过滤当前页，避免把 low/mid/high 发给后端造成零结果。WS3 补区间字段后改服务端过滤。
+  clearSelectionWithNotice('切换评分筛选')
   load()
 }
 const sortedRows = computed<OnlineItem[]>(() => {
@@ -251,6 +262,27 @@ const sortedRows = computed<OnlineItem[]>(() => {
     return 0
   })
 })
+/** 可见行全选：只基于 sortedRows（当前筛选/排序后可见行），不包含隐藏行。 */
+const allSelected = computed(() => sortedRows.value.length > 0 && sortedRows.value.every((row) => selected.value.has(row.id)))
+const indeterminate = computed(() => {
+  const hasSelected = sortedRows.value.some((row) => selected.value.has(row.id))
+  return hasSelected && !allSelected.value
+})
+const selectedVisibleRows = computed(() => sortedRows.value.filter((row) => selected.value.has(row.id)))
+const selectedStoreSummary = computed(() => {
+  const counts = new Map<string, { store: string; count: number }>()
+  for (const row of selectedVisibleRows.value) {
+    const key = row.storeId != null && String(row.storeId).trim()
+      ? `id:${row.storeId}`
+      : row.store && row.store.trim() ? `name:${row.store}` : 'unknown'
+    const label = row.store?.trim() || (row.storeId != null && String(row.storeId).trim() ? `店铺 ${row.storeId}` : '未知店铺')
+    const found = counts.get(key)
+    if (found) found.count += 1
+    else counts.set(key, { store: label, count: 1 })
+  }
+  return [...counts.values()].map((entry) => `${entry.store} ${entry.count} 件`).join('、')
+})
+
 function sortAriaSort(key: string) {
   if (sort.key !== key) return undefined
   return sort.dir === 'asc' ? 'ascending' : 'descending'
@@ -259,9 +291,17 @@ function sortIndicator(key: string) {
   if (sort.key !== key) return ''
   return sort.dir === 'asc' ? '↑' : '↓'
 }
+function clearSelectionWithNotice(reason: string) {
+  if (selected.value.size > 0) {
+    toast(`${reason}，已清空本页已选 ${selected.value.size} 件商品，请重新选择`, 'info')
+  }
+  selected.value = new Set()
+  batchMenuOpen.value = false
+}
 function toggleSort(key: string) {
   if (sort.key === key) sort.dir = sort.dir === 'asc' ? 'desc' : 'asc'
   else { sort.key = key; sort.dir = 'desc' }
+  clearSelectionWithNotice('切换排序')
   page.value = 1
   void load()
 }
@@ -334,6 +374,7 @@ function goPage(target: number) {
   const max = Math.max(1, Math.ceil(total.value / pageSize.value))
   const next = Math.min(Math.max(1, target), max)
   if (next === page.value) return
+  clearSelectionWithNotice('翻页')
   page.value = next
   resetTableVerticalScroll()
   void load()
@@ -353,6 +394,7 @@ async function loadOptions() {
 }
 function applyStatus(value: string) { activeStatus.value = value; moreStatusOpen.value = false; apply() }
 function apply() {
+  clearSelectionWithNotice('筛选/分页/店铺变化')
   page.value = 1
   resetTableVerticalScroll()
   void load()
@@ -368,7 +410,7 @@ function isFiltered() {
   return !!(filters.keyword || filters.group || filters.store || advanced.rating || activeStatus.value)
 }
 function toggleAll() {
-  selected.value = allSelected.value ? new Set() : new Set(rows.value.map(r => r.id))
+  selected.value = allSelected.value ? new Set() : new Set(sortedRows.value.map((row) => row.id))
 }
 function toggle(id: number) {
   const next = new Set(selected.value)
@@ -867,7 +909,7 @@ function hideRatingHover() {
   }, 200)
 }
 function showRatingHover(item: OnlineItem, ev: MouseEvent | FocusEvent) {
-  if (ratingItem.value || showOptimize.value) return
+  if (ratingItem.value || optimizeVisible.value) return
   const el = ev.currentTarget as HTMLElement | null
   if (!el) return
   keepRatingHover()
@@ -901,9 +943,13 @@ function openPriceDetail(item: OnlineItem) {
 function optimizeFromRating(id: number) {
   closeRatingHover()
   ratingItem.value = null
-  selected.value = new Set([id])
-  retryOptimizeItem.value = null
-  showOptimize.value = true
+  const target = rows.value.find((row) => row.id === id) || sortedRows.value.find((row) => row.id === id)
+  if (!target) {
+    toast('商品不在当前页，请刷新后重试', 'warning')
+    return
+  }
+  // 行内单条入口只作用于目标商品，不覆盖列表原有勾选；关闭弹窗后原勾选保持不变。
+  openSingleOptimize(target, false)
 }
 /** 弹窗里点「修改价格」→ 关掉弹窗并打开改价弹窗 */
 function editPriceFromDetail(id: number) {
@@ -912,65 +958,139 @@ function editPriceFromDetail(id: number) {
   if (target) openPriceStock(target)
 }
 
-// ===== 批量优化评分（bcserp 同款）=====
-const showOptimize = ref(false)
-const retryOptimizeItem = ref<OnlineItem | null>(null)
-const optimizeIds = computed(() => retryOptimizeItem.value ? [retryOptimizeItem.value.id] : [...selected.value])
-const optimizeItems = computed(() => (retryOptimizeItem.value ? [retryOptimizeItem.value] : rows.value.filter(row => selected.value.has(row.id)))
-  .map(row => ({ id: row.id, sku: row.sku, title: row.title, image: row.image, offerId: row.ozonOfferId })))
-const hasOptimizeTask = ref(false)
-function refreshOptimizeTask() {
-  try { hasOptimizeTask.value = Boolean(sessionStorage.getItem('geekozon.content-optimizer.active')) } catch { hasOptimizeTask.value = false }
-}
-refreshOptimizeTask()
-function closeOptimize() {
-  showOptimize.value = false
-  retryOptimizeItem.value = null
-  refreshOptimizeTask()
-  if (hasOptimizeTask.value) void load(true)
-}
-function onOptimizeFinished() {
-  refreshOptimizeTask()
-  void load(true)
-}
-function retryOptimization(row: OnlineItem) {
-  closeRatingHover()
-  retryOptimizeItem.value = row
-  selected.value = new Set([row.id])
-  refreshOptimizeTask()
-  showOptimize.value = true
-}
-/** 批量优化评分：先弹选框让人勾要优化的项目与执行策略，再按勾选提交。 */
-function openOptimize() {
-  refreshOptimizeTask()
-  if (!selected.value.size) {
-    if (hasOptimizeTask.value) { retryOptimizeItem.value = null; showOptimize.value = true; return }
-    toast('请先选择商品', 'info'); return
+// ===== 评分优化弹窗 + 任务注册表入口（原地打开，不再整页跳转）=====
+const optimizeVisible = ref(false)
+const optimizeSession = ref<{
+  key: string
+  ids: number[]
+  items: OptimizeScopeItem[]
+  retry: boolean
+  source: string
+  taskId?: string
+} | null>(null)
+const taskPanelOpen = ref(false)
+
+function rowToScopeItem(row: OnlineItem): OptimizeScopeItem {
+  return {
+    id: row.id,
+    storeId: row.storeId,
+    store: row.store,
+    offerId: row.ozonOfferId,
+    sku: row.sku,
+    title: row.title,
+    image: row.image,
   }
-  retryOptimizeItem.value = null
-  showOptimize.value = true
 }
 
-/** 批次进度全部在 BatchOptimizeDialog 里展示，列表页只标记「有任务在跑」。 */
-const optimizing = computed(() => hasOptimizeTask.value)
-
-/** 工具栏「评分优化」批量入口（v2 M2 冻结契约，WS1 发送端）：
- * ids≤100 走 query；>100 走 sessionStorage handoff（键 geekozon.op.selection，TTL 30min）；
- * 目标页解析任一来源后仅对 ids 执行，不依赖 loadAll；无效 id 由目标页 toast 剔除；query 保留、handoff 消费后清除。
- * 本期只带当前页已选 ids（跨页汇总/全选筛选列 P1 后置）。 */
-function goScoreOptimize() {
-  const ids = [...selected.value]
-  if (!ids.length) { toast('请先勾选商品', 'info'); return }
-  if (ids.length <= 100) {
-    window.location.href = '/content-optimizer?ids=' + ids.join(',')
+function openNewOptimize() {
+  const rowsToUse = selectedVisibleRows.value
+  if (!rowsToUse.length) {
+    toast('请先勾选本页商品', 'info')
     return
   }
-  try {
-    sessionStorage.setItem('geekozon.op.selection', JSON.stringify({
-      source: 'online-products', ids, timestamp: Date.now(), expiresAt: Date.now() + 30 * 60 * 1000,
-    }))
-  } catch { /* sessionStorage 不可用时降级为 query 前 100 条 */ }
-  window.location.href = '/content-optimizer?ids=' + ids.slice(0, 100).join(',')
+  const snapshot = buildScopeSnapshot('list', rowsToUse.map(rowToScopeItem))
+  optimizeSession.value = {
+    key: `new-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    ids: [...snapshot.ids],
+    items: snapshot.items.map((item) => ({ ...item })),
+    retry: false,
+    source: 'list',
+  }
+  optimizeVisible.value = true
+}
+
+function openSingleOptimize(row: OnlineItem, retry: boolean) {
+  const snapshot = buildScopeSnapshot(retry ? 'retry' : 'single', [rowToScopeItem(row)], { retry })
+  optimizeSession.value = {
+    key: `${retry ? 'retry' : 'single'}-${row.id}-${Date.now()}`,
+    ids: [...snapshot.ids],
+    items: snapshot.items.map((item) => ({ ...item })),
+    retry,
+    source: retry ? 'retry' : 'single',
+  }
+  optimizeVisible.value = true
+}
+
+function closeOptimize() {
+  optimizeVisible.value = false
+}
+
+function retryOptimization(row: OnlineItem) {
+  closeRatingHover()
+  openSingleOptimize(row, true)
+}
+
+/** 兼容旧入口命名：列表工具栏主按钮打开原地弹窗（空选提示且不发请求）。 */
+function openBatchOptimize() {
+  openNewOptimize()
+}
+
+function onOptimizeFinished() {
+  // 终态后重载当前页；保留列表原有勾选（load(true) 仅保留当前页仍存在的交集）。
+  void load(true)
+}
+
+const taskList = computed(() => {
+  loadTaskRegistry()
+  return listTasks()
+})
+const activeTaskCount = computed(() => taskList.value.filter((task) => isActiveTaskStatus(task.status)).length)
+const TASK_STATUS_LABELS: Record<string, string> = {
+  starting: '准备中',
+  running: '进行中',
+  partial_failed: '部分建组失败/进行中',
+  unknown: '结果未知/待核对',
+  finished: '已结束',
+  pending_confirmation: '待平台确认',
+  cancelled: '已取消',
+  failed: '启动失败',
+}
+function taskStatusLabel(status: string): string {
+  return TASK_STATUS_LABELS[status] || status
+}
+function viewTask(taskId: string) {
+  const target = getTask(taskId)
+  optimizeSession.value = {
+    key: `view-${taskId}`,
+    ids: target?.ids ? [...target.ids] : [],
+    items: [],
+    retry: false,
+    source: target?.source || 'list',
+    taskId,
+  }
+  optimizeVisible.value = true
+  taskPanelOpen.value = false
+}
+function removeTaskRecord(taskId: string) {
+  const target = getTask(taskId)
+  if (target && isActiveTaskStatus(target.status)) {
+    toast('任务仍在进行中，请等待终态后再清理记录', 'warning')
+    return
+  }
+  removeTask(taskId)
+}
+
+/** 批次进度/任务均在任务注册表与弹窗中展示；列表页只显示进行中任务数量。 */
+const optimizing = computed(() => activeTaskCount.value > 0)
+
+/** 次入口：分析已选 N 件 → 评分优化中心（≤100 条 query，>100 条只走 handoff，不再同时截断放 query）。 */
+function goScoreOptimize() {
+  const rowsToGo = selectedVisibleRows.value
+  if (!rowsToGo.length) {
+    toast('请先勾选本页商品', 'info')
+    return
+  }
+  const ids = rowsToGo.map((row) => row.id)
+  if (ids.length > 100) {
+    const result = writeSelectionHandoff(ids, 'online-products')
+    if (!result.ok) {
+      toast(result.error || '本地存储不可用，无法带入超过 100 件的选择，请减少选择后重试', 'error')
+      return
+    }
+    window.location.href = '/content-optimizer'
+    return
+  }
+  window.location.href = '/content-optimizer?ids=' + ids.join(',')
 }
 
 /** 精简概览统计（v2 M8 overview 可选接口）：未就绪则按现有 stats/total 降级展示（本月新增待 WS3 补）。 */
@@ -1086,7 +1206,7 @@ function toggleMore(row: OnlineItem, ev: MouseEvent) {
   moreMenuPos.y = y
   showMoreMenu.value = row.id
 }
-function closeMoreMenu() { showMoreMenu.value = null; batchMenuOpen.value = false; moreStatusOpen.value = false; showColumnSettings.value = false }
+function closeMoreMenu() { showMoreMenu.value = null; batchMenuOpen.value = false; moreStatusOpen.value = false; showColumnSettings.value = false; taskPanelOpen.value = false }
 /** Esc 关闭「更多」菜单并把焦点回落到触发钮（v2 无障碍最低要求）；同一 handler 亦关闭批量操作/更多状态菜单。 */
 function onMoreKeydown(ev: KeyboardEvent) {
   if (ev.key !== 'Escape') return
@@ -1101,7 +1221,7 @@ function onMoreKeydown(ev: KeyboardEvent) {
 function onDocClickForMore(ev: MouseEvent) {
   if (!showMoreMenu.value && !batchMenuOpen.value && !moreStatusOpen.value && !showColumnSettings.value) return
   const target = ev.target as HTMLElement | null
-  if (target && target.closest('.more-menu, .more-btn, .batch-menu, .batch-btn, .more-status, .column-settings')) return
+  if (target && target.closest('.more-menu, .more-btn, .batch-menu, .batch-btn, .more-status, .column-settings, .task-wrap, .task-panel')) return
   closeMoreMenu()
 }
 
@@ -1153,12 +1273,30 @@ onBeforeUnmount(() => {
         <button class="btn primary" :disabled="syncing" title="全量同步店铺商品，耗时数十秒" @click="syncAll">
           <Loader2 v-if="syncing" :size="13" class="spin" /> 同步产品
         </button>
-        <button class="btn optimize" :title="optimizing ? '查看进行中的评分优化任务' : '跳到内容优化中心对已勾选商品做评分优化'"
-          @click="optimizing ? openOptimize() : goScoreOptimize()">
-          <Loader2 v-if="optimizing" :size="13" class="spin" />
-          {{ optimizing ? '查看优化进度' : '评分优化' }}<span v-if="selected.size &amp;&amp; !optimizing" class="sel-badge">{{ selected.size }}</span>
-          <span v-if="optimizing" class="new-tag">进行中</span>
+        <button class="btn optimize" title="勾选本页商品后原地打开评分优化弹窗（不跳页、不调用评分）"
+          @click="openBatchOptimize">
+          评分优化（{{ selected.size }}）<span v-if="selected.size" class="sel-badge">{{ selected.size }}</span>
         </button>
+        <button class="btn" :disabled="!selected.size" :title="selected.size ? '分析已选商品并进入评分优化中心' : '请先勾选本页商品'"
+          @click="goScoreOptimize">
+          分析已选 {{ selected.size }} 件 → 评分优化中心
+        </button>
+        <div class="task-wrap">
+          <button class="btn" :aria-expanded="taskPanelOpen" title="查看进行中任务与历史任务进度（独立于新建评分优化）" @click="taskPanelOpen = !taskPanelOpen">
+            <Loader2 v-if="optimizing" :size="13" class="spin" />
+            进行中任务/查看进度（{{ activeTaskCount }}）
+          </button>
+          <div v-if="taskPanelOpen" class="task-panel column-settings-anchor" @click.stop>
+            <div v-if="!taskList.length" class="task-empty">暂无任务记录</div>
+            <div v-for="task in taskList" :key="task.taskId" class="task-row">
+              <span class="task-id">{{ task.taskId }}</span>
+              <span>{{ task.ids.length }} 件</span>
+              <span class="task-status">{{ taskStatusLabel(task.status) }}</span>
+              <button class="batch-item" @click="viewTask(task.taskId)">查看进度</button>
+              <button class="batch-item danger" @click="removeTaskRecord(task.taskId)">清理记录</button>
+            </div>
+          </div>
+        </div>
         <button class="btn" :disabled="syncing" title="全量同步官方内容评级并回填列表（单行刷新只拉本行）" @click="syncContentScores">
           <Loader2 v-if="syncing" :size="13" class="spin" /> 同步内容评级
         </button>
@@ -1243,7 +1381,7 @@ onBeforeUnmount(() => {
         </colgroup>
         <thead>
           <tr>
-            <th v-if="visibleColumns.select"><input type="checkbox" :checked="allSelected" aria-label="选择本页" @change="toggleAll" /></th>
+            <th v-if="visibleColumns.select"><input type="checkbox" :checked="allSelected" :indeterminate.prop="indeterminate" aria-label="选择本页" @change="toggleAll" /></th>
             <th v-if="visibleColumns.product">产品信息</th>
             <th v-if="visibleColumns.group" class="col-group">分组</th>
             <th v-if="visibleColumns.score" :aria-sort="sortAriaSort('content_score')">
@@ -1451,7 +1589,8 @@ onBeforeUnmount(() => {
 
     <footer class="footer">
       <div class="footer-left">
-        <span>已选 <strong>{{ selected.size }}</strong> 条</span>
+        <span>本页已选 <strong>{{ selected.size }}</strong> 条（本页可见 {{ sortedRows.length }} 件）</span>
+        <span v-if="selected.size" class="scope-hint">店铺：{{ selectedStoreSummary || '未知店铺' }}；范围仅本页可见商品</span>
         <span class="footer-hint">批量操作在顶部「批量操作」菜单中</span>
       </div>
       <div class="footer-right-group">
@@ -1609,12 +1748,16 @@ onBeforeUnmount(() => {
       @finished="load()"
     />
 
-    <!-- 批量优化评分（bcserp 同款） -->
+    <!-- 评分优化弹窗：收起只隐藏（v-show），不销毁控制器/任务；新建/单条/查看进度各自独立 key -->
     <BatchOptimizeDialog
-      v-if="showOptimize"
-      :ids="optimizeIds"
-      :items="optimizeItems"
-      :retry="retryOptimizeItem !== null"
+      v-if="optimizeSession"
+      v-show="optimizeVisible"
+      :key="optimizeSession.key"
+      :ids="optimizeSession.ids"
+      :items="optimizeSession.items"
+      :retry="optimizeSession.retry"
+      :task-id="optimizeSession.taskId"
+      :source="optimizeSession.source"
       @close="closeOptimize"
       @finished="onOptimizeFinished"
     />
@@ -1639,7 +1782,7 @@ onBeforeUnmount(() => {
     <!-- 悬停和点击展示相同的完整内容评级，鼠标可进入面板操作 -->
     <teleport to="body">
       <ContentRatingDialog
-        v-if="hoverItem && !ratingItem && !showOptimize"
+        v-if="hoverItem && !ratingItem && !optimizeVisible"
         :key="hoverItem.id"
         :item="hoverItem"
         presentation="popover"
@@ -1655,6 +1798,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.task-wrap{position:relative}
+.task-panel{position:absolute;top:calc(100% + 6px);left:0;z-index:60;min-width:420px;max-width:560px;max-height:320px;overflow:auto;background:#fff;border:1px solid #dcdfe6;border-radius:8px;box-shadow:0 8px 24px #0f172a22;padding:8px}
+.task-row{display:flex;align-items:center;gap:8px;padding:4px 2px;font-size:12px;border-top:1px solid #eef2f7}
+.task-row:first-of-type{border-top:0}
+.task-id{color:#8293a9;font-family:ui-monospace,monospace}
+.task-status{font-weight:600;color:#344766}
+.task-empty{padding:8px;font-size:12px;color:#8293a9}
+.scope-hint{font-size:12px;color:#5a6f92}
 .online-page{padding:12px;color:#1f2d3d;background:#f5f7fa;flex:1;min-width:0;min-height:0;overflow:hidden;display:flex;flex-direction:column}
 .page-heading{margin-bottom:14px;flex-shrink:0}
 h1{font-size:22px;font-weight:700}

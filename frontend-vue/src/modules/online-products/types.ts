@@ -162,6 +162,8 @@ export interface ScorePlanResponse {
   items: ScorePlanItem[]
   expectedGainTotal: number
   byModule: Partial<Record<ScoreModuleKey, number>>
+  /** 分块生成计划时逐块错误（可读文案）。 */
+  errors?: string[]
 }
 
 /** 复评结果（执行前后对比）。 */
@@ -175,6 +177,8 @@ export interface RecheckItem {
 
 export interface RecheckResponse {
   items: RecheckItem[]
+  /** 分块复评时逐块错误（可读文案），不阻断其余块结果。 */
+  errors?: string[]
 }
 
 /** 批量优化（既有 /api/content-optimizer/batch）勾选项，供计划执行阶段复用。 */
@@ -189,6 +193,33 @@ export interface BatchOptimizeFlags {
   skipOptimized?: boolean
   /** 水印模板 id（0=不加水印仍裁切放大）；后端 service.py 归一为正整数才保留。 */
   retouchTemplateId?: number
+}
+
+/** 逐件动作：每个商品只带自己的动作 flags（组级 flags 只保留 skipOptimized / 模板等共享执行策略）。 */
+export interface BatchItemAction {
+  id: number
+  flags: BatchOptimizeFlags
+}
+
+/** 冻结的范围快照条目（列表/中心/单条入口共用；含 storeId 供多店铺展示与逐店校验）。 */
+export interface OptimizeScopeItem {
+  id: number
+  storeId?: string | number
+  store?: string
+  offerId?: string
+  sku?: string
+  title?: string
+  image?: string
+}
+
+/** 本次提交/配置前冻结的只读范围快照。 */
+export interface OptimizeScopeSnapshot {
+  source: 'list' | 'center' | 'single' | 'retry' | 'plan' | 'auto'
+  ids: number[]
+  items: OptimizeScopeItem[]
+  /** 多店铺件数汇总（展示用；storeId/store 缺省归入“未知店铺”）。 */
+  storeCounts: Array<{ store: string; count: number }>
+  retry?: boolean
 }
 
 /** 批量任务进度行（既有 /api/content-optimizer/batch/progress/{groupId} 的 items[]，字段与 BatchOptimizeDialog 历史实现对齐）。 */

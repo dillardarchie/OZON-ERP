@@ -29,12 +29,31 @@ VALID_FLAGS = {
     "optimizeTitle", "optimizeDescription", "optimizeAttributes",
     "optimizeRichContent", "optimizeImages", "completeImageSet", "generateVideo", "skipOptimized",
 }
+# 7 个内容动作开关：逐商品独立生效，组级 flags 不承载动作。
+ACTION_FLAG_KEYS = frozenset(VALID_FLAGS - {"skipOptimized"})
+# 组级共享策略键：可应用到每个商品，但不得扩大动作集合。
+SHARED_FLAG_KEYS = frozenset({"skipOptimized", "retouchTemplateId"})
+
+
+def _template_id(raw: Any) -> int:
+    template = rating.positive_id(raw)
+    return template if template <= 2**31 - 1 else 0
+
+
+def shared_flags(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """只保留组级共享策略（跳过历史/模板），剥离全部内容动作键。"""
+    raw = raw or {}
+    flags: dict[str, Any] = {"skipOptimized": bool(raw.get("skipOptimized"))}
+    if template := _template_id(raw.get("retouchTemplateId")):
+        flags["retouchTemplateId"] = template
+    return flags
 
 
 def normalize_flags(raw: dict[str, Any] | None) -> dict[str, Any]:
     raw = raw or {}
     flags: dict[str, Any] = {key: bool(raw.get(key)) for key in VALID_FLAGS}
-    if flags["optimizeImages"] and (template := rating.positive_id(raw.get("retouchTemplateId"))) <= 2**31 - 1 and template:
+    # 普通补图或 1–3 张 AI 套图任一开启时都保留模板选择，确保套图路径也能套用指定模板。
+    if (flags["optimizeImages"] or flags["completeImageSet"]) and (template := _template_id(raw.get("retouchTemplateId"))):
         flags["retouchTemplateId"] = template
     return flags
 
