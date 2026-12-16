@@ -22,6 +22,7 @@ import { toast } from '@/shared/toast'
 
 import GapActionList from '../components/GapActionList.vue'
 import BatchOptimizeDialog from '../components/BatchOptimizeDialog.vue'
+import RichContentDraftDialog from '../components/RichContentDraftDialog.vue'
 import ScoreModuleCard from '../components/ScoreModuleCard.vue'
 import ScorePlanDrawer from '../components/ScorePlanDrawer.vue'
 import { ACTION_TO_FLAGS, autoOptimize, fetchScore, fetchScores, recheckScores, syncContentScores, type AutoOptimizeItem } from '../api/contentOptimizer'
@@ -40,6 +41,7 @@ import {
   loadTaskRegistry,
   removeTask,
 } from '../composables/scoreTaskStore'
+import { extractRichDraftRef, isRichDraftPending } from '../utils/richDraft'
 import type {
   ImproveAttribute,
   OptimizeScopeItem,
@@ -83,12 +85,23 @@ interface HistoryRow {
   ratingBefore?: number | null
   ratingAfter?: number | null
   createdAt?: string
+  draftId?: number | string
+  draft_id?: number | string
+  draft?: unknown
+  media?: unknown
+  report_after?: unknown
+  reportAfter?: unknown
+  requiresExplicitOverwrite?: boolean
 }
 
 const STATUS_LABELS: Record<string, string> = {
   done: '已完成',
   partial: '部分完成',
   pending_submission: '待平台确认',
+  pending_review: '富内容草稿待确认',
+  pending_readback: '富内容已提交，待回读',
+  platform_normalized: '平台已改写，待核对',
+  unknown: '提交结果未知',
   interrupted: '已中断',
   cancelled: '已取消',
   skipped: '已跳过',
@@ -131,6 +144,7 @@ const taskPanelOpen = ref(false)
 const historyActive = ref<string[]>([])
 const historyLoading = ref(false)
 const historyRows = ref<HistoryRow[]>([])
+const draftDialogId = ref<number | null>(null)
 const route = useRoute()
 const incomingIds = ref<number[]>([])
 const flow = useScoreOptimizeFlow()
@@ -845,6 +859,24 @@ function onHistoryChange(value: unknown) {
   }
 }
 
+function historyDraftId(row: HistoryRow): number | null {
+  return extractRichDraftRef(row).draftId
+}
+function historyPending(row: HistoryRow): boolean {
+  return isRichDraftPending(row)
+}
+function historyStatusLabel(row: HistoryRow): string {
+  return historyPending(row) ? '富内容草稿待确认' : (STATUS_LABELS[row.status] || row.status)
+}
+function openHistoryDraft(row: HistoryRow) {
+  const id = historyDraftId(row)
+  if (id != null) draftDialogId.value = id
+}
+async function onHistoryDraftConfirmed() {
+  await loadHistory()
+  void flow.pollOnce().catch(() => undefined)
+}
+
 onMounted(async () => {
   const fromRoute = await initFromRoute()
   if (!fromRoute) void loadAll(false)
@@ -1271,11 +1303,25 @@ watch(
                   </span>
                 </template>
               </el-table-column>
-              <el-table-column label="状态" width="112">
-                <template #default="{ row }">{{ STATUS_LABELS[row.status] || row.status }}</template>
+              <el-table-column label="状态" width="150">
+                <template #default="{ row }">
+                  <span :data-history-status="historyPending(row) ? 'pending_review' : row.status">{{ historyStatusLabel(row) }}</span>
+                </template>
               </el-table-column>
-              <el-table-column label="说明" min-width="220">
-                <template #default="{ row }">{{ row.resultNote || '—' }}</template>
+              <el-table-column label="说明" min-width="260">
+                <template #default="{ row }">
+                  <div>{{ row.resultNote || '—' }}</div>
+                  <button
+                    v-if="historyDraftId(row) != null"
+                    type="button"
+                    class="history-draft-btn"
+                    data-action="open-draft"
+                    @click.stop="openHistoryDraft(row)"
+                  >{{ historyPending(row) ? '查看并确认富内容草稿' : '查看富内容草稿' }}</button>
+                  <small v-else-if="historyPending(row)" class="history-draft-missing">
+                    草稿待确认，但后端暂未返回 draftId；请刷新历史。
+                  </small>
+                </template>
               </el-table-column>
             </el-table>
           </div>
@@ -1301,6 +1347,13 @@ watch(
       :source="dialogSession.source"
       @close="closeOptimize"
       @finished="onOptimizeDialogFinished"
+      @draft-confirmed="onHistoryDraftConfirmed"
+    />
+    <RichContentDraftDialog
+      v-if="draftDialogId != null"
+      :draft-id="draftDialogId"
+      @close="draftDialogId = null"
+      @confirmed="onHistoryDraftConfirmed"
     />
   </div>
 </template>
@@ -1459,6 +1512,8 @@ watch(
 .collapse-title { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
 .history-table :deep(.el-table__inner-wrapper::before) { display: none; }
 .history-rating { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.history-draft-btn { margin-top: 4px; border: 1px solid #b9d0ff; border-radius: 6px; background: #f2f7ff; color: #1c56d6; padding: 2px 8px; font-size: 11px; font-weight: 650; cursor: pointer; }
+.history-draft-missing { display: block; margin-top: 4px; color: #a56810; font-size: 11px; }
 
 @media (max-width: 1280px) {
   .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

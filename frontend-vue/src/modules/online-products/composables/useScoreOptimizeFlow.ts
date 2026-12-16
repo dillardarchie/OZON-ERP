@@ -26,6 +26,7 @@ import {
 } from '../api/contentOptimizer'
 import type { BatchItemAction, BatchOptimizeFlags, BatchProgress } from '../types'
 import { num } from '../utils/scoreFormat'
+import { isRichDraftPending } from '../utils/richDraft'
 import {
   appendTaskGroup,
   buildBatchChunkPayload,
@@ -181,6 +182,7 @@ function emitFinish(taskId: string, runtime: RuntimeState, task: OptimizeTask): 
       + (summary.cancelled ? `，取消 ${summary.cancelled}` : '')
       + (summary.interrupted ? `，中断 ${summary.interrupted}` : '')
       + (summary.pendingSubmission ? `，待平台确认 ${summary.pendingSubmission}` : '')
+      + (summary.pendingReview ? `，富内容待确认 ${summary.pendingReview}` : '')
     let level: 'error' | 'info' | 'success' | 'warning' = 'success'
     if (task.unknown) level = 'warning'
     else if (task.incomplete || summary.failed || summary.partial || summary.interrupted) level = 'error'
@@ -282,7 +284,7 @@ async function pollTask(taskId: string): Promise<BatchProgress[]> {
     }
     const summary = summarizeProgress(next)
     let status: OptimizeTask['status'] = 'finished'
-    if (summary.pendingSubmission > 0) status = 'pending_confirmation'
+    if (summary.pendingSubmission > 0 || summary.pendingReview > 0) status = 'pending_confirmation'
     else if (summary.cancelled > 0 && summary.done + summary.partial + summary.skipped === 0 && summary.failed === 0) status = 'cancelled'
     const updated = updateTask(taskId, {
       progress: next,
@@ -345,11 +347,15 @@ export function useScoreOptimizeFlow(): ScoreOptimizeFlow {
   const percent = computed<number>(() => {
     const total = aggregateTotal.value
     if (!total) return 0
-    // pending_submission（待平台确认）不计入已结算，因此 finished_pending 不会显示 100%。
-    const settled = progressList.value.reduce(
-      (sum, group) => sum + num(group.done) + num(group.partial) + num(group.skipped) + num(group.failed) + num(group.cancelled),
-      0,
-    )
+    // pending_submission / 富内容草稿待确认（pending_review）不计入已结算，不会显示 100%。
+    // 旧后端可能把带 pending_review 富内容媒体的条目计成 failed，这里按派生状态扣回。
+    const settled = progressList.value.reduce((sum, group) => {
+      const raw = num(group.done) + num(group.partial) + num(group.skipped) + num(group.failed) + num(group.cancelled)
+      const pendingCountedAsSettled = (group.items ?? []).filter((item) =>
+        isRichDraftPending(item) && ['done', 'partial', 'failed', 'cancelled'].includes(String(item.status)),
+      ).length
+      return sum + Math.max(0, raw - pendingCountedAsSettled)
+    }, 0)
     return Math.min(100, Math.max(0, Math.round((settled / total) * 100)))
   })
 

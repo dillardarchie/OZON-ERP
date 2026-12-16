@@ -25,6 +25,8 @@ const states: Record<string, { label: string; tone: string; retry?: boolean; hin
   done: { label: '已优化', tone: 'ok', retry: true, hint: 'ERP 已完成回写，Ozon 约 5 分钟后同步内容评级' },
   partial: { label: '部分完成', tone: 'pending', retry: true },
   pending_submission: { label: '待平台确认', tone: 'pending', hint: '等待 Ozon 确认，可在优化记录里刷新回读' },
+  pending_review: { label: '富内容草稿待确认', tone: 'pending', hint: '富内容草稿待人工核对确认后单次提交 Ozon 11254（未确认不写线上）' },
+  pending_readback: { label: '富内容待回读', tone: 'pending', hint: '富内容已提交 Ozon，等待回读核对' },
   skipped: { label: '已跳过', tone: 'muted', retry: true },
   failed: { label: '优化失败', tone: 'error', retry: true },
   cancelled: { label: '已取消', tone: 'muted', retry: true },
