@@ -1,4 +1,4 @@
-# GeekOzon ERP 方案A 新底盘依赖（安装到 .venv：pip install -r requirements-api.txt）
+# GeekOzon ERP backend runtime dependencies (install into .venv: pip install -r requirements-api.txt)
 fastapi>=0.115
 uvicorn>=0.30
 SQLAlchemy>=2.0
