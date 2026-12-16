@@ -1245,7 +1245,7 @@ onBeforeUnmount(() => {
           <tr>
             <th v-if="visibleColumns.select"><input type="checkbox" :checked="allSelected" aria-label="选择本页" @change="toggleAll" /></th>
             <th v-if="visibleColumns.product">产品信息</th>
-            <th v-if="visibleColumns.group">分组</th>
+            <th v-if="visibleColumns.group" class="col-group">分组</th>
             <th v-if="visibleColumns.score" :aria-sort="sortAriaSort('content_score')">
               <button type="button" class="sort-btn" title="按内容评分排序" @click="toggleSort('content_score')">内容评分 {{ sortIndicator('content_score') }}</button>
               <span class="thead-legend" title="≥80 优（绿）/ 50–79 良（蓝）/ &lt;50 差（红）">优/良/差</span>
@@ -1253,17 +1253,17 @@ onBeforeUnmount(() => {
             <th v-if="visibleColumns.optimization" scope="col" class="optimization-col">优化状态</th>
             <th v-if="visibleColumns.status">产品状态</th>
             <th v-if="visibleColumns.price" class="price-col">价格</th>
-            <th v-if="visibleColumns.sales" class="numeric">销量</th>
+            <th v-if="visibleColumns.sales" class="numeric col-sales">销量</th>
             <th v-if="visibleColumns.stock" class="stock-col" :aria-sort="sortAriaSort('stock')">
               <button type="button" class="sort-btn" title="按库存排序" @click="toggleSort('stock')">库存 {{ sortIndicator('stock') }}</button>
             </th>
             <th v-if="visibleColumns.category" class="col-category">类目</th>
             <th v-if="visibleColumns.store" class="col-store">所属店铺</th>
-            <th v-if="visibleColumns.publisher">发布人员</th>
+            <th v-if="visibleColumns.publisher" class="col-publisher">发布人员</th>
             <th v-if="visibleColumns.time" class="col-time" :aria-sort="sortAriaSort('listed_at')">
               <button type="button" class="sort-btn" title="按时间排序" @click="toggleSort('listed_at')">时间 {{ sortIndicator('listed_at') }}</button>
             </th>
-            <th v-if="visibleColumns.note">备注</th>
+            <th v-if="visibleColumns.note" class="col-note">备注</th>
             <th v-if="visibleColumns.actions" class="actions-col">操作</th>
           </tr>
         </thead>
@@ -1292,7 +1292,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </td>
-            <td v-if="visibleColumns.group"><span class="badge">{{ row.group || '-' }}</span></td>
+            <td v-if="visibleColumns.group" class="col-group"><span class="badge">{{ row.group || '-' }}</span></td>
             <td v-if="visibleColumns.score">
               <div class="rating-wrap">
               <div class="rating-cell" @mouseenter="showRatingHover(row, $event)" @mouseleave="hideRatingHover" @focusin="showRatingHover(row, $event)" @focusout="hideRatingHover">
@@ -1368,7 +1368,7 @@ onBeforeUnmount(() => {
                 <span v-else class="bcs-no-index">无价格指数</span>
               </div>
             </td>
-            <td v-if="visibleColumns.sales" class="numeric">{{ row.sales > 0 ? row.sales : '-' }}</td>
+            <td v-if="visibleColumns.sales" class="numeric col-sales">{{ row.sales > 0 ? row.sales : '-' }}</td>
             <td v-if="visibleColumns.stock" class="stock-col bcs-stock" :class="{ warn: row.stock > 0 && row.stock <= 10 }">
               <div class="bcs-stock-inner">
                 <div class="bcs-stock-total">
@@ -1384,21 +1384,16 @@ onBeforeUnmount(() => {
             </td>
             <td v-if="visibleColumns.category" class="col-category"><span class="cat" :title="categoryPath(row.category)">{{ categoryPath(row.category) || '-' }}</span></td>
             <td v-if="visibleColumns.store" class="col-store"><span class="badge">{{ row.store || '-' }}</span></td>
-            <td v-if="visibleColumns.publisher">{{ row.publisher || '-' }}</td>
+            <td v-if="visibleColumns.publisher" class="col-publisher">{{ row.publisher || '-' }}</td>
             <td v-if="visibleColumns.time" class="time col-time" :title="row.time">{{ row.time || '-' }}</td>
-            <td v-if="visibleColumns.note" class="note" :title="row.note">{{ row.note || '-' }}</td>
-            <td v-if="visibleColumns.actions" class="actions-col">
+            <td v-if="visibleColumns.note" class="note col-note" :title="row.note">{{ row.note || '-' }}</td>
+            <td v-if="visibleColumns.actions" class="actions-col col-actions">
               <div class="actions">
                 <div class="arow">
                   <button class="link" title="编辑商品（从 Ozon 反读全量后进编辑器）" @click="editProduct(row)">编辑</button>
                   <button class="link" title="快速修改价格与库存并推送 Ozon" @click="openPriceStock(row)">改价</button>
-                  <button class="link" title="人工调整单个特征属性" @click="attributeEditIds = [row.id]">改属性</button>
-                </div>
-                <div class="arow">
-                  <button class="link" title="单条同步（从 Ozon 回读）" @click="syncOne(row)">同步</button>
-                  <button class="link" :disabled="monitoringId === row.id" title="加入选品监控库" @click="monitorOne(row)">监控</button>
                   <div class="more">
-                    <button class="link more-btn" :aria-expanded="showMoreMenu === row.id" aria-label="更多操作" title="更多操作（复制/归档/明细/详情/删除）" @click="toggleMore(row, $event)">更多 <MoreHorizontal :size="12" /></button>
+                    <button class="link more-btn" :aria-expanded="showMoreMenu === row.id" aria-label="更多操作" title="更多操作（改属性/同步/监控/复制/归档/明细/详情/删除）" @click="toggleMore(row, $event)">更多 <MoreHorizontal :size="12" /></button>
                   </div>
                 </div>
               </div>
@@ -1420,12 +1415,15 @@ onBeforeUnmount(() => {
         class="more-menu"
         :style="{ left: moreMenuPos.x + 'px', top: moreMenuPos.y + 'px' }"
       >
-        <a href="#" :disabled="duplicatingId === moreMenuRow.id" @click.prevent="duplicateOne(moreMenuRow); closeMoreMenu()">复制草稿（到采集箱）</a>
-        <a href="#" :disabled="archivingId === moreMenuRow.id" @click.prevent="archiveOne(moreMenuRow); closeMoreMenu()">{{ isArchived(moreMenuRow) ? '取消归档' : '归档' }}</a>
-        <a href="#" @click.prevent="openPriceStock(moreMenuRow); closeMoreMenu()">改价格库存</a>
-        <a href="#" @click.prevent="openPriceDetail(moreMenuRow); closeMoreMenu()">价格明细</a>
-        <a href="#" @click.prevent="viewDetail(moreMenuRow); closeMoreMenu()">查看详情</a>
-        <a href="#" class="danger" @click.prevent="deleteOne(moreMenuRow); closeMoreMenu()">删除商品（仅本地）</a>
+        <a href="#" title="人工调整单个特征属性并提交到 Ozon" @click.prevent="attributeEditIds = [moreMenuRow.id]; closeMoreMenu()">改属性</a>
+        <a href="#" title="单条同步（从 Ozon 回读该商品）" @click.prevent="syncOne(moreMenuRow); closeMoreMenu()">同步</a>
+        <a href="#" :disabled="monitoringId === moreMenuRow.id" title="加入选品监控库" @click.prevent="monitorOne(moreMenuRow); closeMoreMenu()">监控</a>
+        <a href="#" :disabled="duplicatingId === moreMenuRow.id" title="生成本地采集箱草稿，不动 Ozon" @click.prevent="duplicateOne(moreMenuRow); closeMoreMenu()">复制草稿（到采集箱）</a>
+        <a href="#" :disabled="archivingId === moreMenuRow.id" :title="isArchived(moreMenuRow) ? '取消归档（调 Ozon 取消归档）' : '归档到 Ozon（有二次确认）'" @click.prevent="archiveOne(moreMenuRow); closeMoreMenu()">{{ isArchived(moreMenuRow) ? '取消归档' : '归档' }}</a>
+        <a href="#" title="快速修改价格与库存并推送 Ozon" @click.prevent="openPriceStock(moreMenuRow); closeMoreMenu()">改价格库存</a>
+        <a href="#" title="查看售价明细（划线/促销/对手/佣金）" @click.prevent="openPriceDetail(moreMenuRow); closeMoreMenu()">价格明细</a>
+        <a href="#" title="查看只读详情（本地镜像字段）" @click.prevent="viewDetail(moreMenuRow); closeMoreMenu()">查看详情</a>
+        <a href="#" class="danger" title="仅删除 ERP 本地行（Ozon 商品仍在，同步后复活），有二次确认" @click.prevent="deleteOne(moreMenuRow); closeMoreMenu()">删除商品（仅本地）</a>
       </div>
     </Teleport>
 
@@ -1844,11 +1842,16 @@ td.cat-cell{text-overflow:ellipsis}
 .col-category .cat{overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
 .col-time{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .more-menu a[disabled]{opacity:.45;pointer-events:none}
-/* ===== 窄屏 ≤1100px：次要列隐藏 + 工具栏换行（v2 P2 最小响应式）===== */
+/* ===== 窄屏 ≤1100px：优先隐藏次要列 + 工具栏换行（QA P1 返修）=====
+ * 隐藏优先级（与列设置无关，仅窄屏 CSS）：类目/时间/店铺/发布人员/备注/销量/分组全隐；
+ * 核心列（勾选/产品信息/评分/优化/状态/价格/库存/操作）保留；表格 minWidth 下限降到 720px，
+ * 1024 视口下核心列总宽约 36+220+86+96+88+112+142+168=948px 靠保底横滚兜底，不截断库存/价格数字。 */
 @media (max-width:1100px){
-  .col-category,.col-store{display:none}
+  .col-category,.col-time,.col-store,.col-publisher,.col-note,.col-sales,.col-group{display:none}
+  table{min-width:720px !important}
   .toolbar-right{flex-wrap:wrap}
   .search input{width:140px}
+  .bcs-wh-name{max-width:64px}
 }
 .footer-right-group{display:flex;align-items:center;gap:14px}
 .pager{display:flex;align-items:center;gap:4px}
