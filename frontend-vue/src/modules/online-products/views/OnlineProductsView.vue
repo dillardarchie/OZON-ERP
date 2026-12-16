@@ -5,6 +5,9 @@
  * 功能对齐老版：状态 Tab 筛选、关键词/分组/店铺筛选、内容评分、批量编辑/分组/删除、
  * 单项「编辑商品」（反向读取 Ozon 完整信息后进共享编辑器）/「价格库存」快速改价改库存并推送、
  * 「同步」单条回读、导出 CSV、查看详情、删除。
+ * WS1 UI 重构（v2 M1–M10）：藏常空 4 列+列宽压缩至 ≤1290px 一屏、价格默认 2 行+展开、
+ * 库存仓库固定顺序、三表头排序（契约 sortBy/sortDir）、评分三档图例、页签计数兼容
+ * count-by-filter/旧 stats、恒 0 页签折叠、工具栏精简、行操作分级、1024 窄屏降级。
  * 价格统一人民币；库存/价格变更推送 Ozon。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
@@ -110,12 +113,63 @@ const stores = ref<string[]>([])
 let requestId = 0
 
 const allSelected = computed(() => rows.value.length > 0 && rows.value.every(r => selected.value.has(r.id)))
-const tabCounts = computed<Record<string, number>>(() => ({ ...stats.value, '': total.value }))
+/** 页签计数（v2 M8 契约）：优先 WS3 的 count-by-filter 口径；未就绪时兼容旧 /stats（全量分组）；
+ *  「全部」在无其他筛选时取全量总数，有筛选时取当前 total，避免搜索无结果时页签与列表矛盾。 */
+const filteredCounts = ref<{ stats: Record<string, number>; total: number; filteredTotal?: number } | null>(null)
+const tabCounts = computed<Record<string, number>>(() => {
+  if (filteredCounts.value) {
+    const f = filteredCounts.value
+    return { ...f.stats, '': f.filteredTotal ?? f.total }
+  }
+  const hasFilter = !!(filters.keyword || filters.group || filters.store || activeStatus.value)
+  return { ...stats.value, '': hasFilter ? total.value : (statsTotal.value || total.value) }
+})
+const statsTotal = ref(0)
+/** 恒 0 页签默认隐藏，收进「更多状态」菜单（v2 M10 P1）。 */
+const ZERO_TAB_VALUES = ['ready', 'reviewing', 'offline', 'archived']
+function isZeroTab(tabValue: string) {
+  return ZERO_TAB_VALUES.includes(tabValue) && (tabCounts.value[tabValue] ?? 0) === 0
+}
+const visibleTabs = computed(() => STATUS_TABS.filter(t => !isZeroTab(t.value)))
+const hiddenZeroTabs = computed(() => STATUS_TABS.filter(t => isZeroTab(t.value)))
+
+/** 列设置：常空列默认隐藏（v2 M1，藏 4 列=324px），勾选显示后恢复显示，localStorage 持久化。 */
+const COLUMN_DEFS = [
+  { key: 'select', label: '勾选', width: 36 },
+  { key: 'product', label: '产品信息', width: 220 },
+  { key: 'group', label: '分组', width: 84, defaultHidden: true },
+  { key: 'score', label: '内容评分', width: 86 },
+  { key: 'optimization', label: '优化状态', width: 96 },
+  { key: 'status', label: '产品状态', width: 88 },
+  { key: 'price', label: '价格', width: 112 },
+  { key: 'sales', label: '销量', width: 64, defaultHidden: true },
+  { key: 'stock', label: '库存', width: 142 },
+  { key: 'category', label: '类目', width: 96 },
+  { key: 'store', label: '所属店铺', width: 88 },
+  { key: 'publisher', label: '发布人员', width: 80, defaultHidden: true },
+  { key: 'time', label: '时间', width: 118 },
+  { key: 'note', label: '备注', width: 96, defaultHidden: true },
+  { key: 'actions', label: '操作', width: 168 },
+] as const
+const visibleColumns = reactive<Record<string, boolean>>(
+  Object.fromEntries(COLUMN_DEFS.map(c => [c.key, !(c as { defaultHidden?: boolean }).defaultHidden])),
+)
+const visibleColDefs = computed(() => COLUMN_DEFS.filter(c => visibleColumns[c.key]))
+const tableMinWidth = computed(() => visibleColDefs.value.reduce((sum, c) => sum + c.width, 0))
+const showColumnSettings = ref(false)
+const batchMenuOpen = ref(false)
+const moreStatusOpen = ref(false)
+function toggleColumn(key: string) {
+  visibleColumns[key] = !visibleColumns[key]
+  try { localStorage.setItem('geekozon.online-products.visibleColumns', JSON.stringify({ ...visibleColumns })) } catch {}
+}
 
 function money(value: number | null | undefined) {
   return value == null ? '-' : Number(value).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
+/** 评分三档颜色（v2 M4 冻结，等于现有线上阈值）：≥80 绿 / 50–79 蓝 / <50 红。 */
 function scoreColor(score: number) { return score >= 80 ? '#16803c' : score >= 50 ? '#1a73e8' : '#c73535' }
+function scoreLevel(score: number) { return score >= 80 ? '优' : score >= 50 ? '良' : '差' }
 function scoreText(value?: number | null) { return value == null ? '—' : Number(value).toFixed(Number(value) % 1 ? 1 : 0) }
 /** 官方还没回读时，列表先展示预计分并明确标注，不把它当成实时分数。 */
 function projectedScore(row: OnlineItem): number | null {
@@ -164,6 +218,61 @@ function resetTableVerticalScroll() {
   if (tableViewport.value) tableViewport.value.scrollTop = 0
 }
 
+/** 三列表头排序（v2 M8 契约）：sortBy∈{stock,content_score,listed_at}，sortDir∈{asc,desc}。
+ * WS3 接口合入后透传；若后端暂未支持（422），前端回退本地排序当前页，见 sortParamRefused。 */
+const sort = reactive<{ key: string; dir: 'asc' | 'desc' }>({
+  key: 'updated_at', dir: 'desc',
+})
+const sortParamRefused = ref(false)
+function inRatingRange(row: OnlineItem, value: string) {
+  const s = row.contentScore
+  if (value === 'unrated') return s == null
+  if (s == null) return false
+  const n = Number(s)
+  if (value === 'low') return n < 50
+  if (value === 'mid') return n >= 50 && n < 80
+  if (value === 'high') return n >= 80
+  return true
+}
+function onAdvancedRatingChange() {
+  // 后端 rating 字段是文本精确匹配（OnlineProduct.rating 文本），不支持区间；
+  // 此处仅本地按区间过滤当前页，避免把 low/mid/high 发给后端造成零结果。WS3 补区间字段后改服务端过滤。
+  load()
+}
+const sortedRows = computed<OnlineItem[]>(() => {
+  let list = rows.value
+  if (advanced.rating) list = list.filter(row => inRatingRange(row, advanced.rating))
+  if (!sortParamRefused.value) return list
+  const dir = sort.dir === 'desc' ? -1 : 1
+  return [...list].sort((a, b) => {
+    if (sort.key === 'stock') return dir * (Number(a.stock || 0) - Number(b.stock || 0))
+    if (sort.key === 'content_score') return dir * (Number(a.contentScore ?? -1) - Number(b.contentScore ?? -1))
+    if (sort.key === 'listed_at') return dir * String(a.time || '').localeCompare(String(b.time || ''))
+    return 0
+  })
+})
+function sortAriaSort(key: string) {
+  if (sort.key !== key) return undefined
+  return sort.dir === 'asc' ? 'ascending' : 'descending'
+}
+function sortIndicator(key: string) {
+  if (sort.key !== key) return ''
+  return sort.dir === 'asc' ? '↑' : '↓'
+}
+function toggleSort(key: string) {
+  if (sort.key === key) sort.dir = sort.dir === 'asc' ? 'desc' : 'asc'
+  else { sort.key = key; sort.dir = 'desc' }
+  page.value = 1
+  void load()
+}
+/** 高级筛选（按后端实际支持字段）：rating 后端已支持（router.py:82）；其余字段未支持前不发。 */
+const showAdvanced = ref(false)
+const advanced = reactive({ rating: '' })
+const hasAdvanced = computed(() => !!advanced.rating)
+function patchSortParams(params: Record<string, string | number>) {
+  if (sort.key !== 'updated_at') { params.sortBy = sort.key; params.sortDir = sort.dir }
+}
+
 async function load(preserveSelection = false) {
   const id = ++requestId
   loading.value = true
@@ -176,16 +285,50 @@ async function load(preserveSelection = false) {
     if (filters.group) params.group = filters.group
     if (filters.store) params.store = filters.store
     if (filters.keyword) params.keyword = filters.keyword
-    const response = await http.get<{ list: OnlineItem[]; total: number }>('/api/online-products', { params })
+    // 高级筛选 rating 区间为本页过滤（见 sortedRows），不发后端（后端 rating 为文本精确匹配）
+    patchSortParams(params)
+    let response
+    try {
+      response = await http.get<{ list: OnlineItem[]; total: number }>('/api/online-products', { params })
+    } catch (e: any) {
+      // WS3 排序参数未合入时后端 422：剥掉排序参数重试一次，后续排序走本地当前页排序。
+      if ((sort.key !== 'updated_at') && (e?.response?.status === 422 || e?.status === 422)) {
+        sortParamRefused.value = true
+        delete params.sortBy; delete params.sortDir
+        response = await http.get<{ list: OnlineItem[]; total: number }>('/api/online-products', { params })
+      } else throw e
+    }
     if (id !== requestId) return
     rows.value = response.data.list
     total.value = response.data.total
     selected.value = preserveSelection ? new Set(rows.value.filter(row => selected.value.has(row.id)).map(row => row.id)) : new Set()
-    const statResponse = await http.get<{ stats: Record<string, number>; total: number }>('/api/online-products/stats')
-    if (id === requestId) stats.value = statResponse.data.stats || {}
+    void loadCounts()
   } catch (e) {
     if (id === requestId) { error.value = (e as Error).message; rows.value = [] }
   } finally { if (id === requestId) loading.value = false }
+}
+/** 页签计数：优先 WS3 count-by-filter（带当前筛选口径，含 keyword/group/store/rating，不含 status 本身）；
+ * 接口未就绪（404）时兼容旧 /stats 全量分组，tabCounts 按 filters 状态拼装「全部」计数。 */
+async function loadCounts() {
+  const params: Record<string, string> = {}
+  if (filters.group) params.group = filters.group
+  if (filters.store) params.store = filters.store
+  if (filters.keyword) params.keyword = filters.keyword
+  // count-by-filter 暂不带 rating 区间（本页过滤）；WS3 补 ratingMin/ratingMax 后再透传
+  try {
+    const res = await http.get<{ stats: Record<string, number>; total: number; filteredTotal?: number }>(
+      '/api/online-products/count-by-filter', { params },
+    )
+    filteredCounts.value = res.data
+    statsTotal.value = res.data.total || 0
+    return
+  } catch { /* WS3 接口未合入时走旧 /stats */ }
+  try {
+    const statResponse = await http.get<{ stats: Record<string, number>; total: number }>('/api/online-products/stats')
+    stats.value = statResponse.data.stats || {}
+    statsTotal.value = statResponse.data.total || 0
+    filteredCounts.value = null
+  } catch { /* 计数失败不阻断列表 */ }
 }
 function goPage(target: number) {
   const max = Math.max(1, Math.ceil(total.value / pageSize.value))
@@ -208,7 +351,7 @@ async function loadOptions() {
     stores.value = [...new Set(list.map(item => item.store).filter(Boolean))] as string[]
   } catch { /* 忽略：筛选下拉缺失不阻断页面 */ }
 }
-function applyStatus(value: string) { activeStatus.value = value; apply() }
+function applyStatus(value: string) { activeStatus.value = value; moreStatusOpen.value = false; apply() }
 function apply() {
   page.value = 1
   resetTableVerticalScroll()
@@ -216,8 +359,13 @@ function apply() {
 }
 function reset() {
   filters.keyword = ''; filters.group = ''; filters.store = ''
+  advanced.rating = ''
   activeStatus.value = ''
   apply()
+}
+function clearFilters() { reset() }
+function isFiltered() {
+  return !!(filters.keyword || filters.group || filters.store || advanced.rating || activeStatus.value)
 }
 function toggleAll() {
   selected.value = allSelected.value ? new Set() : new Set(rows.value.map(r => r.id))
@@ -364,26 +512,30 @@ function openAutofill() {
   autofillItem.value = target
 }
 
-// ===== 批量：编辑（价格/分组/状态/备注）=====
+// ===== 批量：编辑（分组/状态/备注）=====
+// v2 M10 P0「批量编辑价格」假功能止血：统一售价下拉永不执行，此处删除该下拉与固定价格输入（模板同步删），
+// applyBatch 只提交真实生效的白名单字段；未选任何生效字段时提示且不误报「已更新」。
 const showBatch = ref(false)
-const batchForm = reactive({ priceMode: '', fixedPrice: '', group: '', status: '', note: '' })
+const batchForm = reactive({ group: '', status: '', note: '' })
 function openBatch() {
-  if (!selected.value.size) { toast('请先选择商品', 'info'); return }
-  batchForm.priceMode = ''; batchForm.fixedPrice = ''; batchForm.group = ''; batchForm.status = ''; batchForm.note = ''
+  batchMenuOpen.value = false
+  if (!selected.value.size) { toast('请先勾选商品', 'info'); return }
+  batchForm.group = ''; batchForm.status = ''; batchForm.note = ''
   showBatch.value = true
 }
 async function applyBatch() {
   const ids = [...selected.value]
+  const updates: Record<string, unknown> = {}
+  if (batchForm.group) updates.group = batchForm.group
+  if (batchForm.status) updates.status = batchForm.status
+  if (batchForm.note) updates.note = batchForm.note
+  if (!Object.keys(updates).length) {
+    toast('未选择要修改的内容（价格请单条在「改价格库存」里修改）', 'info')
+    return
+  }
   busy.value = true
   try {
-    const updates: Record<string, unknown> = {}
-    if (batchForm.group) updates.group = batchForm.group
-    if (batchForm.status) updates.status = batchForm.status
-    if (batchForm.note) updates.note = batchForm.note
-    if (Object.keys(updates).length) await http.post('/api/online-products/batch/update', { ids, updates })
-    if (batchForm.priceMode) {
-      toast('价格调整需逐个商品推送 Ozon，请在「价格库存」里修改', 'info')
-    }
+    await http.post('/api/online-products/batch/update', { ids, updates })
     showBatch.value = false
     toast(`已更新 ${ids.length} 条商品`, 'success')
     await load()
@@ -536,9 +688,19 @@ function stockModeLabel(mode?: string): string {
   if (key === 'fbo') return 'FBO'
   return raw
 }
-/** 表格预览按库存从高到低，保证有货仓库优先露出（与 BCS 一致）。 */
+/** 库存仓库顺序固定（v2 §B）：OGL 在前、同模式按字典序，行间一致，不随库存变化（与原「按量降序」不同）。 */
+function modePriority(mode?: string) {
+  const k = String(mode || '').trim().toLowerCase()
+  if (k === 'ogl') return 0
+  if (k === 'fbo') return 1
+  return 2
+}
 function sortedStocks(row: OnlineItem): WarehouseItem[] {
-  return [...displayStocks(row)].sort((a, b) => Number(b.stock || 0) - Number(a.stock || 0))
+  return [...displayStocks(row)].sort((a, b) => {
+    const pa = modePriority(a.mode); const pb = modePriority(b.mode)
+    if (pa !== pb) return pa - pb
+    return String(a.name || a.warehouseId || '').localeCompare(String(b.name || b.warehouseId || ''))
+  })
 }
 function stockPreview(row: OnlineItem): WarehouseItem[] {
   return sortedStocks(row).slice(0, 2)
@@ -584,7 +746,7 @@ async function openStockEdit(row: OnlineItem) {
         mode: w.mode || '',
         stock: Number(w.stock || 0),
         input: '',
-      })).sort((a, b) => Number(b.stock || 0) - Number(a.stock || 0))
+      })).sort((a, b) => (modePriority(a.mode) - modePriority(b.mode)) || String(a.name || '').localeCompare(String(b.name || '')))
     }
   } catch {
     // 拉取仓库失败时降级用列表已同步的分仓库存，弹窗仍可编辑
@@ -627,6 +789,25 @@ async function saveStockEdit() {
 
 function openStockDetail(row: OnlineItem) {
   detailStockItem.value = row
+}
+
+/** 产品信息元信息压缩为一行并在 hover 时给全量 tooltip（v2 §B：2 行截断 + title 全文）。 */
+function subIdsText(row: OnlineItem) {
+  const parts = [
+    row.productId ? '产品ID ' + row.productId : '',
+    row.mergeNo ? '合并 ' + row.mergeNo : '',
+    (row.skuId || row.sku) ? 'SKU ' + (row.skuId || row.sku) : '',
+    row.platformSku ? '平台 ' + row.platformSku : '',
+  ].filter(Boolean)
+  return parts.join(' · ') || '-'
+}
+
+/** 价格列默认 2 行（销售/划线 + 指数摘要），点「展开」显示促销/对手/最低/有效期（v2 §B）。 */
+const expandedPrice = ref<Set<number>>(new Set())
+function togglePriceExpand(id: number) {
+  const next = new Set(expandedPrice.value)
+  if (next.has(id)) next.delete(id); else next.add(id)
+  expandedPrice.value = next
 }
 
 /** 类目路径：数据已是 "L1 > L2 > L3"，展示时统一用 ">" 紧凑连接。 */
@@ -715,11 +896,13 @@ function openContentRating(item: OnlineItem) {
 function openPriceDetail(item: OnlineItem) {
   priceItem.value = item
 }
-/** 弹窗里点「立即优化」→ 关掉弹窗，选中该商品并打开批量优化（单条） */
+/** 弹窗里点「优化本商品」→ 关掉弹窗，选中该商品并打开批量优化（单条；v2 M3 单写者入口，WS1 拥有）。
+ * @optimize 事件名与单条 id 载荷保持不变（WS2 冻结契约）。 */
 function optimizeFromRating(id: number) {
   closeRatingHover()
   ratingItem.value = null
   selected.value = new Set([id])
+  retryOptimizeItem.value = null
   showOptimize.value = true
 }
 /** 弹窗里点「修改价格」→ 关掉弹窗并打开改价弹窗 */
@@ -771,26 +954,71 @@ function openOptimize() {
 /** 批次进度全部在 BatchOptimizeDialog 里展示，列表页只标记「有任务在跑」。 */
 const optimizing = computed(() => hasOptimizeTask.value)
 
+/** 工具栏「评分优化」批量入口（v2 M2 冻结契约，WS1 发送端）：
+ * ids≤100 走 query；>100 走 sessionStorage handoff（键 geekozon.op.selection，TTL 30min）；
+ * 目标页解析任一来源后仅对 ids 执行，不依赖 loadAll；无效 id 由目标页 toast 剔除；query 保留、handoff 消费后清除。
+ * 本期只带当前页已选 ids（跨页汇总/全选筛选列 P1 后置）。 */
+function goScoreOptimize() {
+  const ids = [...selected.value]
+  if (!ids.length) { toast('请先勾选商品', 'info'); return }
+  if (ids.length <= 100) {
+    window.location.href = '/content-optimizer?ids=' + ids.join(',')
+    return
+  }
+  try {
+    sessionStorage.setItem('geekozon.op.selection', JSON.stringify({
+      source: 'online-products', ids, timestamp: Date.now(), expiresAt: Date.now() + 30 * 60 * 1000,
+    }))
+  } catch { /* sessionStorage 不可用时降级为 query 前 100 条 */ }
+  window.location.href = '/content-optimizer?ids=' + ids.slice(0, 100).join(',')
+}
+
+/** 精简概览统计（v2 M8 overview 可选接口）：未就绪则按现有 stats/total 降级展示（本月新增待 WS3 补）。 */
+const overview = ref<{ onsale?: number; lowScore?: number; pendingOptimize?: number; addedThisMonth?: number } | null>(null)
+async function loadOverview() {
+  try {
+    const res = await http.get<{ onsale?: number; lowScore?: number; pendingOptimize?: number; addedThisMonth?: number }>(
+      '/api/online-products/overview',
+    )
+    overview.value = res.data || null
+  } catch { overview.value = null /* WS3 未就绪时降级本地估算 */ }
+}
+const overviewOnsale = computed(() => overview.value?.onsale ?? tabCounts.value.onsale ?? 0)
+const overviewLowScore = computed(() =>
+  overview.value?.lowScore ?? rows.value.filter(r => r.contentScore != null && Number(r.contentScore) < 60).length,
+)
+const overviewPending = computed(() => (overview.value?.pendingOptimize ?? (optimizing.value ? 1 : 0)))
+
 // ===== 同步内容评分 / 全量同步 =====
+// 防重复点击：syncing 期间按钮禁用；调用期间记录开始时间，完成后给耗时提示（v2 M10 P1）。
+let syncStartedAt = 0
+function syncElapsed() {
+  const s = Math.round((Date.now() - syncStartedAt) / 1000)
+  return s >= 2 ? `（耗时约 ${s} 秒）` : ''
+}
 async function syncContentScores() {
+  if (syncing.value) return
   syncing.value = true
-  toast('正在同步内容评级，请稍候…', 'info')
+  syncStartedAt = Date.now()
+  toast('正在同步内容评级，请稍候…（遍历全店评级，耗时因店铺规模而异）', 'info')
   try {
     const response = await http.post<{ updated: number; unrated: number; failed: number }>('/api/online-products/sync-content-scores')
     const d = response.data || {}
-    toast(`内容评分同步完成：更新 ${d.updated || 0}，未评分 ${d.unrated || 0}，失败 ${d.failed || 0}`, 'success')
+    toast(`内容评分同步完成：更新 ${d.updated || 0}，未评分 ${d.unrated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
     await load()
   } catch (e) { toast('内容评分同步失败：' + (e as Error).message, 'error') }
   finally { syncing.value = false }
 }
 async function syncAll() {
+  if (syncing.value) return
   syncing.value = true
+  syncStartedAt = Date.now()
   // 全量同步要遍历 Ozon 所有商品，可能持续数十秒；先给即时反馈，避免用户以为没反应。
-  toast('正在从 Ozon 全量同步商品，请稍候…', 'info')
+  toast('正在从 Ozon 全量同步商品，请稍候…（可能持续数十秒）', 'info')
   try {
     const response = await http.post<{ total: number; inserted: number; updated: number; failed: number }>('/api/online-products/sync', {})
     const d = response.data || {}
-    toast(`同步完成：共 ${d.total || 0}，新增 ${d.inserted || 0}，更新 ${d.updated || 0}，失败 ${d.failed || 0}`, 'success')
+    toast(`同步完成：共 ${d.total || 0}，新增 ${d.inserted || 0}，更新 ${d.updated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
     await load()
   } catch (e) { toast('同步失败：' + (e as Error).message, 'error') }
   finally { syncing.value = false }
@@ -810,6 +1038,9 @@ async function exportCsv() {
     const response = await http.get<{ list: OnlineItem[]; total: number }>('/api/online-products', { params })
     const all = response.data.list || []
     if (!all.length) { toast('当前筛选条件下没有可导出的商品', 'info'); return }
+    // 导出截断提示（v2 M10 P1）：后端 pageSize 上限 5000，超限时明确告知只导出前 5000 条。
+    const exportTotal = response.data.total || all.length
+    if (exportTotal > all.length) toast(`当前筛选 ${exportTotal} 条，导出上限 5000 条，本次导出前 ${all.length} 条`, 'info')
     const esc = (v: unknown) => {
       const s = v == null ? '' : String(v)
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
@@ -855,12 +1086,23 @@ function toggleMore(row: OnlineItem, ev: MouseEvent) {
   moreMenuPos.y = y
   showMoreMenu.value = row.id
 }
-function closeMoreMenu() { showMoreMenu.value = null }
+function closeMoreMenu() { showMoreMenu.value = null; batchMenuOpen.value = false; moreStatusOpen.value = false; showColumnSettings.value = false }
+/** Esc 关闭「更多」菜单并把焦点回落到触发钮（v2 无障碍最低要求）；同一 handler 亦关闭批量操作/更多状态菜单。 */
+function onMoreKeydown(ev: KeyboardEvent) {
+  if (ev.key !== 'Escape') return
+  const wasOpen = showMoreMenu.value != null || batchMenuOpen.value || moreStatusOpen.value || showColumnSettings.value
+  if (!wasOpen) return
+  closeMoreMenu()
+  nextTick(() => {
+    const btn = document.querySelector('.more-btn:focus, .more-btn')
+    if (btn instanceof HTMLElement) btn.focus()
+  })
+}
 function onDocClickForMore(ev: MouseEvent) {
-  if (!showMoreMenu.value) return
+  if (!showMoreMenu.value && !batchMenuOpen.value && !moreStatusOpen.value && !showColumnSettings.value) return
   const target = ev.target as HTMLElement | null
-  if (target && target.closest('.more-menu, .more-btn')) return
-  showMoreMenu.value = null
+  if (target && target.closest('.more-menu, .more-btn, .batch-menu, .batch-btn, .more-status, .column-settings')) return
+  closeMoreMenu()
 }
 
 // 点击放大（旧版是悬浮就地放大，点击再看大图）。
@@ -874,6 +1116,10 @@ function onLegacyProductsRefresh() {
   void load()
 }
 onMounted(() => {
+  try {
+    const saved = localStorage.getItem('geekozon.online-products.visibleColumns')
+    if (saved) Object.assign(visibleColumns, JSON.parse(saved))
+  } catch {}
   tableResizeObserver = new ResizeObserver(measureHorizontalRail)
   for (const node of [tableViewport.value, productTable.value, horizontalRail.value]) {
     if (node) tableResizeObserver.observe(node)
@@ -881,13 +1127,16 @@ onMounted(() => {
   measureHorizontalRail()
   void load()
   void loadOptions()
+  void loadOverview()
   document.addEventListener('click', onDocClickForMore, true)
+  document.addEventListener('keydown', onMoreKeydown)
   window.addEventListener('online-products:refresh', onLegacyProductsRefresh)
   preloadLegacyEditor()
 })
 onBeforeUnmount(() => {
   tableResizeObserver?.disconnect()
   document.removeEventListener('click', onDocClickForMore, true)
+  document.removeEventListener('keydown', onMoreKeydown)
   window.removeEventListener('online-products:refresh', onLegacyProductsRefresh)
   keepRatingHover()
 })
@@ -901,26 +1150,37 @@ onBeforeUnmount(() => {
 
     <div class="toolbar">
       <div class="toolbar-left">
-        <button class="btn" :disabled="busy" @click="openBatch">批量编辑</button>
-        <button class="btn" :disabled="busy || !selected.size" @click="attributeEditIds = [...selected]">调整特征属性</button>
-        <button class="btn" :disabled="busy" @click="attributeEditIds = []">属性修改记录</button>
-        <button class="btn optimize" :disabled="busy || (!selected.size && !hasOptimizeTask)" @click="openOptimize">
-          <Loader2 v-if="optimizing" :size="13" class="spin" />
-          {{ optimizing ? '查看优化进度' : 'AI 批量优化评分' }}
-          <span v-if="optimizing" class="new-tag">进行中</span>
-          <span v-else class="new-tag">New</span>
-        </button>
-        <button class="btn" :disabled="busy || selected.size !== 1" @click="openAutofill">
-          <Wand2 :size="13" /> 资料自动填写
-        </button>
-        <button class="btn" :disabled="busy || !selected.size" @click="batchDelete"><Trash2 :size="13" /> 批量删除</button>
-        <button class="btn" :disabled="syncing" @click="syncContentScores">
-          <Loader2 v-if="syncing" :size="13" class="spin" /> 同步内容评级
-        </button>
-        <button class="btn" :disabled="exporting" @click="exportCsv"><Loader2 v-if="exporting" :size="13" class="spin" /><Download v-else :size="13" /> 导出</button>
-        <button class="btn primary" :disabled="syncing" @click="syncAll">
+        <button class="btn primary" :disabled="syncing" title="全量同步店铺商品，耗时数十秒" @click="syncAll">
           <Loader2 v-if="syncing" :size="13" class="spin" /> 同步产品
         </button>
+        <button class="btn optimize" :title="optimizing ? '查看进行中的评分优化任务' : '跳到内容优化中心对已勾选商品做评分优化'"
+          @click="optimizing ? openOptimize() : goScoreOptimize()">
+          <Loader2 v-if="optimizing" :size="13" class="spin" />
+          {{ optimizing ? '查看优化进度' : '评分优化' }}<span v-if="selected.size &amp;&amp; !optimizing" class="sel-badge">{{ selected.size }}</span>
+          <span v-if="optimizing" class="new-tag">进行中</span>
+        </button>
+        <button class="btn" :disabled="syncing" title="全量同步官方内容评级并回填列表（单行刷新只拉本行）" @click="syncContentScores">
+          <Loader2 v-if="syncing" :size="13" class="spin" /> 同步内容评级
+        </button>
+        <div class="batch-wrap">
+          <button class="btn batch-btn" :disabled="busy" aria-haspopup="true" :aria-expanded="batchMenuOpen" title="批量操作（下拉）" @click="batchMenuOpen = !batchMenuOpen"><MoreHorizontal :size="13" /> 批量操作 ▾</button>
+          <div v-if="batchMenuOpen" class="batch-menu column-settings-anchor" @click.stop>
+            <button class="batch-item" :disabled="busy || !selected.size" :title="!selected.size ? '请先勾选商品' : ''" @click="openBatch">批量编辑</button>
+            <button class="batch-item" :disabled="busy || !selected.size" :title="!selected.size ? '请先勾选商品' : ''" @click="attributeEditIds = [...selected]">调整特征属性</button>
+            <button class="batch-item" :disabled="busy" @click="attributeEditIds = []">属性修改记录</button>
+            <button class="batch-item" :disabled="busy || selected.size !== 1" :title="selected.size !== 1 ? '资料自动填写一次只处理一个商品，请先勾选恰好 1 条' : ''" @click="openAutofill"><Wand2 :size="13" /> 资料自动填写</button>
+            <button class="batch-item danger" :disabled="busy || !selected.size" :title="!selected.size ? '请先勾选商品' : '仅删本地行，有二次确认'" @click="batchDelete"><Trash2 :size="13" /> 批量删除</button>
+            <button class="batch-item" :disabled="exporting" @click="exportCsv"><Loader2 v-if="exporting" :size="13" class="spin" /><Download v-else :size="13" /> 导出 CSV</button>
+          </div>
+        </div>
+        <div class="column-settings">
+          <button class="btn" aria-label="列设置" title="列设置：控制分组/销量/发布人员/备注等列显示" @click="showColumnSettings = !showColumnSettings">列设置</button>
+          <div v-if="showColumnSettings" class="column-settings-panel" @click.stop>
+            <label v-for="c in COLUMN_DEFS" :key="c.key" class="column-check">
+              <input type="checkbox" :checked="visibleColumns[c.key]" @change="toggleColumn(c.key)" /> {{ c.label }}
+            </label>
+          </div>
+        </div>
       </div>
       <div class="toolbar-right">
         <label class="search"><Search :size="14" /><input v-model="filters.keyword" placeholder="搜索标题 / SKU / 备注" @keydown.enter="apply" /></label>
@@ -928,46 +1188,96 @@ onBeforeUnmount(() => {
         <select v-model="filters.store" @change="apply"><option value="">全部店铺</option><option v-for="s in stores" :key="s" :value="s">{{ s }}</option></select>
         <button class="btn" @click="apply">搜索</button>
         <button class="btn" @click="reset">重置</button>
+        <button class="btn" :aria-expanded="showAdvanced" :title="hasAdvanced ? '已启用高级筛选' : '高级筛选（评分区间）'" @click="showAdvanced = !showAdvanced">高级筛选 {{ showAdvanced ? '收起' : '展开' }}{{ hasAdvanced ? '（已启用）' : '' }}</button>
       </div>
     </div>
 
+    <div class="overview-strip" role="status" aria-label="概览统计">
+      <span class="overview-item">总数 <strong>{{ tabCounts[''] ?? total }}</strong></span>
+      <span class="overview-sep">·</span>
+      <span class="overview-item">在售 <strong>{{ overviewOnsale }}</strong></span>
+      <span class="overview-sep">·</span>
+      <span class="overview-item">待优化 <strong>{{ overviewPending }}</strong></span>
+      <span class="overview-sep">·</span>
+      <span class="overview-item">本页低分（&lt;60） <strong>{{ overviewLowScore }}</strong></span>
+      <span v-if="overview && overview.addedThisMonth != null" class="overview-sep">·</span>
+      <span v-if="overview && overview.addedThisMonth != null" class="overview-item">本月新增 <strong>{{ overview.addedThisMonth }}</strong></span>
+      <span class="score-legend" title="内容评分颜色：≥80 优（绿）、50–79 良（蓝）、&lt;50 差（红）">
+        <i class="legend-dot good"></i>≥80 优 <i class="legend-dot mid"></i>50–79 良 <i class="legend-dot bad"></i>&lt;50 差
+      </span>
+    </div>
+
+    <div v-if="showAdvanced" class="advanced-filters">
+      <label class="advanced-field">内容评分区间（本页过滤）
+        <select v-model="advanced.rating" @change="onAdvancedRatingChange">
+          <option value="">不限</option>
+          <option value="low">低分 &lt;50</option>
+          <option value="mid">良 50–79</option>
+          <option value="high">优 ≥80</option>
+          <option value="unrated">未评级</option>
+        </select>
+      </label>
+      <span class="advanced-hint">后端 rating 仅支持文本精确匹配，区间筛选当前为本页过滤（见报告 WS3 对接）；库存/价格区间同理待后端字段。</span>
+    </div>
+
     <div class="tabs">
-      <button v-for="tab in STATUS_TABS" :key="tab.value" class="tab" :class="{ active: activeStatus === tab.value }" @click="applyStatus(tab.value)">
+      <button v-for="tab in visibleTabs" :key="tab.value" class="tab" :class="{ active: activeStatus === tab.value }" @click="applyStatus(tab.value)">
         {{ tab.label }}<span class="tab-count">({{ tabCounts[tab.value] ?? 0 }})</span>
       </button>
+      <span v-if="hiddenZeroTabs.length" class="more-status">
+        <button class="tab more-tab" :aria-expanded="moreStatusOpen" @click="moreStatusOpen = !moreStatusOpen">更多状态 ▾</button>
+        <span v-if="moreStatusOpen" class="more-status-panel">
+          <button v-for="tab in hiddenZeroTabs" :key="tab.value" class="tab" :class="{ active: activeStatus === tab.value }" @click="applyStatus(tab.value)">
+            {{ tab.label }}<span class="tab-count">({{ tabCounts[tab.value] ?? 0 }})</span>
+          </button>
+        </span>
+      </span>
     </div>
 
     <div v-if="error" class="error" role="alert">{{ error }} <button @click="load()">重试</button></div>
 
     <div id="online-products-table" ref="tableViewport" class="table-scroll" role="region" aria-label="在线商品表格" :aria-busy="loading" tabindex="0" @scroll.passive="onTableScroll">
-      <table ref="productTable">
-                <colgroup>
-          <col style="width:38px" /><col style="width:251px" /><col style="width:84px" /><col style="width:80px" />
-          <col style="width:104px" /><col style="width:88px" /><col style="width:140px" /><col style="width:64px" /><col style="width:170px" />
-          <col style="width:102px" /><col style="width:88px" /><col style="width:80px" /><col style="width:96px" /><col style="width:96px" /><col style="width:145px" />
-        </colgroup>        <thead>
+      <table ref="productTable" :style="{ minWidth: Math.max(1024, tableMinWidth) + 'px' }">
+        <colgroup>
+          <col v-for="c in visibleColDefs" :key="c.key" :style="{ width: c.width + 'px' }" />
+        </colgroup>
+        <thead>
           <tr>
-            <th><input type="checkbox" :checked="allSelected" aria-label="选择本页" @change="toggleAll" /></th>
-            <th>产品信息</th><th>分组</th><th>内容评分</th><th scope="col" class="optimization-col">优化状态</th><th>产品状态</th>
-            <th class="price-col">价格</th>
-            <th class="numeric">销量</th><th class="stock-col">库存</th><th>类目</th>
-            <th>所属店铺</th><th>发布人员</th><th>时间</th><th>备注</th><th class="actions-col">操作</th>
+            <th v-if="visibleColumns.select"><input type="checkbox" :checked="allSelected" aria-label="选择本页" @change="toggleAll" /></th>
+            <th v-if="visibleColumns.product">产品信息</th>
+            <th v-if="visibleColumns.group">分组</th>
+            <th v-if="visibleColumns.score" :aria-sort="sortAriaSort('content_score')">
+              <button type="button" class="sort-btn" title="按内容评分排序" @click="toggleSort('content_score')">内容评分 {{ sortIndicator('content_score') }}</button>
+              <span class="thead-legend" title="≥80 优（绿）/ 50–79 良（蓝）/ &lt;50 差（红）">优/良/差</span>
+            </th>
+            <th v-if="visibleColumns.optimization" scope="col" class="optimization-col">优化状态</th>
+            <th v-if="visibleColumns.status">产品状态</th>
+            <th v-if="visibleColumns.price" class="price-col">价格</th>
+            <th v-if="visibleColumns.sales" class="numeric">销量</th>
+            <th v-if="visibleColumns.stock" class="stock-col" :aria-sort="sortAriaSort('stock')">
+              <button type="button" class="sort-btn" title="按库存排序" @click="toggleSort('stock')">库存 {{ sortIndicator('stock') }}</button>
+            </th>
+            <th v-if="visibleColumns.category" class="col-category">类目</th>
+            <th v-if="visibleColumns.store" class="col-store">所属店铺</th>
+            <th v-if="visibleColumns.publisher">发布人员</th>
+            <th v-if="visibleColumns.time" class="col-time" :aria-sort="sortAriaSort('listed_at')">
+              <button type="button" class="sort-btn" title="按时间排序" @click="toggleSort('listed_at')">时间 {{ sortIndicator('listed_at') }}</button>
+            </th>
+            <th v-if="visibleColumns.note">备注</th>
+            <th v-if="visibleColumns.actions" class="actions-col">操作</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in rows" :key="row.id">
-            <td><input type="checkbox" :checked="selected.has(row.id)" :aria-label="`选择 ${row.sku}`" @change="toggle(row.id)" /></td>
-            <td>
+          <tr v-for="row in sortedRows" :key="row.id">
+            <td v-if="visibleColumns.select"><input type="checkbox" :checked="selected.has(row.id)" :aria-label="`选择 ${row.sku}`" @change="toggle(row.id)" /></td>
+            <td v-if="visibleColumns.product">
               <div class="product-cell">
                 <button class="thumb" type="button" :disabled="!row.image" :aria-label="`放大 ${row.sku} 的图片`" @click="openZoom(row)">
                   <img :src="row.image" alt="" loading="lazy" referrerpolicy="no-referrer" @error="($event.target as HTMLImageElement).style.visibility='hidden'" />
                 </button>
                 <div class="product-meta">
                   <div class="product-name" :title="row.title">{{ row.title }}</div>
-                  <div class="product-sub">产品ID：<span>{{ row.productId || '-' }}</span></div>
-                  <div class="product-sub">合并编号：<span>{{ row.mergeNo || '-' }}</span></div>
-                  <div class="product-sub">SKUID：<span>{{ row.skuId || row.sku || '-' }}</span></div>
-                  <div class="product-sub">平台SKU：<span>{{ row.platformSku || '-' }}</span></div>
+                  <div class="product-sub product-sub-ids" :title="subIdsText(row)">{{ subIdsText(row) }}</div>
                   <div class="product-sub">
                     货源：<span>{{ row.sourceName || '非妙手采集' }}</span>
                     <a
@@ -982,12 +1292,13 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </td>
-            <td><span class="badge">{{ row.group || '-' }}</span></td>
-            <td>
+            <td v-if="visibleColumns.group"><span class="badge">{{ row.group || '-' }}</span></td>
+            <td v-if="visibleColumns.score">
               <div class="rating-wrap">
               <div class="rating-cell" @mouseenter="showRatingHover(row, $event)" @mouseleave="hideRatingHover" @focusin="showRatingHover(row, $event)" @focusout="hideRatingHover">
                 <button
                   class="ring-btn"
+                  :aria-label="ringScore(row) != null ? `内容评分 ${ringScore(row)}` : '内容评分未评级'"
                   :title="ringScore(row) != null ? '查看内容评级明细（三模块分数拆分）' : '点击查看内容评级'"
                   @click="openContentRating(row)"
                 >
@@ -1014,7 +1325,8 @@ onBeforeUnmount(() => {
                 <button
                   class="ring-refresh"
                   :class="{ busy: refreshingId === row.id }"
-                  title="重新从 Ozon 拉取内容评级"
+                  aria-label="刷新本行评分"
+                  title="刷新本行评分（从 Ozon 拉取本商品评级）"
                   @click.stop="refreshRating(row)"
                 >
                   <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1027,24 +1339,28 @@ onBeforeUnmount(() => {
                 :title="`Ozon 当前 ${scoreText(row.contentScore)}，ERP 预计优化后 ${scoreText(projectedScore(row))}；约 5 分钟后同步官方内容评级`">
                 预计
               </span>
+              <span v-else-if="ringScore(row) != null" class="ring-level" :title="`${scoreLevel(Number(ringScore(row)))}（${scoreText(ringScore(row))} 分）`">{{ scoreLevel(Number(ringScore(row))) }}</span>
               </div>
             </td>
-            <td class="optimization-col">
+            <td v-if="visibleColumns.optimization" class="optimization-col">
               <ProductOptimizationStatus :result="row.optimizationStatus" :retry-disabled="busy"
                 @retry="retryOptimization(row)" />
             </td>
-            <td><span class="status-badge" :class="`s-${row.status}`">{{ STATUS_LABELS[row.status] || row.status }}</span></td>
-            <td class="price-col bcs-price">
+            <td v-if="visibleColumns.status"><span class="status-badge" :class="`s-${row.status}`">{{ STATUS_LABELS[row.status] || row.status }}</span></td>
+            <td v-if="visibleColumns.price" class="price-col bcs-price">
               <div class="bcs-price-lines">
                 <div class="bcs-price-row"><span class="bcs-price-label">销售价格</span><span class="bcs-price-value">{{ money(saleOf(row)) }} {{ currencyOf(row) }}</span></div>
                 <div class="bcs-price-row"><span class="bcs-price-label">划线价格</span><span class="bcs-old-value">{{ money(oldOf(row)) }} {{ currencyOf(row) }}</span></div>
-                <div class="bcs-price-row"><span class="bcs-price-label">促销价格</span><span class="bcs-price-value">{{ money(promoOf(row)) }} {{ currencyOf(row) }}</span></div>
-                <div class="bcs-price-row"><span class="bcs-price-label">对手价格</span><span class="bcs-price-value">{{ optionalMoney(competitorOf(row)) }}</span></div>
-                <div class="bcs-price-row"><span class="bcs-price-label">最低价格</span><span class="bcs-price-value">{{ optionalMoney(minOf(row)) }}</span></div>
-                <div class="bcs-price-row"><span class="bcs-price-label">最低价有效期</span><span class="bcs-price-value bcs-ellipsis" :title="minValidOf(row)">{{ minValidOf(row) }}</span></div>
+                <template v-if="expandedPrice.has(row.id)">
+                  <div class="bcs-price-row"><span class="bcs-price-label">促销价格</span><span class="bcs-price-value">{{ money(promoOf(row)) }} {{ currencyOf(row) }}</span></div>
+                  <div class="bcs-price-row"><span class="bcs-price-label">对手价格</span><span class="bcs-price-value">{{ optionalMoney(competitorOf(row)) }}</span></div>
+                  <div class="bcs-price-row"><span class="bcs-price-label">最低价格</span><span class="bcs-price-value">{{ optionalMoney(minOf(row)) }}</span></div>
+                  <div class="bcs-price-row"><span class="bcs-price-label">最低价有效期</span><span class="bcs-price-value bcs-ellipsis" :title="minValidOf(row)">{{ minValidOf(row) }}</span></div>
+                </template>
               </div>
               <div class="bcs-price-foot">
                 <button class="cell-btn detail-entry" title="查看售价明细（划线价 / 促销价 / 对手价 / 佣金）" @click="openPriceDetail(row)">明细</button>
+                <button class="cell-btn detail-entry" :aria-expanded="expandedPrice.has(row.id)" :title="expandedPrice.has(row.id) ? '收起价格明细' : '展开促销/对手/最低价'" @click="togglePriceExpand(row.id)">{{ expandedPrice.has(row.id) ? '收起' : '展开' }}</button>
                 <span v-if="priceIndexTag(row)" class="bcs-index" :class="priceIndexTag(row)?.kind" :title="priceIndexTag(row)?.text">
                   <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 1.8 L14.8 13.5 H1.2 Z" fill="currentColor"/><rect x="7.35" y="6.2" width="1.3" height="3.6" fill="#fff"/><rect x="7.35" y="10.6" width="1.3" height="1.3" fill="#fff"/></svg>
                   {{ priceIndexTag(row)?.text }}
@@ -1052,8 +1368,8 @@ onBeforeUnmount(() => {
                 <span v-else class="bcs-no-index">无价格指数</span>
               </div>
             </td>
-            <td class="numeric">{{ row.sales > 0 ? row.sales : '-' }}</td>
-            <td class="stock-col bcs-stock" :class="{ warn: row.stock > 0 && row.stock <= 10 }">
+            <td v-if="visibleColumns.sales" class="numeric">{{ row.sales > 0 ? row.sales : '-' }}</td>
+            <td v-if="visibleColumns.stock" class="stock-col bcs-stock" :class="{ warn: row.stock > 0 && row.stock <= 10 }">
               <div class="bcs-stock-inner">
                 <div class="bcs-stock-total">
                   <span>{{ row.stock }}</span>
@@ -1066,36 +1382,33 @@ onBeforeUnmount(() => {
                 <button v-if="hasMoreStocks(row)" class="bcs-stock-more" @click="openStockDetail(row)">查看更多</button>
               </div>
             </td>
-            <td><span class="cat" :title="categoryPath(row.category)">{{ categoryPath(row.category) || '-' }}</span></td>
-            <td><span class="badge">{{ row.store || '-' }}</span></td>
-            <td>{{ row.publisher || '-' }}</td>
-            <td class="time">{{ row.time || '-' }}</td>
-            <td class="note" :title="row.note">{{ row.note || '-' }}</td>
-            <td class="actions-col">
+            <td v-if="visibleColumns.category" class="col-category"><span class="cat" :title="categoryPath(row.category)">{{ categoryPath(row.category) || '-' }}</span></td>
+            <td v-if="visibleColumns.store" class="col-store"><span class="badge">{{ row.store || '-' }}</span></td>
+            <td v-if="visibleColumns.publisher">{{ row.publisher || '-' }}</td>
+            <td v-if="visibleColumns.time" class="time col-time" :title="row.time">{{ row.time || '-' }}</td>
+            <td v-if="visibleColumns.note" class="note" :title="row.note">{{ row.note || '-' }}</td>
+            <td v-if="visibleColumns.actions" class="actions-col">
               <div class="actions">
                 <div class="arow">
-                  <button class="link" @click="editProduct(row)">编辑</button>
-                  <button class="link" @click="attributeEditIds = [row.id]">改属性</button>
-                  <button class="link" :disabled="archivingId === row.id" @click="archiveOne(row)">
-                    {{ isArchived(row) ? '取消归档' : '归档' }}
-                  </button>
+                  <button class="link" title="编辑商品（从 Ozon 反读全量后进编辑器）" @click="editProduct(row)">编辑</button>
+                  <button class="link" title="快速修改价格与库存并推送 Ozon" @click="openPriceStock(row)">改价</button>
+                  <button class="link" title="人工调整单个特征属性" @click="attributeEditIds = [row.id]">改属性</button>
                 </div>
                 <div class="arow">
-                  <button class="link" @click="syncOne(row)">同步</button>
-                  <span class="vsep" aria-hidden="true"></span>
-                  <button class="link" :disabled="duplicatingId === row.id" @click="duplicateOne(row)">复制</button>
-                </div>
-                <div class="arow">
-                  <button class="link" :disabled="monitoringId === row.id" @click="monitorOne(row)">监控</button>
-                  <span class="vsep" aria-hidden="true"></span>
+                  <button class="link" title="单条同步（从 Ozon 回读）" @click="syncOne(row)">同步</button>
+                  <button class="link" :disabled="monitoringId === row.id" title="加入选品监控库" @click="monitorOne(row)">监控</button>
                   <div class="more">
-                    <button class="link more-btn" @click="toggleMore(row, $event)">更多 <MoreHorizontal :size="12" /></button>
+                    <button class="link more-btn" :aria-expanded="showMoreMenu === row.id" aria-label="更多操作" title="更多操作（复制/归档/明细/详情/删除）" @click="toggleMore(row, $event)">更多 <MoreHorizontal :size="12" /></button>
                   </div>
                 </div>
               </div>
             </td>
           </tr>
-          <tr v-if="!rows.length"><td colspan="15" class="empty">{{ loading ? '正在加载…' : '暂无在线商品。' }}</td></tr>
+          <tr v-if="!rows.length"><td :colspan="visibleColDefs.length" class="empty">
+            <template v-if="loading">正在加载商品…</template>
+            <template v-else-if="isFiltered()">当前筛选条件下暂无商品 <button class="cell-btn detail-entry" @click="clearFilters">清空筛选</button></template>
+            <template v-else>暂无在线商品。</template>
+          </td></tr>
         </tbody>
       </table>
     </div>
@@ -1107,10 +1420,12 @@ onBeforeUnmount(() => {
         class="more-menu"
         :style="{ left: moreMenuPos.x + 'px', top: moreMenuPos.y + 'px' }"
       >
+        <a href="#" :disabled="duplicatingId === moreMenuRow.id" @click.prevent="duplicateOne(moreMenuRow); closeMoreMenu()">复制草稿（到采集箱）</a>
+        <a href="#" :disabled="archivingId === moreMenuRow.id" @click.prevent="archiveOne(moreMenuRow); closeMoreMenu()">{{ isArchived(moreMenuRow) ? '取消归档' : '归档' }}</a>
         <a href="#" @click.prevent="openPriceStock(moreMenuRow); closeMoreMenu()">改价格库存</a>
         <a href="#" @click.prevent="openPriceDetail(moreMenuRow); closeMoreMenu()">价格明细</a>
         <a href="#" @click.prevent="viewDetail(moreMenuRow); closeMoreMenu()">查看详情</a>
-        <a href="#" class="danger" @click.prevent="deleteOne(moreMenuRow); closeMoreMenu()">删除商品</a>
+        <a href="#" class="danger" @click.prevent="deleteOne(moreMenuRow); closeMoreMenu()">删除商品（仅本地）</a>
       </div>
     </Teleport>
 
@@ -1139,8 +1454,7 @@ onBeforeUnmount(() => {
     <footer class="footer">
       <div class="footer-left">
         <span>已选 <strong>{{ selected.size }}</strong> 条</span>
-        <button class="btn sm" :disabled="busy" @click="openBatch">批量编辑</button>
-        <button class="btn sm danger" :disabled="busy || !selected.size" @click="batchDelete">批量删除</button>
+        <span class="footer-hint">批量操作在顶部「批量操作」菜单中</span>
       </div>
       <div class="footer-right-group">
         <span class="footer-right">共 <strong>{{ total }}</strong> 条数据</span>
@@ -1187,17 +1501,11 @@ onBeforeUnmount(() => {
         <header><h2>批量编辑 · 已选 {{ selected.size }} 条</h2><button class="x" @click="showBatch = false">×</button></header>
         <div class="dialog-body">
           <div class="grid2">
-            <div class="field"><label>统一售价调整</label>
-              <select v-model="batchForm.priceMode">
-                <option value="">不修改</option><option value="percent-10">降价 10%</option><option value="percent-20">降价 20%</option>
-                <option value="percent+10">涨价 10%</option><option value="fixed">设置固定价格</option>
-              </select>
-            </div>
-            <div class="field"><label>固定价格 (¥)</label><input type="number" step="0.01" v-model="batchForm.fixedPrice" placeholder="仅“设置固定价格”时生效" /></div>
             <div class="field"><label>设置分组</label><select v-model="batchForm.group"><option value="">不修改</option><option v-for="g in GROUP_OPTIONS" :key="g" :value="g">{{ g }}</option></select></div>
             <div class="field"><label>设置状态</label><select v-model="batchForm.status"><option value="">不修改</option><option value="onsale">在售中</option><option value="offline">已下架</option></select></div>
           </div>
           <div class="field full"><label>批量备注</label><textarea v-model="batchForm.note" rows="2" placeholder="追加备注内容…"></textarea></div>
+          <p class="hint">统一售价调整已下线：请单条在「改价格库存」里修改并推送到 Ozon。</p>
         </div>
         <footer class="dialog-foot">
           <button class="btn" @click="showBatch = false">取消</button>
@@ -1384,7 +1692,7 @@ h1{font-size:22px;font-weight:700}
 .table-hscroll::-webkit-scrollbar-thumb:hover{background:#8797ac}
 .table-scroll:focus-visible,.table-hscroll:focus-visible{outline:2px solid #74a9ee;outline-offset:-2px}
 table{border-collapse:separate;border-spacing:0;width:100%;min-width:1540px;font-size:13px;table-layout:fixed}
-th,td{padding:10px 12px;border-bottom:1px solid #ebeef5;vertical-align:middle;text-align:left}
+th,td{padding:8px 10px;border-bottom:1px solid #ebeef5;vertical-align:middle;text-align:left}
 th{font-weight:600;background:#fafbfc;color:#606266;position:sticky;top:0;z-index:2}
 td{overflow:hidden;text-overflow:ellipsis}
 .optimization-col{text-align:center;padding-inline:4px}
@@ -1394,9 +1702,10 @@ td{overflow:hidden;text-overflow:ellipsis}
 .thumb:disabled{cursor:default}
 .thumb img{width:100%;height:100%;object-fit:contain;display:block}
 /* hover 时图片就地放大 4 倍：从左上角展开、提升层级、加阴影（对齐旧版 .product-thumb:hover）。 */
-.thumb:hover{transform:scale(4);z-index:9999;box-shadow:0 12px 32px rgba(0,0,0,.25)}
+/* hover 放大关闭（v2 §B）：行高压缩后 4 倍放大遮行严重，仅保留点击看大图。 */
+.thumb:hover{box-shadow:0 4px 16px rgba(0,0,0,.12)}
 .thumb{transition:transform .25s cubic-bezier(.22,1,.36,1),box-shadow .25s ease;transform-origin:top left}
-td{overflow:visible}
+td{overflow:hidden}
 tbody tr, tbody td:nth-child(2){overflow:visible}
 /* ===== 操作列右固定：滚动横向时始终贴右，用左侧阴影与内容分隔 ===== */
 th.actions-col,td.actions-col{position:sticky;right:0;background:white;box-shadow:-6px 0 8px -6px #1f2d3d2e;z-index:1}
@@ -1449,6 +1758,7 @@ th.actions-col{background:#fafbfc;z-index:3}
 .rating-wrap{display:flex;flex-direction:column;align-items:center;gap:2px}
 .rating-cell{display:flex;align-items:center;gap:2px}
 .ring-expect{color:#d98200;font-size:12px;line-height:1.25;font-variant-numeric:tabular-nums;cursor:default}
+.ring-level{font-size:11px;color:#8492a6;line-height:1.25}
 .ring-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:42px;height:42px;padding:0;border:0;background:transparent;cursor:pointer;border-radius:50%;transition:background .15s}
 .ring-btn:hover{background:#f2f7ff}
 .ring-btn:focus-visible{outline:2px solid #1a73e8;outline-offset:1px}
@@ -1497,6 +1807,49 @@ th.actions-col{background:#fafbfc;z-index:3}
 .footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 2px 0;flex-shrink:0}
 .footer-left{display:flex;align-items:center;gap:10px}
 .footer-left span,.footer-right{font-size:13px;color:#5a6a7d}
+.footer-hint{font-size:12px;color:#a3aebd}
+/* ===== 概览条 + 评分图例（v2 M4/M10）===== */
+.overview-strip{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;margin-bottom:12px;background:#fff;border:1px solid #e4e8ee;border-radius:4px;font-size:13px;color:#5a6a7d;flex-shrink:0}
+.overview-item strong{color:#1f2d3d}
+.overview-sep{color:#c9cdd4}
+.score-legend{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:12px;color:#8492a6}
+.legend-dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.legend-dot.good{background:#16803c}.legend-dot.mid{background:#1a73e8}.legend-dot.bad{background:#c73535}
+.sel-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:16px;padding:0 4px;border-radius:8px;background:#1a73e8;color:#fff;font-size:11px;line-height:1}
+/* ===== 高级筛选 + 更多状态 + 批量/列设置菜单 ===== */
+.advanced-filters{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px;margin-bottom:12px;background:#fff;border:1px dashed #dcdfe6;border-radius:4px;font-size:13px;color:#5a6a7d;flex-shrink:0}
+.advanced-field{display:inline-flex;align-items:center;gap:6px}
+.advanced-field select{border:1px solid #dcdfe6;border-radius:4px;padding:6px 8px;font-size:13px;background:#fff}
+.advanced-hint{font-size:12px;color:#a3aebd}
+.more-status{position:relative;display:inline-flex}
+.more-tab{border-radius:16px}
+.more-status-panel{position:absolute;left:0;top:calc(100% + 4px);z-index:20;display:flex;gap:6px;flex-wrap:wrap;background:#fff;border:1px solid #e4e8ee;border-radius:6px;box-shadow:0 8px 24px #1f2d3d26;padding:8px;min-width:220px}
+.batch-wrap{position:relative}
+.batch-menu{position:absolute;left:0;top:calc(100% + 4px);z-index:30;min-width:190px;background:#fff;border:1px solid #e4e8ee;border-radius:6px;box-shadow:0 8px 24px #1f2d3d26;padding:4px;display:flex;flex-direction:column}
+.batch-item{display:flex;align-items:center;gap:6px;border:0;background:none;padding:7px 10px;font-size:13px;color:#1f2d3d;border-radius:4px;cursor:pointer;text-align:left;white-space:nowrap}
+.batch-item:hover:not(:disabled){background:#ecf5ff}
+.batch-item:disabled{opacity:.45;cursor:default}
+.batch-item.danger{color:#e64545}
+.column-settings{position:relative}
+.column-settings-panel{position:absolute;left:0;top:calc(100% + 4px);z-index:30;min-width:180px;background:#fff;border:1px solid #e4e8ee;border-radius:6px;box-shadow:0 8px 24px #1f2d3d26;padding:8px;display:flex;flex-direction:column;gap:4px}
+.column-check{display:flex;align-items:center;gap:6px;font-size:13px;color:#1f2d3d;cursor:pointer;white-space:nowrap}
+/* ===== 表格密度 / 排序表头 / 截断（v2 M1：总宽 ≤1290px 一屏、行高 90–120px）===== */
+.sort-btn{border:0;background:none;font:inherit;font-weight:600;color:inherit;cursor:pointer;padding:0;display:inline-flex;align-items:center;gap:2px}
+.sort-btn:hover{color:#1a73e8}
+.sort-btn:focus-visible{outline:2px solid #1a73e8;outline-offset:1px}
+.thead-legend{margin-left:4px;font-size:11px;font-weight:400;color:#a3aebd}
+.product-cell{min-width:0}
+.product-sub-ids{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+td.cat-cell{text-overflow:ellipsis}
+.col-category .cat{overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
+.col-time{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.more-menu a[disabled]{opacity:.45;pointer-events:none}
+/* ===== 窄屏 ≤1100px：次要列隐藏 + 工具栏换行（v2 P2 最小响应式）===== */
+@media (max-width:1100px){
+  .col-category,.col-store{display:none}
+  .toolbar-right{flex-wrap:wrap}
+  .search input{width:140px}
+}
 .footer-right-group{display:flex;align-items:center;gap:14px}
 .pager{display:flex;align-items:center;gap:4px}
 .pg{min-width:26px;height:26px;padding:0 6px;border:1px solid #dcdfe6;background:#fff;border-radius:4px;color:#1f2d3d;font-size:13px;line-height:1;cursor:pointer;transition:border-color .15s,color .15s}
