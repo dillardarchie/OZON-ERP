@@ -186,7 +186,7 @@ function emitFinish(taskId: string, runtime: RuntimeState, task: OptimizeTask): 
     let level: 'error' | 'info' | 'success' | 'warning' = 'success'
     if (task.unknown) level = 'warning'
     else if (task.incomplete || summary.failed || summary.partial || summary.interrupted) level = 'error'
-    else if (summary.pendingSubmission) level = 'warning'
+    else if (summary.pendingSubmission || summary.pendingReview) level = 'warning'
     else if (!summary.done && summary.cancelled) level = 'info'
     else if (!summary.done && !summary.partial && !summary.skipped) level = 'info'
     toast(text, level)

@@ -559,7 +559,11 @@ const terminalTitle = computed(() => {
   const current = activeTask.value
   const summary = terminalSummary.value
   if (!current || !summary) return '处理结束'
-  if (current.status === 'pending_confirmation') return '本地处理结束 · 待平台确认'
+  if (current.status === 'pending_confirmation') {
+    if (pendingReviewCount.value && pendingPlatform.value) return '本地处理结束 · 富内容草稿待确认 / 待平台确认'
+    if (pendingReviewCount.value) return '本地处理结束 · 富内容草稿待确认'
+    return '本地处理结束 · 待平台确认'
+  }
   if (current.unknown) return '提交结果未知 · 需核对'
   if (current.status === 'cancelled') return '任务已取消'
   if (current.incomplete) return '任务部分完成 · 其余需核对'

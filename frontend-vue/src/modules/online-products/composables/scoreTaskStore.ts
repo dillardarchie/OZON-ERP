@@ -581,16 +581,19 @@ export function summarizeProgress(progressList: BatchProgress[]): OptimizeTaskSu
     pendingReview: 0,
   }
   for (const group of progressList) {
+    const items = group.items ?? []
+    const pendingItems = items.filter((item) => isRichDraftPending(item))
+    const pendingAsFailed = pendingItems.filter((item) => String(item.status) === 'failed').length
     summary.total += num(group.total)
     summary.done += num(group.done)
     summary.partial += num(group.partial)
     summary.skipped += num(group.skipped)
-    summary.failed += num(group.failed)
+    // 后端若把待确认草稿条目计为 failed，前端汇总与展示统一按待确认处理，不算失败。
+    summary.failed += Math.max(0, num(group.failed) - pendingAsFailed)
     summary.cancelled += num(group.cancelled)
     summary.pendingSubmission += num(group.pending_submission)
-    const derivedPendingReview = (group.items ?? []).filter((item) => isRichDraftPending(item)).length
-    summary.pendingReview += Math.max(num(group.pending_review), derivedPendingReview)
-    summary.interrupted += (group.items ?? []).filter((item) => item.status === 'interrupted').length
+    summary.pendingReview += Math.max(num(group.pending_review), pendingItems.length)
+    summary.interrupted += items.filter((item) => item.status === 'interrupted').length
   }
   return summary
 }

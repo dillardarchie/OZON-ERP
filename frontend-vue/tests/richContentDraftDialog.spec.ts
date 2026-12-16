@@ -332,6 +332,34 @@ describe('RichContentDraftDialog 富内容草稿预览与确认', () => {
     expect(mocks.http.post).toHaveBeenCalledTimes(1)
   })
 
+  it('确认接口返回 HTTP 200 但 status=unknown：显示结果未知并锁定，绝不自动重试', async () => {
+    mocks.http.post.mockResolvedValueOnce({
+      data: { draftId: 501, version: 2, contentHash: 'a'.repeat(64), status: 'unknown', taskId: '', message: '提交结果未知，请人工核对 Ozon 状态。', idempotent: false },
+    })
+    const wrapper = mountDialog()
+    await flushPromises()
+    await confirmButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(mocks.http.post).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-notice="unknown"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('提交结果未知')
+    expect(wrapper.emitted('confirmed')).toBeFalsy()
+    expect(confirmButton(wrapper).attributes('disabled')).toBeDefined()
+  })
+
+  it('确认接口返回 HTTP 200 但 status=failed：展示后端失败原因且不发出 confirmed 事件', async () => {
+    mocks.http.post.mockResolvedValueOnce({
+      data: { draftId: 501, version: 2, contentHash: 'a'.repeat(64), status: 'failed', taskId: '', message: '提交被 Ozon 拒绝：bad request', idempotent: false },
+    })
+    const wrapper = mountDialog()
+    await flushPromises()
+    await confirmButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-notice="error"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('提交被 Ozon 拒绝')
+    expect(wrapper.emitted('confirmed')).toBeFalsy()
+  })
+
   it('取消/关闭不调用 confirm', async () => {
     const wrapper = mountDialog()
     await flushPromises()

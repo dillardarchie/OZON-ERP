@@ -11,7 +11,7 @@ vi.mock('@/shared/toast', () => ({ toast: mocks.toast }))
 import BatchOptimizeDialog from '../src/modules/online-products/components/BatchOptimizeDialog.vue'
 import MediaOptimizationDetails from '../src/modules/online-products/components/MediaOptimizationDetails.vue'
 import { __resetScoreOptimizeRuntimeForTests } from '../src/modules/online-products/composables/useScoreOptimizeFlow'
-import { resetTaskRegistryForTests } from '../src/modules/online-products/composables/scoreTaskStore'
+import { resetTaskRegistryForTests, summarizeProgress } from '../src/modules/online-products/composables/scoreTaskStore'
 
 function makeDraftDetail() {
   const validation = { valid: true, schema: 'Draft7', layout: 'chess', blockCount: 1, warnings: [] }
@@ -170,5 +170,19 @@ describe('富内容草稿待确认状态与入口', () => {
     expect(wrapper.find('.draft-dialog').text()).toContain('已提交，待回读确认')
     expect(progressCalls).toBeGreaterThanOrEqual(2)
     expect(wrapper.find('.result-table .badge').text()).toContain('待平台确认')
+  })
+
+  it('summarizeProgress：后端即使把待确认草稿条目计入 failed，也不计失败并计入 pendingReview', () => {
+    const summary = summarizeProgress([{
+      groupId: 'g2', status: 'finished_pending', total: 1, done: 0, running: 0, skipped: 0, failed: 1,
+      partial: 0, cancelled: 0, pending_submission: 0, pending_review: 1,
+      items: [{
+        id: 1, status: 'failed', draftId: 88, draftStatus: 'pending_review',
+        media: { richContent: { status: 'pending_review', draftId: 88, draftVersion: 1, contentHash: 'f'.repeat(64) } },
+      }],
+    }])
+    expect(summary.failed).toBe(0)
+    expect(summary.pendingReview).toBe(1)
+    expect(summary.done).toBe(0)
   })
 })

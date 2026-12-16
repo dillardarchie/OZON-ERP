@@ -179,4 +179,41 @@ describe('ContentOptimizerView 优化历史中的富内容草稿待确认', () =
     expect(wrapper.find('.draft-dialog').text()).toContain('富内容草稿预览与确认')
     wrapper.unmount()
   })
+
+  it('确认后刷新历史：后端返回 status=pending_submission + draftStatus=pending_readback 时显示已提交待回读', async () => {
+    mocks.http.get.mockImplementation(async (url: string) => {
+      if (url === '/api/online-products') return { data: { list: [], total: 0 } }
+      if (url === '/api/content-optimizer/history') {
+        return {
+          data: {
+            items: [{
+              id: 9,
+              sku: 'SKU-1',
+              title: '商品一',
+              status: 'pending_submission',
+              phase: 'pending_confirmation',
+              draftId: 77,
+              draftVersion: 1,
+              draftStatus: 'pending_readback',
+              contentHash: 'e'.repeat(64),
+              media: { richContent: { status: 'submitted', draftId: 77, draftVersion: 1, contentHash: 'e'.repeat(64) } },
+              resultNote: '富内容草稿已人工确认并提交 Ozon 审核，等待回读。',
+              createdAt: '2026-12-17 10:01:00',
+            }],
+          },
+        }
+      }
+      return { data: {} }
+    })
+    const wrapper = mount(ContentOptimizerView, {
+      global: { stubs, directives: { loading: () => undefined } },
+    })
+    await flushPromises()
+    await flushPromises()
+    const historyBlock = wrapper.find('.history-block')
+    expect(historyBlock.exists()).toBe(true)
+    expect(historyBlock.text()).toContain('已提交，待回读')
+    expect(historyBlock.text()).not.toContain('富内容草稿待确认')
+    wrapper.unmount()
+  })
 })

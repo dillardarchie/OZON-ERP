@@ -41,7 +41,7 @@ import {
   loadTaskRegistry,
   removeTask,
 } from '../composables/scoreTaskStore'
-import { extractRichDraftRef, isRichDraftPending } from '../utils/richDraft'
+import { extractDraftStatus, extractRichDraftRef, isRichDraftPending } from '../utils/richDraft'
 import type {
   ImproveAttribute,
   OptimizeScopeItem,
@@ -866,7 +866,11 @@ function historyPending(row: HistoryRow): boolean {
   return isRichDraftPending(row)
 }
 function historyStatusLabel(row: HistoryRow): string {
-  return historyPending(row) ? '富内容草稿待确认' : (STATUS_LABELS[row.status] || row.status)
+  if (historyPending(row)) return '富内容草稿待确认'
+  const draftStatus = extractDraftStatus(row)
+  if (draftStatus === 'pending_readback' || draftStatus === 'submitted') return '已提交，待回读'
+  if (draftStatus === 'platform_normalized') return '平台已改写，待核对'
+  return STATUS_LABELS[row.status] || row.status
 }
 function openHistoryDraft(row: HistoryRow) {
   const id = historyDraftId(row)

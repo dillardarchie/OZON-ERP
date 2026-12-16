@@ -121,6 +121,36 @@ export function extractRichDraftRef(raw: unknown): RichDraftRef {
   }
 }
 
+function firstNonEmptyString(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value
+  }
+  return ''
+}
+
+/** 读取后端 history/progress 行里的草稿提交状态（draftStatus / media.richContent.status / report_after.draft.status）。 */
+export function extractDraftStatus(raw: unknown): string {
+  const row = asRecord(raw) ?? {}
+  const media = asRecord(row.media) ?? {}
+  const mediaRich = asRecord(media.richContent) ?? asRecord(media.rich_content) ?? asRecord(media.richcontent) ?? {}
+  const reportAfter = maybeJson(row.report_after)
+    ?? maybeJson(row.reportAfter)
+    ?? maybeJson(row.record?.report_after)
+    ?? maybeJson(row.record?.reportAfter)
+    ?? maybeJson(row.result?.report_after)
+  const reportMedia = asRecord(reportAfter?.media) ?? {}
+  const reportRich = asRecord(reportMedia.richContent) ?? asRecord(reportMedia.rich_content) ?? {}
+  return firstNonEmptyString(
+    row.draftStatus,
+    row.draft_status,
+    asRecord(row.draft)?.status,
+    asRecord(row.result?.draft)?.status,
+    asRecord(reportAfter?.draft)?.status,
+    mediaRich.status,
+    reportRich.status,
+  )
+}
+
 export function isRichDraftPending(raw: unknown): boolean {
   return extractRichDraftRef(raw).pending
 }
