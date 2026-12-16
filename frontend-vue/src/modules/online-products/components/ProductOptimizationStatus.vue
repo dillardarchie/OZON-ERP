@@ -56,7 +56,7 @@ function closePop() { anchor.value = null }
     <span class="opt-status-badge" :class="state.tone">{{ state.label }}</span>
     <time v-if="time" class="opt-status-time" :datetime="result?.at?.replace(' ', 'T')">{{ time }}</time>
     <button v-if="state.retry" class="opt-status-retry" type="button" :disabled="retryDisabled"
-      :title="retryDisabled ? '请等待本页操作完成' : '打开本商品的优化选项，确认后提交'" @click.stop="emit('retry')">重新提交</button>
+      :title="retryDisabled ? '请等待本页操作完成' : '优化本商品（打开评分优化选项，确认后提交）'" @click.stop="emit('retry')">优化本商品</button>
 
     <Teleport to="body">
       <div v-if="anchor" class="opt-status-pop" role="tooltip"
@@ -64,7 +64,7 @@ function closePop() { anchor.value = null }
         <div v-if="result?.scoreBefore != null">优化前评分：{{ score(result.scoreBefore) }}</div>
         <div v-if="result?.scoreExpected != null">{{ result.scoreSynced ? '优化后' : '预计优化后' }}：{{ score(result.scoreExpected) }}<template v-if="!result.scoreSynced">（约 5 分钟同步官方）</template></div>
         <div v-if="fullTime">时间：{{ fullTime }}</div>
-        <div v-if="state.retry">可重新提交上次回写参数</div>
+        <div v-if="state.retry">可再次优化本商品（以当前缺口重新生成选项）</div>
       </div>
     </Teleport>
   </div>

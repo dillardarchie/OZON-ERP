@@ -11,20 +11,17 @@
   动作 type 与模块的归属由 ACTION_MODULE 推导：契约的 Action 不带 module 字段。
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RefreshCw, XCircle } from 'lucide-vue-next'
 
 import { toast } from '@/shared/toast'
 
 import {
   actionTypesToFlags,
-  cancelBatch,
-  fetchBatchProgress,
   fetchPlan,
-  preflightBatch,
   recheckScores,
-  startBatch,
 } from '../api/contentOptimizer'
+import { useScoreOptimizeFlow } from '../composables/useScoreOptimizeFlow'
 import type {
   BatchProgress,
   GapActionType,
@@ -93,17 +90,8 @@ const executing = ref(false)
 const errorText = ref('')
 const planData = ref<ScorePlanResponse | null>(null)
 const selected = ref<Set<string>>(new Set())
-const progress = ref<BatchProgress | null>(null)
 const recheck = ref<RecheckResponse | null>(null)
-const runningGroupId = ref('')
-
-let timer: number | null = null
-let disposed = false
-
-onBeforeUnmount(() => {
-  disposed = true
-  stopPolling()
-})
+const flow = useScoreOptimizeFlow()
 
 function rowKey(id: number, index: number, type: GapActionType): string {
   return `${id}-${index}-${type}`
@@ -144,16 +132,20 @@ const moduleChips = computed(() =>
   })),
 )
 
-const progressPercent = computed(() => {
-  const current = progress.value
-  if (!current) return 0
-  if (typeof current.percent === 'number') return Math.min(100, Math.max(0, Math.round(current.percent)))
-  if (!current.total) return 0
-  const settled = num(current.done) + num(current.skipped) + num(current.failed)
-  return Math.min(100, Math.round((settled / current.total) * 100))
-})
+const progressPercent = computed(() => flow.percent.value)
 
-const progressStatus = computed<'warning' | ''>(() => ((progress.value?.failed ?? 0) > 0 ? 'warning' : ''))
+const progressStatus = computed<'warning' | ''>(() =>
+  flow.progressList.value.some((item) => num(item.failed) > 0) ? 'warning' : '',
+)
+
+const flowProgressText = computed(() => {
+  const groups = flow.progressList.value
+  if (!groups.length) return ''
+  const done = groups.reduce((sum, item) => sum + num(item.done) + num(item.partial), 0)
+  const total = groups.reduce((sum, item) => sum + num(item.total), 0)
+  const failed = groups.reduce((sum, item) => sum + num(item.failed), 0)
+  return `${done}/${total} 完成 · 失败 ${failed}`
+})
 
 const recheckRows = computed(() =>
   (recheck.value?.items ?? []).map((item) => ({ ...item, label: labelOf(item.id) })),
@@ -175,13 +167,6 @@ const recheckModules = computed(() => {
 function labelOf(id: number): string {
   const hit = props.items.find((item) => item.id === id)
   return hit?.title || hit?.sku || `#${id}`
-}
-
-function stopPolling() {
-  if (timer !== null) {
-    window.clearTimeout(timer)
-    timer = null
-  }
 }
 
 function toggle(key: string) {
@@ -206,9 +191,8 @@ function toggleAll(value: unknown) {
 }
 
 async function load() {
-  stopPolling()
+  flow.stopPolling()
   planData.value = null
-  progress.value = null
   recheck.value = null
   selected.value = new Set()
   errorText.value = ''
@@ -237,35 +221,6 @@ async function load() {
   }
 }
 
-function waitProgress(groupId: string): Promise<BatchProgress | null> {
-  return new Promise<BatchProgress | null>((resolve, reject) => {
-    let last: BatchProgress | null = null
-    const tick = async () => {
-      if (disposed) {
-        resolve(last)
-        return
-      }
-      try {
-        const data = await fetchBatchProgress(groupId)
-        last = data
-        progress.value = data
-        if (['pending', 'running', 'cancelling'].includes(data.status)) {
-          timer = window.setTimeout(() => void tick(), 1500)
-          return
-        }
-        if (data.status === 'failed') {
-          reject(new Error('批量优化任务失败，已停止复评'))
-          return
-        }
-        resolve(last)
-      } catch (error) {
-        reject(error instanceof Error ? error : new Error(String(error)))
-      }
-    }
-    void tick()
-  })
-}
-
 async function execute() {
   if (executing.value) return
   const rows = selectedRows.value
@@ -278,24 +233,32 @@ async function execute() {
   const flags = actionTypesToFlags(types)
   executing.value = true
   errorText.value = ''
-  progress.value = null
   recheck.value = null
   const startedAt = Date.now()
   try {
+    let failed = 0
     if (Object.keys(flags).length > 0) {
-      const preflight = await preflightBatch({ ids, flags })
-      if (!preflight.ready) {
-        const blocking = (preflight.checks ?? []).filter((check) => !check.ok)
-        errorText.value = '启动前检查未通过：' + (blocking.length
-          ? blocking.map((check) => (check.detail ? `${check.label}（${check.detail}）` : check.label)).join('；')
-          : '缺少运行条件')
-        return
+      // 执行路径统一走 useScoreOptimizeFlow（v2 M5）：分批建组 + 统一轮询 + 活跃任务键共写。
+      // onFinish 里只记录失败数，不提前复评；复评在 start() 返回（已轮询到终态或首轮）后统一执行。
+      let finishProgresses: BatchProgress[] = []
+      const started = await flow.start(
+        { ids, flags },
+        { onFinish: (progresses) => { finishProgresses = progresses } },
+      )
+      if (!started) throw new Error('启动失败：没有可提交的商品')
+      toast(`已启动评分优化：${started.total} 个商品`, 'success')
+      // 等待全部批次终态（分批串行建组后统一轮询已在 composable 内完成，这里等终态回调）
+      if (flow.isRunning.value) {
+        await new Promise<void>((resolve) => {
+          const check = () => {
+            if (finishProgresses.length || !flow.isRunning.value) resolve()
+            else window.setTimeout(check, 500)
+          }
+          check()
+        })
       }
-      const started = await startBatch({ ids, flags })
-      runningGroupId.value = started.groupId
-      toast(`已启动批量优化：${started.total} 个商品`, 'success')
-      const finalProgress = await waitProgress(started.groupId)
-      const failed = finalProgress?.failed ?? 0
+      failed = (finishProgresses.length ? finishProgresses : flow.progressList.value)
+        .reduce((sum, item) => sum + num(item.failed), 0)
       if (failed > 0) toast(`${failed} 个商品执行失败，其余已进入复评`, 'warning')
     }
 
@@ -313,19 +276,12 @@ async function execute() {
     toast(errorText.value, 'error')
   } finally {
     executing.value = false
-    runningGroupId.value = ''
-    stopPolling()
+    flow.stopPolling()
   }
 }
 
 async function cancel() {
-  if (!runningGroupId.value) return
-  try {
-    await cancelBatch(runningGroupId.value)
-    toast('已请求取消，当前商品处理完后停止', 'info')
-  } catch (error) {
-    toast('取消失败：' + (error as Error).message, 'error')
-  }
+  await flow.cancel()
 }
 
 watch(
@@ -411,15 +367,15 @@ watch(
 
       <el-empty v-else-if="!loading && !errorText" description="没有可执行的提拉动作" />
 
-      <section v-if="executing || progress" class="plan-progress">
+      <section v-if="executing || flow.progressList.value.length" class="plan-progress">
         <div class="progress-head">
           <span>执行进度 {{ progressPercent }}%</span>
-          <span v-if="progress" class="progress-num">
-            {{ progress.done }}/{{ progress.total }} 完成 · 失败 {{ progress.failed }}
+          <span v-if="flow.progressList.value.length" class="progress-num">
+            {{ flowProgressText }}
           </span>
         </div>
         <el-progress :percentage="progressPercent" :status="progressStatus || undefined" />
-        <el-button v-if="executing && runningGroupId" size="small" text type="danger" @click="cancel">
+        <el-button v-if="executing && flow.activeGroupIds.value.length" size="small" text type="danger" @click="cancel">
           <XCircle :size="13" />
           取消剩余商品
         </el-button>

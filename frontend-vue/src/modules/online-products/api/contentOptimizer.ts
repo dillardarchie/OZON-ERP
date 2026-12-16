@@ -39,6 +39,8 @@ export interface PreflightCheck {
   key: string
   label: string
   ok: boolean
+  required?: boolean
+  message?: string
   detail?: string
 }
 
@@ -86,8 +88,8 @@ export function actionTypesToFlags(types: GapActionType[]): BatchOptimizeFlags {
   const merged: BatchOptimizeFlags = {}
   for (const type of types) {
     const flags = ACTION_TO_FLAGS[type] ?? {}
-    for (const [key, value] of Object.entries(flags) as [keyof BatchOptimizeFlags, boolean | undefined][]) {
-      if (value) merged[key] = true
+    for (const [key, value] of Object.entries(flags)) {
+      if (value === true) (merged as Record<string, boolean | number>)[key] = value
     }
   }
   return merged
@@ -107,8 +109,14 @@ export async function preflightBatch(payload: { ids: number[]; flags: BatchOptim
   return data
 }
 
+/** 统一批量载荷：三条路径（弹窗手勾 / 提拉计划 / 一键优化）共用同一形态。 */
+export interface BatchPayload {
+  ids: number[]
+  flags: BatchOptimizeFlags
+}
+
 /** 启动批量优化（后台编排，进度用 groupId 轮询）。 */
-export async function startBatch(payload: { ids: number[]; flags: BatchOptimizeFlags }) {
+export async function startBatch(payload: BatchPayload) {
   const { data } = await http.post<BatchStartResponse>('/api/content-optimizer/batch', payload)
   return data
 }
@@ -120,6 +128,11 @@ export async function fetchBatchProgress(groupId: string) {
 
 export async function cancelBatch(groupId: string) {
   await http.post(`/api/content-optimizer/batch/cancel/${groupId}`)
+}
+
+/** 刷新单条优化历史的 Ozon 回读结果（不重提，只回读）。路径 A 历史行为，收敛到 api 层（v2 M5）。 */
+export async function refreshHistoryOzonResult(historyId: number) {
+  await http.post(`/api/content-optimizer/history/${historyId}/refresh`)
 }
 
 /** 既有接口：全量同步 Ozon 内容评分（未评级商品走这里或 recheck）。 */

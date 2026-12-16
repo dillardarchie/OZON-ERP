@@ -35,6 +35,46 @@ export function formatPoints(value: unknown): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1)
 }
 
+/**
+ * 评分口径统一（v2 冻结）：
+ * - 官方分（content_groups / content_score）为唯一展示口径，未评级显示「未评级」。
+ * - 公式预估分必须带「预估」标注，不得冒充官方分（后端未评级时可能回落公式分到 total，必须用下函数判定）。
+ */
+export type ScoreDisplayKind = 'official' | 'estimated' | 'unrated'
+
+export function scoreDisplayKind(score: { ready?: boolean; source?: string; scoreSource?: string } | undefined | null): ScoreDisplayKind {
+  if (!score) return 'unrated'
+  if (score.scoreSource === 'estimated') return 'estimated'
+  if (score.scoreSource === 'official' || score.scoreSource === 'unrated') return score.scoreSource
+  if (score.ready === false || score.source === 'unrated') return 'unrated'
+  return 'official'
+}
+
+/** 评分环/圆环配色冻结口径（v2 M4）：≥80 绿 #16803c / 50–79 蓝 #1a73e8 / <50 红 #c73535（在线商品页现状三档，本期不改橙）。 */
+export function officialScoreColor(total: unknown): string {
+  const n = num(total)
+  if (n >= 80) return '#16803c'
+  if (n >= 50) return '#1a73e8'
+  return '#c73535'
+}
+
+/** 评分图例（与 officialScoreColor 同口径，供列表/弹窗/内容中心共用文案）。 */
+export const OFFICIAL_SCORE_LEGEND: Array<{ label: string; color: string }> = [
+  { label: '≥80', color: '#16803c' },
+  { label: '50–79', color: '#1a73e8' },
+  { label: '<50', color: '#c73535' },
+]
+
+/** 缓存时间文案：官方评级由 Ozon 计算，本地缓存时间仅作同步提示。 */
+export function formatCachedAt(syncedAt: string | null | undefined): string {
+  if (!syncedAt) return '缓存 —'
+  const date = new Date(syncedAt)
+  if (Number.isNaN(date.getTime())) return `缓存 ${syncedAt}`
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  return `缓存 ${hh}:${mm}`
+}
+
 /** 达成率 0~1。 */
 export function rate(points: unknown, maxPoints: unknown): number {
   const max = num(maxPoints)
@@ -78,7 +118,14 @@ export function currentToTarget(current: unknown, target: unknown): string {
 }
 
 /** "未评级" 判定：未同步官方评级，或后端明确标记 ready=false。 */
-export function isUnrated(score: { ready?: boolean; source?: string } | undefined | null): boolean {
+export function isUnrated(score: { ready?: boolean; source?: string; scoreSource?: string } | undefined | null): boolean {
   if (!score) return true
-  return score.ready === false || score.source === 'unrated'
+  return scoreDisplayKind(score) !== 'official'
+}
+
+/** 是否为公式预估分（未评级回落公式计算，必须标注「预估」）。 */
+export function isEstimated(score: { ready?: boolean; source?: string; scoreSource?: string } | undefined | null): boolean {
+  if (!score) return false
+  if (score.scoreSource) return score.scoreSource === 'estimated'
+  return score.ready === false && score.source !== 'official'
 }
