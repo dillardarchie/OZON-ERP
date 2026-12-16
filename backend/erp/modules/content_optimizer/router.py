@@ -43,10 +43,18 @@ class BatchFilter(BaseModel):
     keyword: str | None = None
 
 
+class BatchItemBody(BaseModel):
+    """逐商品动作：每个 item 的 7 个内容动作独立归一化，不与组级或其他商品合并。"""
+    id: int
+    flags: dict[str, Any] = Field(default_factory=dict)
+
+
 class BatchBody(BaseModel):
     ids: list[int] = Field(default_factory=list)
     skus: list[str] = Field(default_factory=list)
     flags: dict[str, Any] = Field(default_factory=dict)
+    # 逐件动作映射；与旧 ids+flags 兼容（旧形态展开为每件同样 flags）。
+    items: list[BatchItemBody] = Field(default_factory=list)
     # 与 ids/skus 并存：三者同时传时按 ids+skus ∪ filter 解析后去重。
     filter: BatchFilter | None = None
 
@@ -119,11 +127,15 @@ def _resolve_filter_items(session: Session, flt: BatchFilter | None) -> list[dic
     return collected
 
 
+def _requested_ids(body: BatchBody) -> list[int]:
+    return list(dict.fromkeys([*body.ids, *(row.id for row in body.items)]))
+
+
 def _resolve_batch_items(
     session: Session, body: BatchBody,
 ) -> list[dict[str, Any]]:
-    """ids + skus + filter 并集去重；超上限直接报错（绝不悄悄截断）。"""
-    items = _resolve_items(session, body.ids, body.skus)
+    """ids + items[].id + skus + filter 并集去重；超上限直接报错（绝不悄悄截断）。"""
+    items = _resolve_items(session, _requested_ids(body), body.skus)
     seen = {int(item["id"]) for item in items}
     for item in _resolve_filter_items(session, body.filter):
         if int(item["id"]) not in seen:
@@ -134,23 +146,86 @@ def _resolve_batch_items(
     return items
 
 
-def _readiness_checks(session: Session, items: list[dict[str, Any]], flags: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _missing_selectors(body: BatchBody, items: list[dict[str, Any]]) -> tuple[list[int], list[str]]:
+    """显式 ids/items/skus 中未解析到的选择器；filter 是库内集合不做全命中校验。"""
+    resolved_ids = {int(item["id"]) for item in items}
+    resolved_skus = {str(item.get("sku") or "") for item in items}
+    missing_ids = [item_id for item_id in _requested_ids(body) if item_id not in resolved_ids]
+    missing_skus = list(dict.fromkeys(
+        str(sku) for sku in body.skus if str(sku) not in resolved_skus
+    ))
+    return missing_ids, missing_skus
+
+
+def _has_action(flags: dict[str, Any]) -> bool:
+    return any(bool(flags.get(key)) for key in service.ACTION_FLAG_KEYS)
+
+
+def _normalized_item_flags(body: BatchBody, items: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """请求 → {商品id: 独立归一化 flags}。
+
+    有 ``items`` 时只从每个 item 自身读取动作键；组级 ``flags`` 仅提供共享策略
+    （skipOptimized / retouchTemplateId），绝不把组级动作或其它 item 的动作合并进来。
+    旧 ``{ids, flags}`` 请求把同一份 flags 展开到每个选中商品，保持兼容。
+    """
+    if not body.items:
+        normalized = service.normalize_flags(body.flags)
+        return {int(item["id"]): dict(normalized) for item in items}
+    raw_by_id: dict[int, dict[str, Any]] = {}
+    for entry in body.items:
+        raw_by_id[int(entry.id)] = dict(entry.flags or {})
+    shared = service.shared_flags(body.flags)
+    result: dict[int, dict[str, Any]] = {}
+    for item in items:
+        item_id = int(item["id"])
+        raw = raw_by_id.get(item_id)
+        if raw is None:
+            result[item_id] = service.normalize_flags(shared)
+            continue
+        combined = dict(shared)
+        for key, value in raw.items():
+            if key in service.SHARED_FLAG_KEYS or key in service.ACTION_FLAG_KEYS:
+                combined[key] = value
+        result[item_id] = service.normalize_flags(combined)
+    return result
+
+
+def _readiness_checks(session: Session, items: list[dict[str, Any]], flags: dict[str, Any], *,
+                      item_flags: dict[int, dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-    normalized = service.normalize_flags(flags)
-    selected = any(normalized[key] for key in service.VALID_FLAGS if key != "skipOptimized")
+    normalized_single = service.normalize_flags(flags)
+    flags_by_item: dict[int, dict[str, Any]] | None = None
+    if item_flags is not None:
+        flags_by_item = {int(key): service.normalize_flags(value) for key, value in item_flags.items()}
+        shared = service.shared_flags(flags)
+        all_flags = [flags_by_item.get(int(item["id"]), service.normalize_flags(shared)) for item in items]
+        if not all_flags:
+            all_flags = [service.normalize_flags(shared)]
+    else:
+        all_flags = [normalized_single]
+    action_flags_list = [row for row in all_flags if _has_action(row)]
+    selected = bool(action_flags_list)
     checks.append({"key": "selection", "label": "优化内容已选择", "ok": selected,
                    "required": True, "message": "至少勾选一个优化项目。" if not selected else "已选择优化项目。"})
     tables_ok = batch.has_database_tables(session)
     checks.append({"key": "optimizer_tables", "label": "优化记录数据库表", "ok": tables_ok,
                    "required": True, "message": "表已就绪。" if tables_ok else "优化记录或进度表结构未就绪；请先运行 GeekOzon Alembic 迁移。"})
     ids = [int(item.get("id") or 0) for item in items]
+
+    def item_action_flags(item: dict[str, Any]) -> dict[str, Any]:
+        if flags_by_item is not None:
+            return flags_by_item.get(int(item["id"]), service.normalize_flags(service.shared_flags(flags)))
+        return normalized_single
+
+    sync_only_ids = [int(item["id"]) for item in items if not _has_action(item_action_flags(item))]
+    actionable_items = [item for item in items if _has_action(item_action_flags(item))]
     checks.append({"key": "products", "label": "所选在线商品", "ok": bool(items), "required": True,
                    "message": f"已解析 {len(items)} 个商品。" if items else "未找到有效在线商品。"})
-    needs_ozon = bool(items and selected)
+    needs_ozon = bool(actionable_items)
     stores_ok = True
     store_messages: list[str] = []
     if needs_ozon:
-        for item in items:
+        for item in actionable_items:
             try:
                 client_id, api_key, _, _ = op_service.get_store_info(session, item.get("storeId"))
                 if not client_id or not api_key:
@@ -169,59 +244,108 @@ def _readiness_checks(session: Session, items: list[dict[str, Any]], flags: dict
         purpose_summary = {}
         checks.append({"key": "ai_config", "label": "AI 用途配置", "ok": False, "required": False,
                        "message": f"读取模型用途配置失败：{type(exc).__name__}"})
-    needs_text = any(normalized[k] for k in ("optimizeTitle", "optimizeDescription", "optimizeRichContent"))
+
+    def needs_text(fs: dict[str, Any]) -> bool:
+        return any(bool(fs.get(key)) for key in ("optimizeTitle", "optimizeDescription", "optimizeRichContent"))
+
+    def has_media(fs: dict[str, Any]) -> bool:
+        return any(bool(fs.get(key)) for key in ("optimizeImages", "completeImageSet", "generateVideo"))
+
     text_cfg = purpose_summary.get("text") or {}
     text_ok = bool(text_cfg.get("enabled") and text_cfg.get("has_key") and text_cfg.get("model"))
+    text_required = any(needs_text(fs) and not fs.get("optimizeAttributes") and not has_media(fs)
+                        for fs in action_flags_list)
     checks.append({"key": "text_model", "label": "文案生成模型", "ok": text_ok,
-                   "required": needs_text and not normalized["optimizeAttributes"] and not any(normalized[k] for k in ("optimizeImages", "completeImageSet", "generateVideo")), "message": f"{text_cfg.get('resolved_provider') or '未配置'} / {text_cfg.get('model') or '未配置'}" if text_ok else "未配置可用的文本模型或 API Key。"})
+                   "required": text_required,
+                   "message": f"{text_cfg.get('resolved_provider') or '未配置'} / {text_cfg.get('model') or '未配置'}" if text_ok else "未配置可用的文本模型或 API Key。"})
     vision_cfg = purpose_summary.get("vision") or {}
     vision_ok = bool(vision_cfg.get("enabled") and vision_cfg.get("has_key") and vision_cfg.get("model"))
     checks.append({"key": "vision_model", "label": "商品读图（可选）", "ok": vision_ok, "required": False,
                    "message": "已指定读图模型，有可用 Ozon 原图时一并分析。" if vision_ok else "未指定读图模型，使用商品文本和属性资料；无需生图模型。"})
     local_states, local_details = _probe_local_capabilities()
     capabilities: dict[str, Any] = {"text": text_cfg, "vision": vision_cfg, **local_states}
-    basic = bool(normalized["optimizeAttributes"] or (needs_text and text_ok))
-    retouch = normalized["optimizeImages"]
-    ai_set = normalized["completeImageSet"]
-    video = normalized["generateVideo"]
-    if retouch or ai_set or video:
+
+    def item_basic(fs: dict[str, Any]) -> bool:
+        return bool(fs.get("optimizeAttributes") or (needs_text(fs) and text_ok))
+
+    media_sets = [fs for fs in action_flags_list if has_media(fs)]
+    retouch_any = any(bool(fs.get("optimizeImages")) for fs in action_flags_list)
+    ai_set_any = any(bool(fs.get("completeImageSet")) for fs in action_flags_list)
+    video_any = any(bool(fs.get("generateVideo")) for fs in action_flags_list)
+    if media_sets:
         from ..media import images as images_service
         hosting_ok = images_service.has_public_hosting()
         capabilities["media_hosting"] = "ready" if hosting_ok else "unconfigured"
+        hosting_required = any(not item_basic(fs) for fs in media_sets)
         checks.append({"key": "media_hosting", "label": "Ozon 可访问的素材直链", "ok": hosting_ok,
-                       "required": not basic,
+                       "required": hosting_required,
                        "message": "已配置公网素材托管；以实际回读为准。" if hosting_ok else
                        "缺少素材托管：请配置七牛云或公开可访问的 IMAGE_BASE_URL。补图和视频将不可用。"})
         proc_ok = local_states["image_processing"] == "ready"
         image_ok = local_states["image_generation"] == "ready"
         video_ok = local_states["video"] == "ready"
-        template_ok = True
-        if retouch:
-            try:
-                _, template = media_plan.template_options(session, normalized.get("retouchTemplateId", 0))
-            except ValueError as exc:
-                template, template_ok = str(exc), False
-            checks.append({"key": "retouch_template", "label": "补图模板（4–7 张）", "ok": template_ok,
-                           "required": True, "message": template})
-        executable = hosting_ok and ((proc_ok and (retouch or (ai_set and image_ok))) or (video and video_ok))
-        if retouch or ai_set:
+        if retouch_any or ai_set_any:
+            template_ids: list[int] = []
+            for fs in action_flags_list:
+                if fs.get("optimizeImages") or fs.get("completeImageSet"):
+                    template_id = int(fs.get("retouchTemplateId", 0) or 0)
+                    if template_id not in template_ids:
+                        template_ids.append(template_id)
+            template_ok = True
+            template_messages: list[str] = []
+            for template_id in template_ids:
+                try:
+                    _, template = media_plan.template_options(session, template_id)
+                    template_messages.append(str(template))
+                except ValueError as exc:
+                    template_ok = False
+                    template_messages.append(str(exc))
+            checks.append({"key": "retouch_template", "label": "改图/套图模板", "ok": template_ok,
+                           "required": True, "message": "；".join(dict.fromkeys(template_messages))})
+        proc_required = any(
+            (fs.get("optimizeImages") or fs.get("completeImageSet"))
+            and not item_basic(fs)
+            and not (fs.get("generateVideo") and video_ok)
+            for fs in action_flags_list
+        )
+        if retouch_any or ai_set_any:
             checks.append({"key": "image_processing", "label": "本地图片处理", "ok": proc_ok,
-                           "required": not basic and not (video and video_ok),
+                           "required": proc_required,
                            "message": local_details["image_processing"] or "本地图片处理。"})
-        if ai_set:
+        if ai_set_any:
+            image_generation_required = any(
+                fs.get("completeImageSet") and not item_basic(fs)
+                and not (fs.get("optimizeImages") and proc_ok)
+                and not (fs.get("generateVideo") and video_ok)
+                for fs in action_flags_list
+            )
             checks.append({"key": "image_generation", "label": "少图套图：生图模型", "ok": image_ok,
-                           "required": not basic and not (retouch and proc_ok) and not (video and video_ok),
+                           "required": image_generation_required,
                            "message": "已配置生图用途；使用同款原图调用图片编辑接口，未发起付费探测。" if image_ok
                            else "未配置生图用途，仅影响 1–3 张套图。"})
-        if video:
+        if video_any:
+            video_required = any(
+                fs.get("generateVideo") and not item_basic(fs)
+                and not (proc_ok and (fs.get("optimizeImages") or (fs.get("completeImageSet") and image_ok)))
+                for fs in action_flags_list
+            )
             checks.append({"key": "ffmpeg", "label": "幻灯片视频依赖", "ok": video_ok,
-                           "required": not basic and not (proc_ok and (retouch or (ai_set and image_ok))),
+                           "required": video_required,
                            "message": local_details["video"]})
-        if not basic and not executable and all(check["ok"] for check in checks if check["required"]):
+
+        def item_executable(fs: dict[str, Any]) -> bool:
+            retouch = bool(fs.get("optimizeImages"))
+            ai_set = bool(fs.get("completeImageSet"))
+            video = bool(fs.get("generateVideo"))
+            return hosting_ok and ((proc_ok and (retouch or (ai_set and image_ok))) or (video and video_ok))
+
+        unexecutable = any(not item_basic(fs) and not item_executable(fs) for fs in media_sets)
+        if unexecutable and all(check["ok"] for check in checks if check["required"]):
             checks.append({"key": "executable_mode", "label": "所选项目至少一项可运行", "ok": False,
                            "required": True, "message": "所选项目的依赖未就绪。"})
     ready = all(check["ok"] for check in checks if check["required"])
-    return checks, {"ready": ready, "checks": checks, "capabilities": capabilities, "resolvedIds": ids}
+    return checks, {"ready": ready, "checks": checks, "capabilities": capabilities,
+                    "resolvedIds": ids, "syncOnlyIds": sync_only_ids}
 
 
 @router.get("/api/content-optimizer/readiness", summary="内容优化依赖就绪情况")
@@ -235,20 +359,32 @@ def readiness(session: Session = Depends(get_session)) -> dict[str, Any]:
 
 @router.post("/api/content-optimizer/preflight", summary="启动前检查（不消耗 AI）")
 def preflight(body: BatchBody, session: Session = Depends(get_session)) -> dict[str, Any]:
-    if not body.ids and not body.skus and body.filter is None:
+    if not body.ids and not body.skus and not body.items and body.filter is None:
         checks, result = _readiness_checks(session, [], body.flags)
+        result["missingIds"] = []
+        result["missingSkus"] = []
         return result
     try:
         items = _resolve_batch_items(session, body)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    checks, result = _readiness_checks(session, items, body.flags)
-    # 仅当调用方显式传了 ids/skus 时才做“全部命中”校验；filter 结果本来就是库内集合。
-    requested = len(set(body.ids)) + len(set(body.skus))
-    if requested and len(items) < requested:
+    item_flags_map = _normalized_item_flags(body, items)
+    checks, result = _readiness_checks(session, items, body.flags, item_flags=item_flags_map)
+    missing_ids, missing_skus = _missing_selectors(body, items)
+    # 仅当调用方显式传了 ids/items/skus 时才做“全部命中”校验；filter 结果本来就是库内集合。
+    if missing_ids or missing_skus:
+        parts = []
+        if missing_ids:
+            parts.append(f"缺失商品 ID: {', '.join(map(str, missing_ids))}")
+        if missing_skus:
+            parts.append(f"缺失 SKU: {', '.join(missing_skus)}")
         result["checks"].append({"key": "all_products_found", "label": "商品选择有效", "ok": False,
-                                 "required": True, "message": "部分所选商品已不存在，请刷新列表后重试。"})
+                                 "required": True,
+                                 "message": "部分所选商品已不存在，请刷新列表后重试（" + "；".join(parts) + "）。"})
         result["ready"] = False
+    result["missingIds"] = missing_ids
+    result["missingSkus"] = missing_skus
+    result["resolvedIds"] = [int(item["id"]) for item in items]
     return result
 
 
@@ -276,20 +412,45 @@ def optimize_one(body: OptimizeBody, session: Session = Depends(get_session)) ->
 
 @router.post("/api/content-optimizer/batch", summary="批量优化（持久化后台编排）")
 def start_batch(body: BatchBody, session: Session = Depends(get_session)) -> dict[str, Any]:
-    if not body.ids and not body.skus and body.filter is None:
-        raise HTTPException(400, "ids、skus 或 filter 至少传一个")
+    if not body.ids and not body.skus and not body.items and body.filter is None:
+        raise HTTPException(400, "ids、skus、items 或 filter 至少传一个")
     try:
         items = _resolve_batch_items(session, body)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    missing_ids, missing_skus = _missing_selectors(body, items)
+    if missing_ids or missing_skus:
+        raise HTTPException(409, detail={
+            "message": "部分所选商品已不存在，请刷新列表后重试。",
+            "missingIds": missing_ids,
+            "missingSkus": missing_skus,
+        })
     if not items:
         raise HTTPException(404, "未找到指定商品")
-    checks, result = _readiness_checks(session, items, body.flags)
+    item_flags_map = _normalized_item_flags(body, items)
+    relevant_items = [item for item in items if _has_action(item_flags_map[int(item["id"])])]
+    sync_only_ids = [int(item["id"]) for item in items if not _has_action(item_flags_map[int(item["id"])])]
+    if not relevant_items:
+        raise HTTPException(400, detail={
+            "message": "所选商品仅需同步评分，不创建优化批次；请调用复评接口。",
+            "syncOnlyIds": sync_only_ids,
+        })
+    checks, result = _readiness_checks(session, items, body.flags, item_flags=item_flags_map)
     if not result["ready"]:
         raise HTTPException(409, detail={"message": "优化前置条件未就绪", "checks": checks})
     from sqlalchemy.orm import sessionmaker as _sessionmaker
     factory = _sessionmaker(bind=session.get_bind(), expire_on_commit=False)
-    return batch.start_batch(factory, items, body.flags)
+    try:
+        started = batch.start_batch(factory, relevant_items, body.flags, item_flags=item_flags_map)
+    except batch.BatchDispatchError as exc:
+        raise HTTPException(503, detail={
+            "message": f"任务组已创建但后台执行启动失败：{exc}",
+            "groupId": exc.group_id,
+            "groupIds": [exc.group_id],
+        }) from exc
+    started["resolvedIds"] = [int(item["id"]) for item in items]
+    started["syncOnlyIds"] = sync_only_ids
+    return started
 
 
 class AiImageSetBody(BaseModel):

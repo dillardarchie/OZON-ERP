@@ -117,7 +117,7 @@ def scoring_spec() -> dict[str, Any]:
         "attributeTiers": [dict(row) for row in spec.ATTRIBUTE_TIER_TABLE],
         "grades": [dict(row) for row in spec.GRADE_TABLE],
         "actions": [
-            {"type": key, "label": spec.ACTION_LABELS[key], "auto": key in spec.AUTO_ACTIONS}
+            {"type": key, "label": spec.ACTION_LABELS[key], "auto": contract.is_auto_action(key)}
             for key in spec.ACTION_TYPES
         ],
     }
@@ -166,12 +166,19 @@ def contract_plan(body: ContractPlanBody,
 @router.post("/api/content-optimizer/recheck")
 def contract_recheck(body: ContractRecheckBody,
                      session: Session = Depends(get_session)) -> dict[str, Any]:
-    """批量复测：强制回拉官方，before 取客户端传入或服务端缓存总分。"""
+    """批量复测：强制回拉官方，before 取客户端传入或服务端缓存总分；>500 服务端分块。"""
     if not body.ids:
-        return {"items": []}
-    _check_batch_size(body.ids, [])
-    result = scoring_service.recheck_batch(session, body.ids, body.before)
-    return {"items": result.get("items") or [], "errors": result.get("errors") or []}
+        return {"items": [], "errors": [], "chunkCount": 0}
+    unique_ids = list(dict.fromkeys(body.ids))
+    chunks = [unique_ids[start:start + MAX_SCORING_ITEMS]
+              for start in range(0, len(unique_ids), MAX_SCORING_ITEMS)]
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for chunk in chunks:
+        result = scoring_service.recheck_batch(session, chunk, body.before)
+        items.extend(result.get("items") or [])
+        errors.extend(result.get("errors") or [])
+    return {"items": items, "errors": errors, "chunkCount": len(chunks)}
 
 
 class AutoOptimizeBody(BaseModel):
@@ -192,5 +199,16 @@ def contract_auto_optimize(body: AutoOptimizeBody,
         return scoring_service.auto_optimize(
             session, body.ids, body.skus, body.modules, dry_run=body.dryRun,
         )
+    except scoring_service.AutoOptimizeBlocked as exc:
+        raise HTTPException(409, detail={"message": str(exc), "checks": exc.checks}) from exc
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except Exception as exc:
+        from .. import batch as content_batch
+        if isinstance(exc, content_batch.BatchDispatchError):
+            raise HTTPException(503, detail={
+                "message": f"任务组已创建但后台执行启动失败：{exc}",
+                "groupId": exc.group_id,
+                "groupIds": [exc.group_id],
+            }) from exc
+        raise
