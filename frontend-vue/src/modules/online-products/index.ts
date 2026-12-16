@@ -15,6 +15,6 @@ export const onlineProductsModule: AppModule = {
   ],
   navigation: [
     { label: '在线商品', path: '/online-products', icon: 'package', order: 2 },
-    { label: '内容优化中心', path: '/content-optimizer', icon: 'wand-2', order: 4 },
+    { label: '评分优化中心', path: '/content-optimizer', icon: 'wand-2', order: 4 },
   ],
 }
