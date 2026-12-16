@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h, vShow, withDirectives } from 'vue'
 
 const mocks = vi.hoisted(() => ({
   http: { get: vi.fn(), post: vi.fn() },
@@ -184,5 +185,23 @@ describe('富内容草稿待确认状态与入口', () => {
     expect(summary.failed).toBe(0)
     expect(summary.pendingReview).toBe(1)
     expect(summary.done).toBe(0)
+  })
+
+  it('BatchOptimizeDialog 保持单根节点，父页 v-show=false 能真正隐藏弹窗', async () => {
+    mocks.http.get.mockResolvedValue({ data: {} })
+    const Host = defineComponent({
+      render: () => withDirectives(
+        h(BatchOptimizeDialog, { ids: [1], items: [scopeItem] }),
+        [[vShow, false]],
+      ),
+    })
+    const wrapper = mount(Host, {
+      global: { stubs: { AttributeCompletionDetails: true, AttributeGroupRating: true, MediaOptimizationDetails: true } },
+    })
+    await flushPromises()
+    const root = wrapper.find('.batch-optimize-root')
+    expect(root.exists()).toBe(true)
+    expect(root.attributes('style') || '').toContain('display: none')
+    wrapper.unmount()
   })
 })

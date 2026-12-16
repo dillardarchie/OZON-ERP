@@ -607,6 +607,7 @@ onMounted(async () => {
 </script>
 
 <template>
+  <div class="batch-optimize-root">
   <div class="opt-mask" @click.self="!flow.starting.value && !isRunning && closePanel()">
     <section class="opt-dialog" :class="{ 'has-progress': hasTaskView }" role="dialog" aria-modal="true" :aria-label="dialogTitle">
       <header class="opt-head">
@@ -843,6 +844,7 @@ onMounted(async () => {
     @close="draftDialogId = null"
     @confirmed="onDraftConfirmed"
   />
+  </div>
 </template>
 
 <style scoped>
