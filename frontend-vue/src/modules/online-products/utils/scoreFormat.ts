@@ -42,11 +42,15 @@ export function formatPoints(value: unknown): string {
  */
 export type ScoreDisplayKind = 'official' | 'estimated' | 'unrated'
 
-export function scoreDisplayKind(score: { ready?: boolean; source?: string; scoreSource?: string } | undefined | null): ScoreDisplayKind {
+export function scoreDisplayKind(score: { ready?: boolean; source?: string; scoreSource?: string; isEstimated?: boolean; total?: number | null; officialTotal?: number | null } | undefined | null): ScoreDisplayKind {
   if (!score) return 'unrated'
   if (score.scoreSource === 'estimated') return 'estimated'
   if (score.scoreSource === 'official' || score.scoreSource === 'unrated') return score.scoreSource
+  // 新后端：未评级 source='estimated'（或 isEstimated=true）且 total=null，不得仅凭 source!==official 误判为 unrated 而丢预估信息
+  if (score.source === 'estimated' || score.isEstimated === true) return 'estimated'
+  // 旧后端：未评级回落公式分到 total 且 ready=false，按 unrated 处理（预估在 estimatedTotal/formulaTotal）
   if (score.ready === false || score.source === 'unrated') return 'unrated'
+  if (score.total == null && score.officialTotal == null) return 'unrated'
   return 'official'
 }
 
@@ -118,14 +122,16 @@ export function currentToTarget(current: unknown, target: unknown): string {
 }
 
 /** "未评级" 判定：未同步官方评级，或后端明确标记 ready=false。 */
-export function isUnrated(score: { ready?: boolean; source?: string; scoreSource?: string } | undefined | null): boolean {
+export function isUnrated(score: { ready?: boolean; source?: string; scoreSource?: string; isEstimated?: boolean; total?: number | null; officialTotal?: number | null } | undefined | null): boolean {
   if (!score) return true
   return scoreDisplayKind(score) !== 'official'
 }
 
 /** 是否为公式预估分（未评级回落公式计算，必须标注「预估」）。 */
-export function isEstimated(score: { ready?: boolean; source?: string; scoreSource?: string } | undefined | null): boolean {
+export function isEstimated(score: { ready?: boolean; source?: string; scoreSource?: string; isEstimated?: boolean; total?: number | null; officialTotal?: number | null } | undefined | null): boolean {
   if (!score) return false
   if (score.scoreSource) return score.scoreSource === 'estimated'
+  if (score.isEstimated === true) return true
+  if (score.source === 'estimated') return true
   return score.ready === false && score.source !== 'official'
 }
