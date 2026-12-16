@@ -303,7 +303,7 @@ def test_package_facts_use_units_and_do_not_become_product_net_weight(monkeypatc
     assert conflicted["fields"][0]["status"] == "conflict" and not conflict_updates
 
 
-def test_bcs_dimension_fallback_replays_observed_bird_values_without_ai(monkeypatch):
+def test_bcs_dimension_fallback_is_disabled_and_uses_no_package_dimensions(monkeypatch):
     schema = [
         {"id": 8414, "name": "Высота, см", "name_zh": "高度，厘米", "type": "Decimal"},
         {"id": 11122, "name": "Длина большей стороны, см", "name_zh": "较大边的长度，厘米", "type": "Decimal"},
@@ -313,18 +313,20 @@ def test_bcs_dimension_fallback_replays_observed_bird_values_without_ai(monkeypa
     monkeypatch.setattr(ozon_client, "get_category_attributes", lambda *a, **k: {"result": schema})
     product = data(title="Подвесное укрытие-гамак")
     product["attr_info"].update(depth=250, width=100, height=60, dimension_unit="mm")
+    seen = []
+
+    def propose(payload):
+        seen.append([row["id"] for row in payload["pending_attributes"]])
+        return {}
+
     updates, plan = attributes.build_plan(
-        product, score(8414, 11122, 11123, 8415), {},
-        propose=lambda _: pytest.fail("package dimension fallback called AI"),
+        product, score(8414, 11122, 11123, 8415), {}, propose=propose,
     )
-    assert {row["id"]: row["values"][0]["value"] for row in updates} == {
-        8414: "6", 11122: "25", 11123: "25", 8415: "100",
-    }
-    assert plan["readyRecommendedCount"] == 4
+    assert updates == []
+    assert seen == [[8414, 11122, 11123, 8415]]  # 未自动用包装尺寸回填商品净尺寸
     for row in plan["fields"]:
-        assert row["status"] == "ready" and row["source"] == "ozonPackage"
-        assert not row.get("reviewable")
-    assert "depth=250 mm" in plan["fields"][2]["evidence"]
+        assert row["status"] in {"no_evidence", "model_omitted", "unsupported"}
+        assert row.get("source") != "ozonPackage"
     assert product["attr_info"]["attributes"] == []
 
 

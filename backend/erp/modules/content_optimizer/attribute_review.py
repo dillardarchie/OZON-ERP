@@ -24,6 +24,10 @@ class Confirmation(BaseModel):
 def offered_values(field: dict[str, Any]) -> tuple[list[int], list[str]] | None:
     if field.get("status") != "needs_review" or field.get("id") in editor.SPECIAL_IDS:
         return None
+    # Only reviewable dictionary choices with validated candidates can be confirmed.
+    # Free-text / numeric / visual-without-dictionary fields stay display-only.
+    if field.get("reviewable") is False or field.get("source") == "inference":
+        return None
     ids, labels = field.get("dictionaryIds"), field.get("values")
     if not isinstance(ids, list) or not isinstance(labels, list) or not 1 <= len(ids) == len(labels) <= editor.MAX_VALUES:
         return None

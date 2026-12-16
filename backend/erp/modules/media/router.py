@@ -294,11 +294,12 @@ def delete_watermark_template(
 
 # ---------- 改图引擎：预览 ----------
 
-@router.post("/image-engine/preview", summary="按模板配置预览改图效果（返回 webp 图片）")
+@router.post("/image-engine/preview", summary="按模板配置预览改图效果（与生产同管线、JPEG 最终字节）")
 async def image_engine_preview(
     file: UploadFile = File(...),
     config_json: str = Form("{}"),
     logo_file: UploadFile | None = File(None),
+    border_file: UploadFile | None = File(None),
 ):
     """上传一张图 + 模板配置 JSON，返回处理后图片。用于模板编辑页实时预览。
 
@@ -315,9 +316,12 @@ async def image_engine_preview(
         raise HTTPException(status_code=400, detail="图片超过 10MB")
     try:
         import json as _json
-        config = _json.loads(config_json) if config_json else {}
+        parsed_config = _json.loads(config_json) if config_json else {}
+        if not isinstance(parsed_config, dict):
+            raise ValueError("config_json must be an object")
     except ValueError:
         raise HTTPException(status_code=422, detail="config_json 不是合法 JSON") from None
+    config = image_engine.production_config(parsed_config)
 
     logo_asset: bytes | None = None
     if logo_file is not None:
@@ -325,13 +329,40 @@ async def image_engine_preview(
         if logo_asset and len(logo_asset) > 10 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="水印底图超过 10MB")
     if not logo_asset:
-        logo_asset = _load_logo_from_config(config)
+        logo_asset = _load_logo_from_config(parsed_config)
+    border_asset: bytes | None = None
+    if border_file is not None:
+        border_asset = await border_file.read()
+        if border_asset and len(border_asset) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="边框素材超过 10MB")
+    if not border_asset:
+        border_asset = _load_border_from_config(parsed_config)
 
     try:
-        out = image_engine.process_image_bytes(raw, config, logo_asset=logo_asset)
+        out = image_engine.process_image_bytes(
+            raw, config, border_asset=border_asset, logo_asset=logo_asset
+        )
     except image_engine.ImageEngineError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return Response(content=out, media_type="image/webp")
+    media_type = {"jpeg": "image/jpeg", "jpg": "image/jpeg", "png": "image/png",
+                  "webp": "image/webp"}.get(str(config.get("outputFormat") or "jpeg").lower(), "image/jpeg")
+    return Response(content=out, media_type=media_type)
+
+
+def _load_border_from_config(config: dict[str, Any]) -> bytes | None:
+    if not isinstance(config, dict):
+        return None
+    url = str(config.get("customBorderUrl") or "").strip()
+    if not url:
+        options = config.get("borderOptions")
+        if isinstance(options, dict):
+            url = str(options.get("customBorderUrl") or "").strip()
+    if not url or url.startswith("blob:"):
+        return None
+    try:
+        return images_service.fetch_image_bytes(url)
+    except Exception:  # noqa: BLE001 - missing border surfaces as a clear engine error
+        return None
 
 
 def _load_logo_from_config(config: dict[str, Any]) -> bytes | None:

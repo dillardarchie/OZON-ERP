@@ -36,6 +36,12 @@ def gallery_urls(*rows: dict[str, Any]) -> list[str]:
 def image_status(flags: dict[str, Any], count: int) -> dict[str, Any]:
     plan: dict[str, Any] = {"status": "skipped", "beforeCount": count, "targetCount": IMAGE_TARGET,
                             "generatedCount": 0, "submittedCount": 0, "verifiedCount": 0}
+    template_id = flags.get("retouchTemplateId") if isinstance(flags, dict) else None
+    try:
+        if template_id is not None and int(template_id or 0) > 0:
+            plan["templateId"] = int(template_id)
+    except (TypeError, ValueError):
+        pass
     if count >= IMAGE_TARGET:
         plan["message"] = f"已有 {count} 张，保留原图。"
     elif not count:
@@ -58,19 +64,65 @@ def template_options(session: Session, template_id: int) -> tuple[dict[str, Any]
     return dict(row.config or {}), row.name
 
 
+def _validate_asset_image(raw: bytes, label: str) -> None:
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as image:
+            image.verify()
+    except Exception as exc:  # noqa: BLE001 - corrupt template assets must fail the action
+        raise ValueError(f"改图模板的{label}无法解码或已损坏。") from exc
+
+
 def _template_assets(opts: dict[str, Any]) -> dict[str, bytes]:
-    result = {}
-    for name, needed, url in (
-        ("border_asset", opts.get("enableBorder"), opts.get("customBorderUrl")),
-        ("logo_asset", opts.get("enableWatermark") and opts.get("watermarkType") == "image",
-         opts.get("imageWatermarkUrl") or (opts.get("watermarkOptions") or {}).get("imageWatermarkUrl")),
-    ):
-        if needed and url:
-            raw = storage.fetch_image_bytes(url)
+    result: dict[str, bytes] = {}
+    if bool(opts.get("enableBorder")):
+        border_url = opts.get("customBorderUrl") or (opts.get("borderOptions") or {}).get("customBorderUrl")
+        if border_url:
+            raw = storage.fetch_image_bytes(str(border_url))
             if not raw:
-                raise ValueError("改图模板的边框或水印素材不可读。")
-            result[name] = raw
+                raise ValueError("改图模板的边框素材下载失败或不可读。")
+            _validate_asset_image(raw, "边框素材")
+            result["border_asset"] = raw
+    if bool(opts.get("enableWatermark")):
+        options = opts.get("watermarkOptions") if isinstance(opts.get("watermarkOptions"), dict) else {}
+        wtype = str(opts.get("watermarkType") or "text").lower()
+        if wtype == "image":
+            logo_url = opts.get("imageWatermarkUrl") or options.get("imageWatermarkUrl")
+            if not logo_url:
+                raise ValueError("图片水印模板缺少 Logo 素材地址。")
+            raw = storage.fetch_image_bytes(str(logo_url))
+            if not raw:
+                raise ValueError("改图模板的水印 Logo 素材下载失败或不可读。")
+            _validate_asset_image(raw, "水印 Logo 素材")
+            result["logo_asset"] = raw
+        elif wtype == "text":
+            if not str(opts.get("textWatermark") or "").strip():
+                raise ValueError("文本水印模板的文本内容为空，无法生成带水印图片。")
+        else:
+            raise ValueError(f"不支持的模板水印类型：{wtype}")
     return result
+
+
+def render_config(opts: dict[str, Any] | None) -> dict[str, Any]:
+    """Production/preview shared normal (JPEG + minimum long side 1000)."""
+    from ..media import image_engine
+
+    return image_engine.production_config(opts)
+
+
+def preview_processed_image(raw: bytes, opts: dict[str, Any],
+                            *, extras: dict[str, bytes] | None = None) -> bytes:
+    """Run the exact production pipeline for a single image and return final bytes."""
+    if extras is None:
+        extras = _template_assets(opts)
+    config = render_config(opts)
+    if not raw:
+        raise ValueError("预览图片为空")
+    try:
+        return image_process_port.process(raw, config, **extras)
+    except CapabilityError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _fingerprint(raw: bytes) -> bytes:
@@ -85,6 +137,8 @@ def _fingerprint(raw: bytes) -> bytes:
 def prepare_images(session: Session, plan: dict[str, Any], originals: list[str], *, template_id: int = 0) -> list[str]:
     if plan.get("status") != "planned":
         return []
+    if not template_id:
+        template_id = int(plan.get("templateId") or 0)
     if not storage.has_public_hosting():
         plan.update(status="failed", message="图片未生成：缺少公网素材托管配置。")
         return []
@@ -108,9 +162,18 @@ def prepare_images(session: Session, plan: dict[str, Any], originals: list[str],
     retouch = plan.get("mode") == "retouch"
     opts: dict[str, Any] = {}
     extras: dict[str, bytes] = {}
-    if template_id:
-        opts, plan["template"] = template_options(session, template_id)
+    try:
+        opts, plan["template"] = template_options(session, int(template_id or 0))
+        plan["templateId"] = int(template_id or 0)
+        plan["templateConfigHash"] = hashlib.sha256(
+            json.dumps(opts, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         extras = _template_assets(opts)
+    except (ValueError, OSError, Image.DecompressionBombError, RuntimeError) as exc:
+        plan.update(status="failed", generatedCount=0, templateId=int(template_id or 0),
+                    message=f"模板素材预检未通过：{exc}")
+        return []
+    render_opts = render_config(opts)
+    plan["normal"] = dict(render_opts)
     sources: list[bytes] = []
     for url in originals:
         try:
@@ -128,11 +191,13 @@ def prepare_images(session: Session, plan: dict[str, Any], originals: list[str],
                 if len(urls) >= gap:
                     break
                 try:
-                    publish(image_process_port.process(raw, {**opts, **normal}, **extras))
+                    publish(image_process_port.process(raw, render_opts, **extras))
                 except (CapabilityError, ValueError, OSError, Image.DecompressionBombError) as exc:
                     first_error = first_error or str(exc)
         else:
             # Cap the requested number at the actual gap and never retry failed paid calls.
+            plan["editRequests"] = 0
+            plan["requestedCount"] = 0
             for index, count in enumerate((min(4, gap), max(0, gap - 4))):
                 if not count:
                     continue
@@ -142,14 +207,20 @@ def prepare_images(session: Session, plan: dict[str, Any], originals: list[str],
                           "Use the reference's exact item, visible orientation, construction, colour, markings, "
                           "quantity and accessories. Do not invent another perspective, text, logos, "
                           f"measurements, props or included items. Use {style}.")
-                result = image_generation_port.generate(session, prompt, count=count, size="1024x1024",
-                                                        reference_image=sources[index % len(sources)])
+                plan["editRequests"] = int(plan.get("editRequests") or 0) + 1
+                plan["requestedCount"] = int(plan.get("requestedCount") or 0) + count
+                try:
+                    result = image_generation_port.generate(session, prompt, count=count, size="1024x1024",
+                                                            reference_image=sources[index % len(sources)])
+                except (CapabilityError, ValueError) as exc:
+                    first_error = first_error or str(exc)
+                    break
                 plan["model"] = result["model"]
                 for asset in (result.get("assets") or [])[:count]:
                     try:
                         raw = storage.fetch_image_bytes(asset.get("url") or "")
                         if raw:
-                            publish(image_process_port.process(raw, {**opts, **normal}, **extras))
+                            publish(image_process_port.process(raw, render_opts, **extras))
                     except (CapabilityError, ValueError, OSError, Image.DecompressionBombError) as exc:
                         first_error = first_error or str(exc)
     except (CapabilityError, ValueError, OSError) as exc:
@@ -184,6 +255,64 @@ def rich_digest(value: Any) -> str:
         return ""
 
 
+def _format_text(value: Any) -> str:
+    if isinstance(value, dict):
+        items = value.get("items")
+        if isinstance(items, list):
+            return " ".join(str(item.get("content") or "").strip()
+                            for item in items if isinstance(item, dict) and item.get("type") == "text").strip()
+        content = value.get("content")
+        if isinstance(content, list):
+            return " ".join(str(part).strip() for part in content).strip()
+        if isinstance(content, str):
+            return content.strip()
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def rich_semantics(value: Any) -> dict[str, Any] | None:
+    """Parse rich content into comparable semantics: block count, image order, texts."""
+    if not isinstance(value, (str, dict)) or not value:
+        return None
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("content"), list):
+        return None
+    widgets = []
+    for widget in parsed.get("content") or []:
+        if not isinstance(widget, dict):
+            continue
+        name = str(widget.get("widgetName") or "")
+        entry: dict[str, Any] = {"widgetName": name}
+        if name == "raShowcase":
+            entry["type"] = str(widget.get("type") or "")
+            blocks = widget.get("blocks") if isinstance(widget.get("blocks"), list) else []
+            entry["images"] = [str((block.get("img") or {}).get("src") or "")
+                               for block in blocks if isinstance(block, dict)]
+            entry["blocks"] = [{"title": _format_text(block.get("title")),
+                                "text": _format_text(block.get("text"))}
+                               for block in blocks if isinstance(block, dict)]
+        elif name == "raTextBlock":
+            entry["title"] = _format_text(widget.get("title"))
+            entry["text"] = _format_text(widget.get("text"))
+        elif name == "raImageList":
+            entry["images"] = [str(url) for url in widget.get("images") or []]
+        widgets.append(entry)
+    try:
+        version = float(parsed.get("version", 0.3))
+    except (TypeError, ValueError):
+        version = parsed.get("version")
+    return {"version": version, "widgets": widgets}
+
+
+def _rich_fingerprint(document: Any) -> dict[str, Any]:
+    """Store compact semantic summary on a media state row (no raw image bytes/URLs)."""
+    return {"semantics": rich_semantics(document)} if rich_semantics(document) is not None else {}
+
+
 def observe(state: dict[str, Any], info: dict[str, Any], snapshot: dict[str, Any]) -> None:
     """Ozon may copy uploaded images to another CDN; report count separately from exact URL matching."""
     for key, item in state.items():
@@ -208,7 +337,22 @@ def observe(state: dict[str, Any], info: dict[str, Any], snapshot: dict[str, Any
             if 21841 in placements:
                 item.update(status="verified", message="Ozon 已回读确认本次商品视频。")
                 continue
-        elif key == "richContent" and any(rich_digest(value.get("value")) == item.get("digest")
-              for row in plain if str(row.get("id")) == "11254" for value in row.get("values") or [] if isinstance(value, dict)):
-            item.update(status="verified", message="Ozon 已回读本次富内容。"); continue
+        elif key == "richContent":
+            rich_values = [value.get("value") for row in plain if str(row.get("id")) == "11254"
+                           for value in row.get("values") or [] if isinstance(value, dict)]
+            exact = any(rich_digest(value) == item.get("digest") for value in rich_values)
+            if exact and item.get("digest"):
+                item.update(status="verified", message="Ozon 已回读本次富内容。")
+                continue
+            observed_semantics = next((sem for sem in (rich_semantics(value) for value in rich_values)
+                                       if sem is not None), None)
+            submitted_semantics = item.get("semantics")
+            if observed_semantics is not None and submitted_semantics and observed_semantics == submitted_semantics:
+                item.update(status="platform_normalized",
+                            message="平台已回写富内容但 JSON 格式/默认字段有规范化差异，待人工核对；不会自动重提。")
+                continue
+            if observed_semantics is not None:
+                item.update(status="pending_readback",
+                            message="已提交，当前回读富内容与提交版本不一致，待人工核对；不会自动重提。")
+                continue
         item.update(status="pending_readback", message="已提交，当前回读还未匹配本次素材；可稍后刷新。")

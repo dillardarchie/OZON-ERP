@@ -127,11 +127,10 @@ def _recorded_dimension_lines(data: dict[str, Any]) -> list[str]:
     rows: list[str] = []
     grams = load(package.get("weight_g")) or load(catalog.get("weight_g")) or load(info.get("weight"))
     if grams > 0:
-        # 字段名多为「Вес товара」/「Вес товара с упаковкой」，按名首 5 字符匹配，标签要能对上。
-        rows.append(f"Вес товара: {grams:.0f} г")
-    axes = (("Длина", package.get("length_mm") or catalog.get("length_mm") or info.get("depth")),
-            ("Ширина", package.get("width_mm") or catalog.get("width_mm") or info.get("width")),
-            ("Высота", package.get("height_mm") or catalog.get("height_mm") or info.get("height")))
+        rows.append(f"Вес с упаковкой: {grams:.0f} г")
+    axes = (("Длина упаковки", package.get("length_mm") or catalog.get("length_mm") or info.get("depth")),
+            ("Ширина упаковки", package.get("width_mm") or catalog.get("width_mm") or info.get("width")),
+            ("Высота упаковки", package.get("height_mm") or catalog.get("height_mm") or info.get("height")))
     for label, mm in axes:
         value = cm(mm)
         if value:
@@ -139,8 +138,7 @@ def _recorded_dimension_lines(data: dict[str, Any]) -> list[str]:
     sides = [load(x) for _, x in axes]
     if all(side > 0 for side in sides):
         volume = sides[0] * sides[1] * sides[2] / 1000  # мм³ → мл
-        # 只给一个体积值：再补 Ozon volume_weight 会让同一维度出现两个数，被判多值冲突。
-        rows.append(f"Объем (габариты): {volume:.0f} мл")
+        rows.append(f"Объем упаковки (габариты): {volume:.0f} мл")
     return rows
 
 
@@ -506,9 +504,13 @@ def _ground_proposal(proposal: Any, field: dict[str, Any], aliases: tuple[str, .
 
 def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[str, str], *,
                source: dict[str, Any] | None = None,
-               propose: Callable[[dict[str, Any]], dict[str, Any]] | None = None, image_count: int = 0,
+               propose: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+               image_count: int | Callable[[], int] = 0,
                historical_copy: frozenset[str] = frozenset(),
                ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+
+    def image_count_now() -> int:
+        return int(image_count()) if callable(image_count) else int(image_count or 0)
     other = attribute_group(rating)
     report: dict[str, Any] = {"fields": [], "readyCount": 0, "readyRecommendedCount": 0,
                               "recommendedCount": 0, "improveAtLeast": None}
@@ -641,12 +643,19 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
         row["optionCount"] = len(options)
         resolved: list[int] = []
         for label in plan["labels"]:
-            for key in match_option(label, options):
-                if key not in resolved:
-                    resolved.append(key)
-                    break
+            matches = match_option(label, options)
+            if len(matches) > 1:
+                row.update(status="needs_review", source=plan["origin"], evidence=str(plan.get("quote") or "")[:280],
+                           reason="官方字典存在多个候选，无法唯一确定；需人工确认后选择，本次未提交。")
+                return True
+            if len(matches) == 1 and matches[0] not in resolved:
+                resolved.append(matches[0])
         if not resolved:
             return False
+        if len(resolved) > 1 and not field["multiple"]:
+            row.update(status="needs_review", source=plan["origin"], evidence=str(plan.get("quote") or "")[:280],
+                       reason="原文匹配到多个候选，无法唯一确定单选字段；需人工确认，本次未提交。")
+            return True
         accept(field, "", plan["origin"], plan["quote"], resolved[: min(field["maxValues"], 5)])
         return row.get("status") == "ready"
 
@@ -671,11 +680,6 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                 accept(field, *candidates[0])
             else:
                 row.update(status="no_evidence", reason="包装字段需要同商品的轴向、重量和单位，未取得匹配依据。")
-        elif ((dimension := _package_definition(raw, field, fields=_BCS_PACKAGE_DIMENSION_FIELDS))
-              and (candidates := _package_candidates(dimension, snapshot))):
-            accept(field, *candidates[0])
-            if row["status"] == "ready":
-                row["reason"] = "按 Ozon 商品卡现有长宽高换算，补入空白尺寸属性。"
         elif (aid == OZON_TYPE_ATTRIBUTE_ID and field["kind"] == "dictionary" and not field["multiple"]
               and positive_id(raw.get("dictionary_id")) == OZON_TYPE_DICTIONARY_ID):
             if requests >= MAX_DICTIONARY_REQUESTS:
@@ -812,6 +816,7 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
             report["message"] = "模型未返回有效属性结果；已确认的规格仍可补全。"
         else:
             report["modelStatus"] = "checked"
+            active_image_count = image_count_now()
             # 模型有时用属性名（俄文/中文）而不是属性 ID 作为键，两种都要认。
             by_label: dict[str, dict[str, Any]] = {}
             for key, value in proposals.items():
@@ -846,7 +851,7 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                     index = positive_id(proposal.get("image_index"))
                     if not index and isinstance(proposal.get("source"), str) and ":" in proposal["source"]:
                         index = positive_id(proposal["source"].split(":", 1)[1])
-                    if 1 <= index <= image_count and valid_fact(proposal.get("quote")):
+                    if 1 <= index <= active_image_count and valid_fact(proposal.get("quote")):
                         options_by_id = {v["id"]: v["value"] for v in offered.get(aid, [])}
                         selected = proposal.get("option_ids")
                         keys: list[int] = []
@@ -855,8 +860,6 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                                 keys = [v["dictionary_value_id"] for v in validate_values(field, selected, set(options_by_id))]
                             except (AttributeEditError, KeyError):
                                 keys = []
-                        digits_guard = (aid == CANDLE_DIGITS_ID
-                                        and positive_id(by_id[aid].get("dictionary_id")) == CANDLE_DIGITS_DICTIONARY_ID)
                         if not keys and field["kind"] == "dictionary":
                             claims = [c for c in (proposal.get("observed_values") or [])
                                       if isinstance(c, str) and c.strip()]
@@ -867,18 +870,19 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                                             for v in validate_values(field, matched, set(options_by_id))]
                                 except (AttributeEditError, KeyError):
                                     keys = []
-                            if not keys and claims and requests < MAX_DICTIONARY_REQUESTS:
-                                accept(field, "|".join(claims), f"image:{index}", proposal["quote"], None)
-                        if keys and not digits_guard and len(keys) <= min(positive_id(field.get("maxValues")) or 1, 5):
-                            accept(field, "", f"image:{index}", proposal["quote"], keys)
-                        elif decision["status"] == "ready":
-                            pass
+                        # Pure visual evidence never enters the auto-submit output; dictionary
+                        # suggestions stay reviewable through the existing review dialog only.
+                        if field["kind"] == "dictionary" and keys and len(keys) <= min(positive_id(field.get("maxValues")) or 1, 5):
+                            decision.update(status="needs_review", source=f"image:{index}",
+                                            evidence=proposal["quote"],
+                                            reason="AI 在商品图中找到了线索（纯视觉），需人工核对款式与标注后填写；本次未提交。",
+                                            dictionaryIds=keys,
+                                            values=[options_by_id[key] for key in keys if key in options_by_id])
                         else:
                             decision.update(status="needs_review", source=f"image:{index}",
                                             evidence=proposal["quote"],
-                                            reason="AI 在商品图中找到了线索，需要核对款式与标注后填写；本次未写。",
-                                            dictionaryIds=keys,
-                                            values=[options_by_id[key] for key in keys if key in options_by_id])
+                                            reason="AI 从商品图观察到线索（纯视觉/自由文本），首版只展示不自动提交；需人工核对后填写。",
+                                            proposedValue=proposal.get("value") if isinstance(proposal.get("value"), str) else "")
                     else:
                         decision.update(status="unverified", reason="模型影像证据未指向本次实际传入的图片。")
                 elif aid == CANDLE_DIGITS_ID and positive_id(by_id[aid].get("dictionary_id")) == CANDLE_DIGITS_DICTIONARY_ID:
@@ -902,9 +906,18 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                                     for v in validate_values(field, matched, official_ids)] if len(matched) == 1 else []
                         except (AttributeEditError, KeyError):
                             keys = []
-                        if keys:
-                            accept(field, "", "model",
-                                   proposal.get("quote") or "按型号与资料匹配的官方字典值", keys)
+                        grounded_fact = None
+                        if keys and len(keys) == 1 and claims:
+                            synthetic = {**proposal, "option_ids": [matched[0]], "observed_values": [claims[0]]}
+                            grounded_fact = _dictionary_observation(synthetic, field, aliases, model_sources, options)
+                        if grounded_fact:
+                            accept(field, "", grounded_fact[1], grounded_fact[2], grounded_fact[0])
+                        elif keys:
+                            decision.update(status="needs_review", source="model",
+                                            evidence=str(proposal.get("quote") or "")[:280],
+                                            dictionaryIds=keys,
+                                            values=[v["value"] for v in options if v["id"] in keys],
+                                            reason="模型给出的字典候选缺少可定位原文的唯一依据，需人工确认；本次未提交。")
                         else:
                             decision.update(status="no_dictionary_match", reason="AI 未给出可用的官方字典值，本地也未能唯一匹配。")
                     elif fact := _dictionary_observation(proposal, field, aliases, model_sources, options):
@@ -917,16 +930,19 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                         if rival:
                             decision.update(status="unverified",
                                             reason="原文明确写的是另一个官方取值，与 AI 选择不一致。")
-                        elif (field["kind"] == "dictionary" and valid_fact(quote)
-                                and len(selected_ids) <= min(field["maxValues"], 5)):
-                            # Options are already constrained to this attribute's official dictionary;
-                            # the model is choosing the closest listing value, which is what Ozon scores.
-                            accept(field, "", "model", quote, selected_ids)
-                        elif (field["kind"] == "dictionary" and len(selected_ids) == 1
-                                and not grounded):
-                            accept(field, "", "model", "按类目与商品资料推断的官方字典值", selected_ids)
+                        elif field["kind"] == "dictionary" and len(selected_ids) <= min(field["maxValues"], 5):
+                            labels_by_id = {v["id"]: v["value"] for v in options}
+                            decision.update(status="needs_review", source="model",
+                                            evidence=quote[:280] if valid_fact(quote) else "",
+                                            dictionaryIds=list(selected_ids),
+                                            values=[labels_by_id[key] for key in selected_ids if key in labels_by_id],
+                                            reason="模型选择的官方字典值缺少可定位原文的唯一匹配依据，需人工确认；本次未提交。")
                         else:
                             decision.update(status="unverified", reason="AI 已选字典值，但原文没有足够证据支持该值。")
+                elif isinstance(proposal, dict) and proposal.get("source") == "inference":
+                    decision.update(status="needs_review", source="inference",
+                                    evidence=str(proposal.get("quote") or "")[:280],
+                                    reason="模型推断值（source=inference）首版只展示不自动提交，需人工核对。")
                 elif value := _ground_proposal(proposal, field, aliases, model_sources):
                     accept(field, *value)
                 elif (proposal is not None and field["kind"] in {"string", "text", "decimal", "integer"}
@@ -935,24 +951,32 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                     if isinstance(text_value, str) and text_value.strip():
                         limit = positive_id(field.get("maxLength") or field.get("max_length")) or 200
                         text_value = text_value.strip()[:limit]
+                        reason = "模型给出的文本/数值缺乏原文唯一匹配依据，仅展示待人工确认，本次未提交。"
                         if numeric_definition(field):
-                            # Approximate numbers are allowed, but they must stay single plain values in the field unit.
                             text_value = text_value.replace(",", ".").replace(" ", "")
                             if not re.fullmatch(r"\d{1,6}(?:\.\d{1,2})?", text_value):
-                                decision.update(status="unverified",
-                                                reason="模型给出的数值不是单一数字，无法按该字段单位提交。")
+                                decision.update(status="needs_review", source=proposal.get("source"),
+                                                evidence=str(proposal.get("quote") or "")[:280],
+                                                proposedValue=text_value,
+                                                reason="模型给出的近似数值不是单一数字，仅展示待人工确认，本次未提交。")
                                 continue
                             dimension_values, packaging_only = _model_dimension_scan(field, aliases, model_sources)
+                            status_value, reason = "needs_review", "模型给出的近似数值缺乏原文唯一匹配依据，仅展示待人工确认，本次未提交。"
                             if len(dimension_values) > 1:
-                                decision.update(status="unverified",
-                                                reason="原文给出多个不同数值，需核对实物后再填。")
-                                continue
-                            if packaging_only:
-                                decision.update(status="unverified",
-                                                reason="原文只给出包装尺寸，不能当作商品本身尺寸。")
-                                continue
-                        accept(field, text_value, "model",
-                               proposal.get("quote") or "按商品资料与图片推断的近似值")
+                                status_value, reason = "unverified", "原文给出多个不同数值，需核对实物，本次未提交。"
+                            elif dimension_values and packaging_only:
+                                status_value, reason = "unverified", "原文只给出包装尺寸，不能当作商品本身尺寸；仅展示待核对，本次未提交。"
+                            elif dimension_values and text_value not in dimension_values:
+                                status_value, reason = "unverified", "模型数值与原文明确的规格不一致，需核对实物，本次未提交。"
+                            elif not dimension_values and packaging_only:
+                                status_value, reason = "unverified", "原文只给出包装尺寸，不能当作商品本身尺寸；仅展示待核对，本次未提交。"
+                            decision.update(status=status_value, source=proposal.get("source"),
+                                            evidence=str(proposal.get("quote") or "")[:280],
+                                            proposedValue=text_value, reason=reason, reviewable=False)
+                        else:
+                            decision.update(status="needs_review", source=proposal.get("source"),
+                                            evidence=str(proposal.get("quote") or "")[:280],
+                                            proposedValue=text_value, reason=reason, reviewable=False)
                     else:
                         decision.update(status="unverified", reason="AI 给了建议，但字段、单位或原文依据未通过校验。")
                 elif proposal is not None:
@@ -963,7 +987,7 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
     for field in output[MAX_WRITE_FIELDS:]:
         decisions[field["id"]].update(status="limited", reason="达到本次属性补全上限，优先提交 Ozon 评分缺项。")
     output = output[:MAX_WRITE_FIELDS]
-    report.update(inputSources=list(sources), imageCount=image_count, fields=list(decisions.values()), readyCount=len(output),
+    report.update(inputSources=list(sources), imageCount=image_count_now(), fields=list(decisions.values()), readyCount=len(output),
                   readyRecommendedCount=sum(row["status"] == "ready" and row["recommended"] for row in decisions.values()))
     return output, report
 

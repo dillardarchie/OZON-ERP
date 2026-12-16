@@ -284,6 +284,26 @@ def _normalize_quality(raw: Any) -> float:
     return min(max(value, 0.01), 1.0)
 
 
+PRODUCTION_NORMAL = {"minimumRenderLongSide": 1000, "outputFormat": "jpeg"}
+
+
+def production_config(config: dict[str, Any] | None) -> dict[str, Any]:
+    """The single normal used by both production output and preview endpoints."""
+    return {**(config or {}), **PRODUCTION_NORMAL}
+
+
+def _decode_asset(raw: bytes, label: str) -> Image.Image:
+    if not raw:
+        raise ImageEngineError(f"{label}缺失或为空")
+    try:
+        image = Image.open(io.BytesIO(raw))
+        image.verify()
+        image = Image.open(io.BytesIO(raw))
+        return image.convert("RGBA")
+    except Exception as exc:  # noqa: BLE001 - corrupt asset must fail loudly
+        raise ImageEngineError(f"{label}无法解码或已损坏") from exc
+
+
 def process_image_bytes(data: bytes, config: dict[str, Any] | None,
                         border_asset: bytes | None = None,
                         logo_asset: bytes | None = None) -> bytes:
@@ -308,23 +328,26 @@ def process_image_bytes(data: bytes, config: dict[str, Any] | None,
     if bool(config.get("enableBorder")):
         border_img = None
         if border_asset:
-            try:
-                border_img = Image.open(io.BytesIO(border_asset)).convert("RGBA")
-            except Exception:
-                border_img = None
+            border_img = _decode_asset(border_asset, "边框素材")
+        elif config.get("customBorderUrl"):
+            raise ImageEngineError("边框素材缺失或下载失败")
         img = _apply_border(img, str(config.get("borderColor") or "black"), border_img)
 
     if bool(config.get("enableWatermark")):
         options = config.get("watermarkOptions") if isinstance(config.get("watermarkOptions"), dict) else {}
-        wtype = str(config.get("watermarkType") or "text")
-        if wtype == "text" and config.get("textWatermark"):
-            _draw_text_watermark(img, str(config.get("textWatermark")), options)
-        elif wtype == "image" and logo_asset:
-            try:
-                logo = Image.open(io.BytesIO(logo_asset)).convert("RGBA")
-                _draw_image_watermark(img, logo, options)
-            except Exception:
-                pass
+        wtype = str(config.get("watermarkType") or "text").lower()
+        if wtype == "text":
+            watermark_text = str(config.get("textWatermark") or "").strip()
+            if not watermark_text:
+                raise ImageEngineError("文本水印内容为空，无法生成带水印图片")
+            _draw_text_watermark(img, watermark_text, options)
+        elif wtype == "image":
+            if not logo_asset:
+                raise ImageEngineError("图片水印 Logo 素材缺失或下载失败")
+            logo = _decode_asset(logo_asset, "图片水印 Logo 素材")
+            _draw_image_watermark(img, logo, options)
+        else:
+            raise ImageEngineError(f"不支持的模板水印类型：{wtype}")
 
     if bool(config.get("enablePixelPerturbation")):
         img = _apply_pixel_perturbation(img)

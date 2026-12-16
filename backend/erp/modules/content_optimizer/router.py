@@ -485,3 +485,87 @@ def autofill_batch(body: AutofillBatchBody, session: Session = Depends(get_sessi
 from .scoring.router import router as scoring_router  # noqa: E402
 
 router.include_router(scoring_router)
+
+
+# ---------------------------------------------------------------- draft workflow (append-only)
+class DraftCreateBody(BaseModel):
+    """Generate a reviewable rich-content draft without touching the live card."""
+
+    id: int | None = None
+    itemId: int | None = None
+    actions: list[str] | dict[str, Any] = Field(default_factory=lambda: ["rich_content"])
+    imageIds: list[Any] = Field(default_factory=list)
+    budget: dict[str, Any] | None = None
+    requestId: str = ""
+    overwriteExisting: bool = False
+    baseDraftId: int | None = None
+    layout: str | None = None
+
+
+class DraftConfirmBody(BaseModel):
+    """Confirm an exact draft version; requestId makes the single import idempotent."""
+
+    version: int
+    contentHash: str
+    requestId: str
+    overwriteExisting: bool = False
+    reviewedBy: str = ""
+
+
+@router.post("/api/content-optimizer/drafts", summary="生成富内容草稿（不写线上 11254）")
+def create_rich_draft(body: DraftCreateBody, session: Session = Depends(get_session)) -> dict[str, Any]:
+    item_id = body.id if body.id is not None else body.itemId
+    if item_id is None:
+        raise HTTPException(422, "缺少在线商品 id。")
+    if body.budget is not None:
+        if not isinstance(body.budget, dict):
+            raise HTTPException(422, "budget 格式不正确。")
+        for key in ("maxImages", "maxCalls"):
+            value = body.budget.get(key)
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
+                raise HTTPException(422, f"预算 {key} 至少为 1。")
+        max_images = body.budget.get("maxImages")
+        if isinstance(max_images, int) and len(body.imageIds) > max_images:
+            raise HTTPException(422, "所选图片数超过本次预算 maxImages。")
+    try:
+        return service.create_rich_draft(
+            session, int(item_id), body.actions, image_ids=body.imageIds,
+            request_id=body.requestId, overwrite_existing=body.overwriteExisting,
+            base_draft_id=body.baseDraftId, layout=body.layout,
+        )
+    except service.DraftError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except OzonAPIError as exc:
+        raise HTTPException(502, exc.message) from exc
+
+
+@router.get("/api/content-optimizer/drafts/{draft_id}", summary="读取草稿预览、差异与校验结果")
+def get_rich_draft(draft_id: int, session: Session = Depends(get_session)) -> dict[str, Any]:
+    try:
+        return service.get_draft_detail(session, draft_id)
+    except service.DraftError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except OzonAPIError as exc:
+        raise HTTPException(502, exc.message) from exc
+
+
+@router.post("/api/content-optimizer/drafts/{draft_id}/confirm",
+             summary="人工确认草稿并单次提交 11254（版本+哈希+requestId 幂等）")
+def confirm_rich_draft(draft_id: int, body: DraftConfirmBody,
+                       session: Session = Depends(get_session)) -> dict[str, Any]:
+    try:
+        return service.confirm_draft(
+            session, draft_id, version=body.version, content_hash=body.contentHash,
+            request_id=body.requestId, overwrite_existing=body.overwriteExisting,
+            reviewed_by=body.reviewedBy,
+        )
+    except service.DraftError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except OzonAPIError as exc:
+        raise HTTPException(502, exc.message) from exc

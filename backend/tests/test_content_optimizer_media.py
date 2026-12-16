@@ -8,30 +8,43 @@ import pytest
 from erp.modules.content_optimizer import rich_content_ai, service
 
 
-def test_parse_blocks_markdown_fenced():
-    raw = '```json\n[{"title":"Преимущества","text":"Плотный джут"},{"title":"Материал","text":"Натуральный"}]\n```'
-    blocks = rich_content_ai._parse_blocks(raw)
-    assert blocks and len(blocks) == 2
-    assert blocks[0]["title"] == "Преимущества"
+def test_text_blocks_validate_and_preserve_items_structure():
+    from erp.modules.content_optimizer import product_context
+    raw = '```json\n[{"title":"Преимущества","text":"Плотный джут для дома"},{"title":"Материал","text":"Натуральный джут и хлопок"}]\n```'
+    # Markdown fenced arrays are normalized by the model JSON parser used for structured output.
+    parsed = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
+    blocks = product_context.parse_text_rich_blocks(parsed, {"title": "Кровать", "description": "Джут"})
+    assert len(blocks) == 2 and blocks[0]["title"] == "Преимущества"
+    document = rich_content_ai.build_paired_rich_content(blocks, [], meta={"layout": "text"})
+    assert document["version"] == 0.3 and len(document["content"]) == 2
+    assert document["content"][0]["widgetName"] == "raTextBlock"
+    assert document["content"][0]["title"]["items"][0]["content"] == "Преимущества"
 
 
-def test_parse_blocks_rejects_short():
-    assert rich_content_ai._parse_blocks('{"title":"x"}') is None
-    assert rich_content_ai._parse_blocks("[{ no json") is None
-    assert rich_content_ai._parse_blocks("") is None
+def test_text_blocks_reject_image_sources_and_invalid_shapes():
+    from erp.modules.content_optimizer import product_context
+    for raw in ('{"title":"x"}', "[{ no json", ""):
+        with pytest.raises(ValueError):
+            product_context.parse_text_rich_blocks(json.loads(raw) if raw and raw.startswith(("[", "{")) and "no json" not in raw else raw, {})
+    with pytest.raises(ValueError):
+        product_context.parse_text_rich_blocks(
+            [{"title": "Обзор", "text": "Удобная модель для дома", "source": "image"}],
+            {"title": "Товар"})
 
 
-def test_generate_rich_content_mock_ai(monkeypatch):
+def test_generate_rich_content_mock_ai_uses_chess_layout(monkeypatch):
     from erp.shared import ai_service
     monkeypatch.setattr(ai_service, "generate", lambda *a, **k: json.dumps(
-        [{"title": "Каталог", "text": "Овальная кровать для кошки из джута"},
-         {"title": "Размеры", "text": "47x33 см, подушка съёмная"},
-         {"title": "Уход", "text": "Чистить щёткой"}], ensure_ascii=False))
+        {"rich_blocks": [{"image_id": "p1", "title": "Каталог",
+                          "text": "Овальная кровать для кошки из джута"}],
+         "omitted": []}, ensure_ascii=False))
     rich = rich_content_ai.ai_generate_rich_content(
-        "Кровать для кошки", "старое описание", [{"value": "джут"}], ["https://img/a.jpg"])
-    assert rich and rich["version"] == "0.3"
-    names = [w["widgetName"] for w in rich["content"]]
-    assert "raImageList" in names and names.count("raTextBlock") == 3
+        "Кровать для кошки", "старое описание", [{"value": "джут"}], ["https://ir.ozone.ru/a.jpg"])
+    assert rich and rich["version"] == 0.3
+    assert rich["content"][0]["widgetName"] == "raShowcase"
+    assert rich["content"][0]["type"] == "chess"
+    assert rich["content"][0]["blocks"][0]["title"]["items"][0]["content"] == "Каталог"
+    assert rich["content"][0]["blocks"][0]["img"]["src"] == "https://ir.ozone.ru/a.jpg"
 
 
 def test_sync_rich_content_replaces_11254():
@@ -182,3 +195,215 @@ def test_confirm_content_separately_for_cdn_migration_video_and_rich():
     snapshot["complex_attributes"].append({"id": 21841, "complex_id": 100001, "values": [{"value": clip}]})
     media_plan.observe(state, {"images": ["https://ir.example.test/1.jpg", new_img]}, snapshot)
     assert state["video"]["status"] == "verified" and state["images"]["status"] == "verified"
+
+
+def _unique_png(index: int) -> bytes:
+    import io
+    from PIL import Image, ImageDraw
+    image = Image.new("RGB", (140, 180), ((index * 37) % 256, (index * 53 + 20) % 256,
+                                         (index * 71 + 40) % 256))
+    ImageDraw.Draw(image).rectangle((20, 30, 75, 100), fill=(255 - index % 200, 80, 20))
+    with io.BytesIO() as buf:
+        image.save(buf, "PNG")
+        return buf.getvalue()
+
+
+def test_default_template_zero_applies_zoom_and_production_normal(monkeypatch, db_session):
+    from erp.modules.content_optimizer import media_plan
+
+    originals = [f"https://ir.example.test/{i}.png" for i in range(4)]
+    raws = {url: _unique_png(i + 1) for i, url in enumerate(originals)}
+    calls = []
+    saved: dict[str, bytes] = {}
+    captured: list[dict] = []
+    monkeypatch.setattr(media_plan.storage, "has_public_hosting", lambda: True)
+    monkeypatch.setattr(media_plan.storage, "fetch_image_bytes", lambda url: raws.get(url))
+    def save_image(data, ext):
+        url = f"https://files.example.test/out-{len(saved)}.jpg"
+        saved[url] = data
+        return url
+
+    monkeypatch.setattr(media_plan.storage, "save_image", save_image)
+    monkeypatch.setattr(media_plan.image_process_port, "process",
+                        lambda data, opts, **kw: (captured.append(dict(opts)) or calls.append(1)
+                                                  or _unique_png(20 + len(calls))))
+
+    opts, name = media_plan.template_options(db_session, 0)
+    assert opts["enableZoom"] is True and opts["zoomScale"] == 1.08 and name == "系统默认模板"
+    plan = {"status": "planned", "mode": "retouch", "targetCount": media_plan.IMAGE_TARGET}
+    result = media_plan.prepare_images(db_session, plan, originals, template_id=0)
+    assert len(result) == 4 and len(captured) == 4, plan
+    assert all(o["enableZoom"] is True and o["zoomScale"] == 1.08 for o in captured)
+    assert all(o["outputFormat"] == "jpeg" and o["minimumRenderLongSide"] == 1000 for o in captured)
+    assert plan["normal"]["outputFormat"] == "jpeg" and plan["templateId"] == 0
+    assert plan["status"] == "generated" and plan["generatedCount"] == 4
+    assert len(plan["templateConfigHash"]) == 64
+
+
+def test_complete_image_set_template_is_carried_into_prepare(monkeypatch, db_session):
+    from erp.modules.content_optimizer import media_plan
+    from erp.modules.media.models import WatermarkTemplate
+
+    row = WatermarkTemplate(name="自定义模板", config={"enableZoom": True, "zoomScale": 1.2})
+    db_session.add(row)
+    db_session.commit()
+    plan = media_plan.image_status({"completeImageSet": True, "optimizeImages": True, "retouchTemplateId": row.id}, 1)
+    assert plan["status"] == "planned" and plan["templateId"] == row.id and plan["mode"] == "ai_set"
+
+    originals = ["https://ir.example.test/0.png"]
+    raws = {originals[0]: _unique_png(1)}
+    for i in range(7):
+        raws[f"https://files.example.test/gen-{i}.png"] = _unique_png(100 + i)
+    calls = []
+    saved: dict[str, bytes] = {}
+    captured: list[dict] = []
+    monkeypatch.setattr(media_plan.storage, "has_public_hosting", lambda: True)
+    monkeypatch.setattr(media_plan.storage, "fetch_image_bytes", lambda url: raws.get(url))
+    def save_image(data, ext):
+        url = f"https://files.example.test/out-{len(saved)}.jpg"
+        saved[url] = data
+        return url
+
+    monkeypatch.setattr(media_plan.storage, "save_image", save_image)
+    monkeypatch.setattr(media_plan.image_process_port, "process",
+                        lambda data, opts, **kw: (captured.append(dict(opts)) or calls.append(1)
+                                                  or _unique_png(30 + len(calls))))
+    monkeypatch.setattr(media_plan.image_generation_port, "generate", lambda session, prompt, *, count, **kw: {
+        "assets": [{"url": f"https://files.example.test/gen-{len(captured) + i}.png"} for i in range(count)],
+        "model": "fixture"})
+    result = media_plan.prepare_images(db_session, plan, originals, template_id=0)
+    assert len(result) == 7 and captured and captured[0]["zoomScale"] == 1.2, plan
+    assert plan["templateId"] == row.id and plan["template"] == "自定义模板"
+    assert plan["editRequests"] == 2 and plan["requestedCount"] == 7
+    assert plan["status"] == "generated" and plan["generatedCount"] == 7
+
+
+def test_watermark_and_border_assets_fail_loudly_without_silent_skip(monkeypatch, db_session):
+    from PIL import Image
+    from erp.modules.media import image_engine
+    from erp.modules.content_optimizer import media_plan
+    from erp.modules.media.models import WatermarkTemplate
+
+    raw = _sample_png(2)
+    blank = image_engine.process_image_bytes(raw, {"enableZoom": False, "outputFormat": "jpeg"})
+    with pytest.raises(image_engine.ImageEngineError, match="Logo"):
+        image_engine.process_image_bytes(raw, {
+            "enableWatermark": True, "watermarkType": "image", "outputFormat": "jpeg"}, logo_asset=b"broken")
+    with pytest.raises(image_engine.ImageEngineError, match="Logo"):
+        image_engine.process_image_bytes(raw, {
+            "enableWatermark": True, "watermarkType": "image", "outputFormat": "jpeg"})
+    with pytest.raises(image_engine.ImageEngineError, match="文本水印"):
+        image_engine.process_image_bytes(raw, {
+            "enableWatermark": True, "watermarkType": "text", "textWatermark": "  ", "outputFormat": "jpeg"})
+    with pytest.raises(image_engine.ImageEngineError, match="边框"):
+        image_engine.process_image_bytes(raw, {
+            "enableBorder": True, "customBorderUrl": "https://cdn.example/border.png", "outputFormat": "jpeg"},
+            border_asset=b"broken")
+
+    # Valid assets change the output, and zoom actually changes large-image dimensions.
+    logo = Image.new("RGBA", (40, 20), (255, 255, 255, 255))
+    import io
+    out = io.BytesIO(); logo.save(out, "PNG")
+    watermark = image_engine.process_image_bytes(raw, {
+        "enableWatermark": True, "watermarkType": "text", "textWatermark": "TEST",
+        "watermarkOptions": {"opacity": 1, "position": "center", "fontColor": "#000000",
+                             "fontSize": 30},
+        "outputFormat": "jpeg"})
+    assert watermark != blank
+    big = Image.new("RGB", (1200, 900), (120, 120, 120))
+    buf = io.BytesIO(); big.save(buf, "PNG")
+    zoomed = image_engine.process_image_bytes(buf.getvalue(), {
+        "enableZoom": True, "zoomScale": 1.08, "outputFormat": "jpeg"})
+    plain = image_engine.process_image_bytes(buf.getvalue(), {"outputFormat": "jpeg"})
+    assert Image.open(io.BytesIO(zoomed)).size == (1296, 972)
+    assert Image.open(io.BytesIO(plain)).size == (1200, 900)
+
+    # Template precheck errors are explicit and do not raise out of prepare_images.
+    bad = WatermarkTemplate(name="坏Logo模板", config={
+        "enableWatermark": True, "watermarkType": "image",
+        "imageWatermarkUrl": "https://cdn.example/broken-logo.png"})
+    db_session.add(bad); db_session.commit()
+    monkeypatch.setattr(media_plan.storage, "has_public_hosting", lambda: True)
+    monkeypatch.setattr(media_plan.storage, "fetch_image_bytes", lambda url: b"corrupt")
+    plan = {"status": "planned", "mode": "retouch", "targetCount": media_plan.IMAGE_TARGET}
+    assert media_plan.prepare_images(db_session, plan, ["https://ir.example.test/1.png"], template_id=bad.id) == []
+    assert plan["status"] == "failed" and "水印 Logo" in plan["message"]
+    with pytest.raises(ValueError, match="水印 Logo"):
+        media_plan._template_assets({"enableWatermark": True, "watermarkType": "image",
+                                     "imageWatermarkUrl": "https://cdn.example/broken-logo.png"})
+    with pytest.raises(ValueError, match="文本水印"):
+        media_plan._template_assets({"enableWatermark": True, "watermarkType": "text", "textWatermark": ""})
+    with pytest.raises(ValueError, match="边框素材"):
+        media_plan._template_assets({"enableBorder": True, "customBorderUrl": "https://cdn.example/b.png"})
+    with pytest.raises(ValueError, match="Logo"):
+        media_plan._template_assets({"enableWatermark": True, "watermarkType": "image"})
+
+
+def test_observe_rich_content_semantics_marks_platform_normalized_never_verified():
+    from erp.modules.content_optimizer import media_plan, rich_content_ai
+
+    document = rich_content_ai.build_paired_rich_content(
+        [{"image_id": "p1", "title": "Обзор", "text": "Удобная модель для ежедневного использования."}],
+        [{"image_id": "p1", "url": "https://ir.ozone.ru/s3/a.jpg"}])
+    state = {"richContent": {"status": "submitted", "digest": media_plan.rich_digest(document),
+                             "semantics": media_plan.rich_semantics(document)}}
+    normalized = {**document, "extraDefault": True}
+    snapshot = {"attributes": [{"id": 11254, "values": [
+        {"value": json.dumps(normalized, ensure_ascii=False)}]}]}
+    media_plan.observe(state, {}, snapshot)
+    assert state["richContent"]["status"] == "platform_normalized"
+    assert "待人工核对" in state["richContent"]["message"]
+    assert "不会自动重提" in state["richContent"]["message"]
+
+    state2 = {"richContent": {"status": "submitted", "digest": "different",
+                              "semantics": media_plan.rich_semantics(document)}}
+    changed = {**document, "content": [{"widgetName": "raTextBlock", "text": {
+        "items": [{"type": "text", "content": "Совсем другой текст."}]}}]}
+    snapshot2 = {"attributes": [{"id": 11254, "values": [
+        {"value": json.dumps(changed, ensure_ascii=False)}]}]}
+    media_plan.observe(state2, {}, snapshot2)
+    assert state2["richContent"]["status"] == "pending_readback"
+
+
+def test_preview_route_uses_same_production_pipeline_and_reports_asset_errors(api_client):
+    from erp.modules.media import image_engine
+
+    raw = _sample_png(5)
+    config = {
+        "enableZoom": True, "zoomScale": 1.08,
+        "enableWatermark": True, "watermarkType": "text", "textWatermark": "TEST",
+        "watermarkOptions": {"opacity": 1, "position": "center", "fontColor": "#000000",
+                             "fontSize": 24},
+        "outputFormat": "webp", "minimumRenderLongSide": 200,
+    }
+    expected = image_engine.process_image_bytes(raw, image_engine.production_config(config))
+    response = api_client.post(
+        "/api/media/image-engine/preview",
+        files={"file": ("source.png", raw, "image/png")},
+        data={"config_json": json.dumps(config)},
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("image/jpeg")
+    assert response.content == expected
+
+    bad = api_client.post(
+        "/api/media/image-engine/preview",
+        files={"file": ("source.png", raw, "image/png"),
+               "logo_file": ("logo.png", b"corrupt", "image/png")},
+        data={"config_json": json.dumps({"enableWatermark": True, "watermarkType": "image"})},
+    )
+    assert bad.status_code == 422 and "Logo" in bad.json()["detail"]
+    empty = api_client.post(
+        "/api/media/image-engine/preview",
+        files={"file": ("source.png", raw, "image/png")},
+        data={"config_json": json.dumps({"enableWatermark": True, "watermarkType": "text",
+                                         "textWatermark": ""})},
+    )
+    assert empty.status_code == 422 and "文本水印" in empty.json()["detail"]
+    border = api_client.post(
+        "/api/media/image-engine/preview",
+        files={"file": ("source.png", raw, "image/png"),
+               "border_file": ("border.png", b"corrupt", "image/png")},
+        data={"config_json": json.dumps({"enableBorder": True})},
+    )
+    assert border.status_code == 422 and "边框" in border.json()["detail"]

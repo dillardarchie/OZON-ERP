@@ -111,7 +111,10 @@ def _numbers_from_specs(specs: Iterable[tuple[str, str, str, str]], names: set[s
         match = re.fullmatch(_NUM + rf"\s*({unit_rx})?", _plain(raw_value))
         if not match or _APPROX.search(str(raw_value)):
             continue
-        unit = match[2] or label_unit or target
+        # Unit-less numbers are never auto-converted from an assumed field unit.
+        unit = match[2] or label_unit
+        if not unit:
+            continue
         value = _convert(match[1], unit, target, dimension)
         if value and Decimal(value.replace(",", ".")) <= maximum:
             out.append((value, origin, quote))
@@ -131,12 +134,12 @@ def _numbers_from_text(source: str, origin: str, names: set[str],
         for name in names:
             pattern = (
                 r"(?<!\w)" + re.escape(name) + r"(?!\w)\s*(?:[:：=—–-]|составляет|равен|is)?\s*"
-                + _NUM + rf"\s*({unit_rx})?(?!\w)"
+                + _NUM + rf"\s*({unit_rx})(?!\w)"
             )
             match = re.search(pattern, line)
             if not match:
                 continue
-            value = _convert(match[1], match[2] or target, target, dimension)
+            value = _convert(match[1], match[2], target, dimension)
             if value and Decimal(value.replace(",", ".")) <= maximum:
                 out.append((value, origin, raw_line.strip()))
             break
@@ -318,6 +321,16 @@ def rule_plan(field: dict[str, Any], sources: dict[str, str],
         if candidates:
             value, origin, quote = candidates[0]
             return {"kind": "text", "value": value, "origin": origin, "quote": quote[:280]}
+        unit_rx = "|".join(sorted(_UNIT_FACTORS[dimension], key=len, reverse=True))
+        for origin, source_text in fresh.items():
+            for name in names:
+                if re.search(
+                    r"(?<!\w)" + re.escape(name) + r"(?!\w)[^\d]{0,30}(?<![\d.,])\d+(?:[.,]\d+)?(?![.,\d])"
+                    r"(?!\s*(?:" + unit_rx + r")(?!\w))",
+                    _plain(source_text),
+                ):
+                    return {"kind": "status", "status": "needs_review",
+                            "reason": "商品资料中的数值缺少单位，需人工核对后填写，本次未提交。"}
         return {"kind": "status", "status": "no_evidence",
                 "reason": "需要商品资料里明确标注该项数值与单位，未取得依据。"}
 

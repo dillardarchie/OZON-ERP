@@ -3,10 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, false, func
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, false, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ...core.database import Base
+
+_JSON_TYPE = JSON().with_variant(JSONB(), "postgresql")
 
 
 class ContentOptimizeRecord(Base):
@@ -88,3 +91,50 @@ class ContentOptimizeItem(Base):
     rating_before: Mapped[float | None] = mapped_column(Float, nullable=True)
     stage: Mapped[str] = mapped_column(String(24), default="queued", server_default="queued")
     previously_optimized: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+
+
+class ContentOptimizeDraft(Base):
+    """Append-only reviewable draft (从草稿到人工确认后单件提交).
+
+    Payload keeps the generated preview document, delivered image manifest,
+    validation result, model/usage metadata and the frozen original values
+    required for audit/rollback. Drafts never mutate the live Ozon card until
+    an explicit confirm call succeeds.
+    """
+
+    __tablename__ = "content_optimize_drafts"
+    __table_args__ = (
+        UniqueConstraint("record_id", "version", name="uq_content_optimize_drafts_record_version"),
+        Index("ix_content_optimize_drafts_record_id", "record_id"),
+        Index("ix_content_optimize_drafts_status", "status"),
+        Index("ix_content_optimize_drafts_create_request_id", "create_request_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    record_id: Mapped[int | None] = mapped_column(
+        ForeignKey("content_optimize_records.id", name="fk_content_optimize_drafts_record_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending_review")
+    payload: Mapped[dict] = mapped_column(_JSON_TYPE, nullable=False, default=dict)
+    template_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    template_version: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    prompt_version: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    provider: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    protocol: Mapped[str] = mapped_column(String(32), nullable=False, default="", server_default="")
+    usage: Mapped[dict | None] = mapped_column(_JSON_TYPE, nullable=True)
+    actual_image_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    degrade_reason: Mapped[str] = mapped_column(String(120), nullable=False, default="", server_default="")
+    create_request_id: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    create_request_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    submit_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    submit_result: Mapped[dict | None] = mapped_column(_JSON_TYPE, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+    reviewed_by: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
