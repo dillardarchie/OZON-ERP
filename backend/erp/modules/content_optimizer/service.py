@@ -1361,6 +1361,9 @@ def confirm_draft(session: Session, draft_id: int, *, version: int, content_hash
         "semantics": media_plan.rich_semantics(payload["document"]),
         "message": "富内容已提交，待 Ozon 回读。",
     }}
+    platform["draft"] = {"id": draft.id, "version": draft.version,
+                         "status": result["status"], "contentHash": draft.content_hash,
+                         "taskId": task_id, "confirmed": True}
     record.status = "pending_submission"
     record.session_id = task_id
     record.result_note = (record.result_note or "") + " 富内容草稿已人工确认并通过整卡单次提交 Ozon，待回读。"
@@ -1993,8 +1996,6 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     if projection:
         platform["scorePlan"] = projection
     outcome = _job_outcome(platform, bool(warnings))
-    if rich_draft is not None and outcome in {"skipped", "done"} and not _confirmed_write(platform):
-        outcome = "pending_review"
     record.status = outcome
     note = _result_note(report, {"optimizeAttributes": True} if history_skip else flags, done)
     card_state = platform.get("card")
@@ -2206,11 +2207,33 @@ def _no_attribute_candidates(platform: dict[str, Any]) -> bool:
     )
 
 
+def _has_pending_draft(platform: dict[str, Any]) -> bool:
+    """A reviewable draft awaiting human confirmation is neither done nor 100%."""
+    draft = platform.get("draft")
+    if isinstance(draft, dict) and draft.get("id") and draft.get("status") == "pending_review":
+        return True
+    rich = (platform.get("media") or {}).get("richContent") or {}
+    return bool(rich.get("draftId") and rich.get("status") == "pending_review")
+
+
 def _job_outcome(platform: dict[str, Any], warnings: bool) -> str:
     card, attrs = (platform.get(key, {}).get("status") for key in ("card", "attributes"))
     media = platform.get("media") or {}
     pending_media = any(row.get("status") in {"submitted", "pending_readback"} for row in media.values())
     failed_media = any(row.get("status") == "failed" for row in media.values())
+    if _has_pending_draft(platform):
+        # Local work may be complete, but the draft still requires explicit review/confirm.
+        if card == "pending_submission" or attrs in _ATTRIBUTE_PENDING or pending_media:
+            base = "pending_submission"
+        elif card == "partial" or attrs == "partial" or (card == "done" and (attrs == "not_applied" or failed_media)):
+            base = "partial"
+        elif attrs == "not_applied":
+            base = "failed"
+        elif _confirmed_write(platform):
+            base = "partial" if warnings or attrs == "failed" or _no_attribute_candidates(platform) else "done"
+        else:
+            base = "failed" if warnings or card == "failed" or attrs == "failed" else "skipped"
+        return "pending_review" if base != "failed" else base
     if card == "pending_submission" or attrs in _ATTRIBUTE_PENDING or pending_media:
         return "pending_submission"
     if card == "partial" or attrs == "partial" or (card == "done" and (attrs == "not_applied" or failed_media)):
@@ -2370,6 +2393,14 @@ def list_history(session: Session, skus: list[str] | None = None,
     return [history_row(row) for row in q.limit(max(1, min(limit, 500))).all()]
 
 
+def _record_phase(status: str) -> str:
+    if status in {"pending_submission", "pending_review"}:
+        return "pending_confirmation"
+    if status in {"pending", "checking", "ai_running", "writing", "draft"}:
+        return "processing"
+    return "finished"
+
+
 def history_row(row: ContentOptimizeRecord) -> dict[str, Any]:
     platform = _platform_state(row)
     attrs = platform.get("attributes", {})
@@ -2387,9 +2418,17 @@ def history_row(row: ContentOptimizeRecord) -> dict[str, Any]:
     plan = platform.get("scorePlan") if isinstance(platform.get("scorePlan"), dict) else {}
     score_before = row.rating_before if row.rating_before is not None else plan.get("before")
     score_expected = row.rating_after if row.rating_after is not None else plan.get("expected")
+    draft = platform.get("draft") if isinstance(platform.get("draft"), dict) else {}
+    rich_content = (platform.get("media") or {}).get("richContent") or {}
+    draft_id = draft.get("id") or rich_content.get("draftId")
+    draft_version = draft.get("version") or rich_content.get("draftVersion")
+    draft_status = draft.get("status") or (rich_content.get("status") if draft_id else "")
+    content_hash = draft.get("contentHash") or rich_content.get("contentHash") or ""
     return {
         "id": row.id, "sku": row.sku, "offerId": row.offer_id,
-        "title": row.title, "status": status,
+        "title": row.title, "status": status, "phase": _record_phase(status),
+        "draftId": draft_id, "draftVersion": draft_version,
+        "draftStatus": draft_status or None, "contentHash": content_hash or None,
         "resultNote": row.result_note, "error": row.error,
         "ratingBefore": row.rating_before, "ratingAfter": row.rating_after,
         "scoreBefore": round(float(score_before), 1) if score_before is not None else None,

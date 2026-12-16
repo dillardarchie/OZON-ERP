@@ -81,6 +81,19 @@ def test_preflight_filter_without_ids(api_env, monkeypatch):
 
 def test_batch_with_filter_starts(api_env, monkeypatch):
     """filter 启动批次：走既有 mock 链（无缺口→skipped），验证 >200 同形态可达。"""
+    from types import SimpleNamespace
+
+    from erp.modules.content_optimizer import batch
+
+    class DetachedWorker:
+        def __init__(self, target, args, **kwargs):
+            self.target, self.args = target, args
+
+        def start(self):
+            return None
+
+    # 只验证 250 件批次成功建组；不真正启动后台线程，避免线程泄漏污染后续用例。
+    monkeypatch.setattr(batch, "threading", SimpleNamespace(Thread=DetachedWorker))
     ids = _seed(api_env, n=250)
     assert len(ids) == 250
     from tests.test_content_optimizer_api import _mock_no_gap  # noqa: WPS433

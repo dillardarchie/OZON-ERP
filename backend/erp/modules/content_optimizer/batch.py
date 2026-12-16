@@ -14,11 +14,12 @@ from . import service
 from .models import ContentOptimizeGroup, ContentOptimizeItem, ContentOptimizeRecord
 
 _TERMINAL = {"done", "skipped", "failed", "partial", "cancelled", "interrupted"}
-# 本地已停止处理、但仍等 Ozon 确认的状态；不参与 100% 完成度计算。
-_SETTLED = _TERMINAL | {"pending_submission"}
+# 本地已停止处理、但仍等 Ozon 确认或等待人工确认草稿的状态；不参与 100% 完成度计算。
+_SETTLED = _TERMINAL | {"pending_submission", "pending_review"}
 
 _FINAL_STAGE = {"done": "finished", "skipped": "finished",
-                "pending_submission": "confirming"}  # 其余状态保留本次 worker 最后一次真实阶段
+                "pending_submission": "confirming",
+                "pending_review": "confirming"}  # 其余状态保留本次 worker 最后一次真实阶段
 
 _STAGE = {
     "queued": (0, "等待执行…"), "reading": (5, "拉取在线商品详情…"),
@@ -189,7 +190,8 @@ def _run_group(group_id: str, factory: sessionmaker, flags: dict[str, Any]) -> N
             _refresh_counts(db, group)
             if group.cancelled:
                 group.status = "cancelled"
-            elif group.pending_submission:
+            elif group.pending_submission or db.query(ContentOptimizeItem).filter_by(
+                    group_id=group_id, status="pending_review").count():
                 group.status = "finished_pending"
             else:
                 group.status = "finished"
@@ -210,10 +212,13 @@ def progress(group_id: str, db: Session) -> dict[str, Any] | None:
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     status = group.status
     if status in {"finished", "finished_pending"}:
-        status = "finished_pending" if counts.get("pending_submission") else "finished"
+        status = ("finished_pending"
+                  if counts.get("pending_submission") or counts.get("pending_review")
+                  else "finished")
     terminal_count = sum(counts.get(key, 0) for key in
                          ("done", "skipped", "failed", "partial", "cancelled", "interrupted"))
-    awaiting_confirmation = bool(counts.get("pending_submission"))
+    awaiting_confirmation = bool(counts.get("pending_submission") or counts.get("pending_review"))
+    awaiting_review = bool(counts.get("pending_review"))
     if status == "finished_pending":
         phase = "pending_confirmation"
     elif status in {"finished", "cancelled", "interrupted", "failed"}:
@@ -224,16 +229,18 @@ def progress(group_id: str, db: Session) -> dict[str, Any] | None:
         "groupId": group.id, "status": status, "phase": phase, "total": group.total,
         "previouslyOptimized": sum(row.previously_optimized for row in entries),
         "percent": sum(
-            (75 if row["status"] == "pending_submission" else
+            (75 if row["status"] in {"pending_submission", "pending_review"} else
              100 if row["status"] in _TERMINAL else _STAGE.get(row["stage"], (0, ""))[0])
             for row in items
         ) // len(items) if items else 0,
         "settled": terminal_count,
         "awaitingConfirmation": awaiting_confirmation,
+        "awaitingReview": awaiting_review,
         "done": counts.get("done", 0), "running": counts.get("running", 0), "skipped": counts.get("skipped", 0),
         "failed": counts.get("failed", 0), "partial": counts.get("partial", 0), "cancelled": counts.get("cancelled", 0),
         "interrupted": counts.get("interrupted", 0),
         "pending_submission": counts.get("pending_submission", 0),
+        "pending_review": counts.get("pending_review", 0),
         "createdAt": group.created_at.strftime("%Y-%m-%d %H:%M:%S") if group.created_at else "",
         "finishedAt": group.finished_at.strftime("%Y-%m-%d %H:%M:%S") if group.finished_at else "",
         "items": items,
@@ -248,14 +255,17 @@ def _progress_item(row: ContentOptimizeItem, record: ContentOptimizeRecord | Non
         report = service.history_row(record)
         result.update(historyId=record.id, attributeGroup=report["attributeGroup"],
                       media=report["media"], scoreGroups=report["scoreGroups"])
+        for key in ("phase", "draftId", "draftVersion", "draftStatus", "contentHash"):
+            if report.get(key) is not None:
+                result[key] = report[key]
         if row.status in _SETTLED and record.finished_at:
             result.update({key: report[key] for key in ("ratingAfter", "scoreBefore", "scoreExpected", "scoreSynced",
                                                         "platformRating", "attributes", "attributeCompletion", "canRefresh")})
-            if row.status in {"pending_submission", "done", "partial", "failed"} and report["status"] in _SETTLED:
+            if row.status in {"pending_submission", "pending_review", "done", "partial", "failed"} and report["status"] in _SETTLED:
                 result.update(status=report["status"], note=report["resultNote"] or result["note"], warning=report["error"])
-    if result["status"] == "pending_submission":
+    if result["status"] in {"pending_submission", "pending_review"}:
         result["stage"] = "confirming"
-    elif row.status == "pending_submission":
+    elif row.status in {"pending_submission", "pending_review"}:
         result["stage"] = "finished"
     return result
 

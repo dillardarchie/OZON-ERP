@@ -23,7 +23,8 @@ class ListingStatus(TypedDict):
 
 
 _RECORD_ACTIVE = {"pending": "queued", "checking": "running", "ai_running": "running", "writing": "running"}
-_RECORD_SETTLED = {"done", "partial", "skipped", "failed", "pending_submission", "interrupted", "cancelled"}
+_RECORD_SETTLED = {"done", "partial", "skipped", "failed", "pending_submission", "pending_review",
+                   "interrupted", "cancelled"}
 _BATCH_ACTIVE = ("pending", "running", "cancelling")
 _ABORTED = ("cancelled", "interrupted", "failed")
 _PAGE_CHUNK = 250  # Bound the number of SQL parameters even when legacy clients ask for 5,000 rows.

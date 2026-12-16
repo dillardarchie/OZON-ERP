@@ -518,14 +518,37 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
         ]}]
     monkeypatch.setattr(ozon_client, "get_product_content_ratings", ratings)
 
+    # New paired-rich protocol requires actual delivered originals; isolate image bytes/fetching.
+    from erp.shared import ai_service
+    monkeypatch.setattr(service.product_context, "select_original_images", lambda info, attrs, gallery, **kw: {
+        "selected": [{"id": "p1", "image_id": "p1", "index": 1, "url": image}],
+        "skipped": [], "targetCount": 4, "validCount": 1,
+        "manualReview": True, "needsManualReview": True,
+        "notes": ["有效原图仅 1 张，将生成对应图文并标记人工复核。"],
+    })
+    delivered_row = {
+        "image_id": "p1", "index": 1, "originalUrl": image, "url": image,
+        "thumbSha256": "thumb-1", "thumbBytes": 100, "sha256": "sha-1",
+        "bytes": 1000, "mime": "image/jpeg", "source": "inline",
+        "thumbUrl": "data:image/jpeg;base64,AA==",
+    }
+    monkeypatch.setattr(ai_service, "deliver_images", lambda urls, **kw: {
+        "delivered": [dict(delivered_row)], "parts": [], "excluded": [],
+    })
+
     def ai(kind, data, params):
         calls.append("model")
         req = json.loads(data)
         assert set(req["outputs"]) == {"title", "description", "rich_blocks", "attributes"}
+        assert req["outputs"]["rich_blocks"]["format"] == "paired_v1"
         assert req["sources"]["description"] == desc and req["product_info"]["category_id"] == 44
         assert "test-secret" not in data and req["known_facts"][0]["id"] == 9002
         assert req["pending_attributes"][0]["official_options"] == [options[6383]]
-        assert kind == "product_optimization" and params == {"purpose": "vision", "image_urls": [image]}
+        assert req["product_info"]["attached_images"] == [{"image_id": "p1", "index": 1}]
+        assert kind == "product_optimization"
+        assert params["purpose"] == "vision" and params["image_urls"] == [image]
+        assert params["output_protocol"] == "paired_v1"
+        assert params["delivered_images"][0]["image_id"] == "p1" and params["excluded_images"] == []
         with db_session.get_bind().connect() as conn:
             from sqlalchemy.orm import Session
             with Session(conn) as read:
@@ -534,7 +557,8 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
                 assert state["percent"] == 25 and state["running"] == 1
                 assert state["items"][0]["ratingBefore"] == 44.5 and state["items"][0]["offerId"] == offer
         return json.dumps({"title": "Плетеный скворечник", "description": ("Скворечник сплетен из травяных волокон. " * 5),
-            "rich_blocks": [{"title": "Материал", "text": "Скворечник из травяных волокон."}, {"title": "Установка", "text": "Скворечник можно подвесить."}],
+            "rich_blocks": [{"image_id": "p1", "title": "Материал",
+                             "text": "Скворечник из травяных волокон.", "fact_ids": ["title"]}],
             "attributes": {"6383": {"source": "description", "quote": desc.split('.')[0], "value": "Волокно"},
                            "10684": {"source": "description", "quote": "Скворечник можно подвесить", "value": "Подвесная"},
                            "8414": {"source": "description", "quote": "Высота упаковки: 130 мм", "value": "13"}}})
@@ -543,8 +567,8 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
     def write(db, item, fields, title, description, **kw):
         calls.append("card")
         assert title == "Плетеный скворечник" and description.startswith("Скворечник")
-        assert [field["id"] for field in fields] == ["11254"]
-        assert image in fields[0]["values"][0]["value"]
+        # Rich content now goes to a reviewable pending_review draft, never auto-written as 11254.
+        assert all(field["id"] != "11254" for field in fields), fields
         return {"changed": True, "taskId": "100"}
     monkeypatch.setattr(service, "write_back", write)
     monkeypatch.setattr(service, "confirm_import_task", lambda *a, **k: {"status": "done", "note": "ok"})
@@ -563,10 +587,22 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
     }})
     assert resp.status_code == 200, resp.text
     final = client.get(f"/api/content-optimizer/batch/progress/{resp.json()['groupId']}").json()
-    assert final["percent"] == 100 and final["previouslyOptimized"] == 0
-    assert final["items"][0]["status"] == "done", final["items"][0]
+    # A pending draft is not 100% complete and must stay reviewable instead of being marked done/failed.
+    assert final["status"] == "finished_pending" and final["phase"] == "pending_confirmation", final
+    assert final["percent"] == 75 and final["previouslyOptimized"] == 0, final
+    assert final["awaitingConfirmation"] is True and final["pending_review"] == 1
+    item = final["items"][0]
+    assert item["status"] == "pending_review", item
+    assert item["draftId"] and item["draftStatus"] == "pending_review", item
+    assert item["media"]["richContent"]["status"] == "pending_review"
+    assert item["media"]["richContent"]["draftId"] == item["draftId"]
     history = client.get("/api/content-optimizer/history").json()["items"][0]
+    assert history["status"] == "pending_review" and history["phase"] == "pending_confirmation"
+    assert history["draftId"] == item["draftId"] and history["draftStatus"] == "pending_review"
     assert history["ratingBefore"] == 44.5 and history["ratingAfter"] == 70.5
+    detail = client.get(f"/api/content-optimizer/drafts/{item['draftId']}").json()
+    assert detail["status"] == "pending_review" and detail["payload"]["document"]["version"] == 0.3
+    assert detail["payload"]["document"]["content"][0]["widgetName"] == "raShowcase"
     assert calls == ["model", "card", "attributes"]
 
 
@@ -589,9 +625,14 @@ def test_vision_is_opt_in_and_only_accepts_public_platform_images(monkeypatch):
 def test_mixed_media_batch_waits_for_content_then_records_official_scores(api_env, monkeypatch, two_products):
     """Real code through batch/history; only partner gateways and media bytes are fixtures."""
     from copy import deepcopy
+    from erp.capabilities.contracts import CapabilityHealth
+    from erp.capabilities.image_generation.port import image_generation_port
     from erp.modules.content_optimizer import media_plan, video_builder
     from erp.modules.online_products import service as products
     from erp.shared import ai_config, ozon_client
+
+    monkeypatch.setattr(image_generation_port, "probe",
+                        lambda: CapabilityHealth(state="ready", detail="fixture"))
 
     row = two_products[0]
     pid, offer, sku = int(row.ozon_product_id), row.ozon_offer_id, int(row.sku)
@@ -633,11 +674,13 @@ def test_mixed_media_batch_waits_for_content_then_records_official_scores(api_en
         (body,) = items
         requests.append(deepcopy(body))
         assert body["images"] == gallery[1:] + [added] and body["primary_image"] == gallery[0]
-        assert {f["id"] for f in body["attributes"]} == {85, 11254}
+        # Rich content no longer rides along with the whole-card import; only existing 85 is preserved.
+        assert {f["id"] for f in body["attributes"]} == {85}
         return {"result": {"task_id": 4001}}
 
     def write_attributes(items, **kw):
         assert requests and len(items) == 1 and items[0]["offer_id"] == offer
+        # 701 is explicitly a package-height attribute, so package dimensions are valid for it.
         assert items[0]["attributes"] == [{"id": 701, "complex_id": 0, "values": [{"value": "13"}]}]
         attr_requests.extend(deepcopy(items))
         snapshot["attributes"].extend(items[0]["attributes"])
@@ -659,7 +702,7 @@ def test_mixed_media_batch_waits_for_content_then_records_official_scores(api_en
     monkeypatch.setattr(ozon_client, "update_product_attributes", write_attributes)
 
     def import_info(task_id, **kw):
-        assert task_id == 4002
+        assert str(task_id) == "4002"
         return {"result": {"items": [{"offer_id": offer, "product_id": pid, "status": "imported", "errors": []}]}}
 
     monkeypatch.setattr(ozon_client, "get_import_info", import_info)
@@ -676,29 +719,39 @@ def test_mixed_media_batch_waits_for_content_then_records_official_scores(api_en
             break
         time.sleep(.08)
     result = batch_status["items"][0]
-    assert result["status"] == "pending_submission" and batch_status["percent"] == 75, result
+    assert batch_status["status"] == "finished_pending" and batch_status["phase"] == "pending_confirmation"
+    assert result["status"] == "pending_review" and batch_status["percent"] == 75, result
+    assert batch_status["awaitingConfirmation"] is True and batch_status["pending_review"] == 1
+    assert result["draftId"] and result["draftStatus"] == "pending_review"
+    assert result["media"]["richContent"]["status"] == "pending_review"
     assert result["attributes"]["verifiedIds"] == [701] and result["ratingAfter"] is None
-    assert set(s["status"] for s in result["media"].values()) == {"pending_readback"}
+    assert set(s["status"] for s in result["media"].values()) == {"pending_readback", "pending_review"}
 
     (body,) = requests
     info["images"] = body["images"]
     snapshot["images"] = body["images"]
     snapshot["complex_attributes"] = body["complex_attributes"][0]["attributes"]  # Live v4 shape is flat.
-    snapshot["attributes"].extend(f for f in body["attributes"] if f["id"] == 11254)
     refresh = f"/api/content-optimizer/history/{result['historyId']}/refresh"
     unchanged = client.post(refresh).json()
-    assert {s["status"] for s in unchanged["media"].values()} == {"verified"}
+    statuses = {key: s["status"] for key, s in unchanged["media"].items()}
+    assert statuses["images"] == "verified" and statuses["video"] == "verified", statuses
+    assert statuses["richContent"] == "pending_review", statuses
+    assert unchanged["status"] == "pending_review" and unchanged["phase"] == "pending_confirmation"
+    assert unchanged["draftId"] == result["draftId"]
     assert unchanged["ratingAfter"] is None and unchanged["platformRating"]["status"] == "unchanged"
     assert {s["status"] for s in unchanged["scoreGroups"].values()} == {"unchanged"} and unchanged["canRefresh"]
 
     score_changed = True
     observed = client.post(refresh).json()
     assert observed["ratingAfter"] == 100 and observed["attributeGroup"]["after"]["points"] == 30
+    assert observed["status"] == "pending_review" and observed["phase"] == "pending_confirmation"
     assert observed["scoreGroups"]["media"]["after"]["points"] == 45
     assert observed["scoreGroups"]["text"]["after"]["points"] == 25
-    assert not observed["canRefresh"] and len(requests) == len(attr_requests) == 1
+    assert not observed["canRefresh"] and len(requests) == 1 and len(attr_requests) == 1
     done = client.get(progress).json()
-    assert done["done"] == 1 and done["percent"] == 100
+    assert done["status"] == "finished_pending" and done["phase"] == "pending_confirmation"
+    assert done["pending_review"] == 1 and done["percent"] == 75
+    assert done["items"][0]["status"] == "pending_review"
 
 
 def test_bcs_dimension_fallback_batch_submits_only_attributes(api_env, monkeypatch, two_products):
@@ -750,16 +803,24 @@ def test_bcs_dimension_fallback_batch_submits_only_attributes(api_env, monkeypat
     client = api_env["client"]
     response = client.post("/api/content-optimizer/batch", json={"ids": [row.id], "flags": {"optimizeAttributes": True}})
     assert response.is_success, response.text
-    group = client.get(f"/api/content-optimizer/batch/progress/{response.json()['groupId']}").json()
+    progress = f"/api/content-optimizer/batch/progress/{response.json()['groupId']}"
+    for _ in range(100):
+        group = client.get(progress).json()
+        if group["status"].startswith("finished"):
+            break
+        time.sleep(.08)
     item, = group["items"]
-    assert writes == [{"offer_id": offer, "attributes": expected}]
-    assert group["status"] == "finished_pending" and item["ratingAfter"] is None
-    assert item["attributeCompletion"]["readyRecommendedCount"] == 3
-    assert all(f["source"] == "ozonPackage" for f in item["attributeCompletion"]["fields"])
+    # M3: package dimensions must not be auto-submitted as product net dimensions.
+    assert writes == []
+    assert item["status"] == "skipped" and item["ratingAfter"] is None, item
+    assert item["attributes"] is None
+    assert item["attributeCompletion"]["readyRecommendedCount"] == 0
+    fields = item["attributeCompletion"]["fields"]
+    assert {f["id"] for f in fields} == set(sid_to_label)
+    assert all(f["status"] == "no_evidence" for f in fields), fields
+    assert all(f.get("source") != "ozonPackage" for f in fields)
     assert item["attributeGroup"]["before"]["points"] == 7.5
-    applied.extend(expected)
+    assert group["status"] == "finished" and group["percent"] == 100
     refresh = client.post(f"/api/content-optimizer/history/{item['historyId']}/refresh").json()
-    assert refresh["attributes"]["verifiedIds"] == sorted(sid_to_label)
-    assert refresh["attributeGroup"]["after"]["points"] == 30
-    assert refresh["ratingAfter"] == 77.5 and refresh["status"] == "done"
-    assert len(writes) == 1
+    assert refresh["attributes"] is None and refresh["status"] == "skipped"
+    assert refresh["ratingAfter"] is None and len(writes) == 0
