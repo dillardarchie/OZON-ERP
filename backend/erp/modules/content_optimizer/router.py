@@ -27,10 +27,28 @@ class OptimizeBody(BaseModel):
     flags: dict[str, Any] = Field(default_factory=dict)
 
 
+# 批量上限：ids/skus/filter 解析后的商品数上限。超过直接 400 拒绝，不静默截断，
+# 前端按批（≤上限）串行调用 startBatch 并统一轮询（方案 v2 M7）。
+MAX_BATCH_ITEMS = 1000
+
+
+class BatchFilter(BaseModel):
+    """按筛选条件全选：字段名与在线商品列表 GET 参数同名同义。"""
+
+    status: str | None = None
+    group: str | None = None
+    rating: str | None = None
+    store: str | None = None
+    storeId: str | None = None
+    keyword: str | None = None
+
+
 class BatchBody(BaseModel):
     ids: list[int] = Field(default_factory=list)
     skus: list[str] = Field(default_factory=list)
     flags: dict[str, Any] = Field(default_factory=dict)
+    # 与 ids/skus 并存：三者同时传时按 ids+skus ∪ filter 解析后去重。
+    filter: BatchFilter | None = None
 
 
 def _probe_local_capabilities() -> tuple[dict[str, Any], dict[str, str]]:
@@ -70,6 +88,50 @@ def _resolve_items(session: Session, ids: list[int], skus: list[str]) -> list[di
     for item in items:
         unique[int(item["id"])] = item
     return list(unique.values())
+
+
+def _resolve_filter_items(session: Session, flt: BatchFilter | None) -> list[dict[str, Any]]:
+    """filter → 商品集合：分页拉取（500/页）而不是一次全表，直到取满 total 或上限。
+
+    超过 MAX_BATCH_ITEMS 时抛 ValueError 由调用方转 400——明确拒绝，不静默截断。
+    """
+    if flt is None:
+        return []
+    filters = {
+        k: v for k, v in (
+            ("status", flt.status), ("group", flt.group), ("rating", flt.rating),
+            ("store", flt.store), ("storeId", flt.storeId),
+        ) if v not in (None, "")
+    }
+    keyword = flt.keyword or ""
+    page, page_size = 1, 500
+    collected: list[dict[str, Any]] = []
+    while True:
+        rows, total = op_service.find_all(
+            session, filters=filters, page=page, page_size=page_size, keyword=keyword,
+        )
+        collected.extend(rows)
+        if len(collected) > MAX_BATCH_ITEMS:
+            raise ValueError(f"筛选结果超过单次批量上限 {MAX_BATCH_ITEMS} 条，请缩小筛选范围或前端自动分批（每批 ≤{MAX_BATCH_ITEMS}）。")
+        if not rows or len(collected) >= total:
+            break
+        page += 1
+    return collected
+
+
+def _resolve_batch_items(
+    session: Session, body: BatchBody,
+) -> list[dict[str, Any]]:
+    """ids + skus + filter 并集去重；超上限直接报错（绝不悄悄截断）。"""
+    items = _resolve_items(session, body.ids, body.skus)
+    seen = {int(item["id"]) for item in items}
+    for item in _resolve_filter_items(session, body.filter):
+        if int(item["id"]) not in seen:
+            seen.add(int(item["id"]))
+            items.append(item)
+    if len(items) > MAX_BATCH_ITEMS:
+        raise ValueError(f"单次批量上限 {MAX_BATCH_ITEMS} 条，请缩小范围或前端自动分批（每批 ≤{MAX_BATCH_ITEMS}）。")
+    return items
 
 
 def _readiness_checks(session: Session, items: list[dict[str, Any]], flags: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -173,11 +235,15 @@ def readiness(session: Session = Depends(get_session)) -> dict[str, Any]:
 
 @router.post("/api/content-optimizer/preflight", summary="启动前检查（不消耗 AI）")
 def preflight(body: BatchBody, session: Session = Depends(get_session)) -> dict[str, Any]:
-    if not body.ids and not body.skus:
+    if not body.ids and not body.skus and body.filter is None:
         checks, result = _readiness_checks(session, [], body.flags)
         return result
-    items = _resolve_items(session, body.ids, body.skus)
+    try:
+        items = _resolve_batch_items(session, body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     checks, result = _readiness_checks(session, items, body.flags)
+    # 仅当调用方显式传了 ids/skus 时才做“全部命中”校验；filter 结果本来就是库内集合。
     requested = len(set(body.ids)) + len(set(body.skus))
     if requested and len(items) < requested:
         result["checks"].append({"key": "all_products_found", "label": "商品选择有效", "ok": False,
@@ -210,9 +276,12 @@ def optimize_one(body: OptimizeBody, session: Session = Depends(get_session)) ->
 
 @router.post("/api/content-optimizer/batch", summary="批量优化（持久化后台编排）")
 def start_batch(body: BatchBody, session: Session = Depends(get_session)) -> dict[str, Any]:
-    if not body.ids and not body.skus:
-        raise HTTPException(400, "ids 或 skus 至少传一个")
-    items = _resolve_items(session, body.ids, body.skus)
+    if not body.ids and not body.skus and body.filter is None:
+        raise HTTPException(400, "ids、skus 或 filter 至少传一个")
+    try:
+        items = _resolve_batch_items(session, body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not items:
         raise HTTPException(404, "未找到指定商品")
     checks, result = _readiness_checks(session, items, body.flags)
@@ -245,12 +314,17 @@ def _default_watermark_template_id(session: Session) -> int:
 
 @router.post("/api/content-optimizer/ai-image-set", summary="AI 一键生成套图（单商品/批量）")
 def ai_image_set(body: AiImageSetBody, session: Session = Depends(get_session)) -> dict[str, Any]:
+    # 与 /batch 同口径：id/ids/skus(filter 后置兼容)；统一走 _resolve_batch_items 保证上限/去重一致。
     ids = list(body.ids)
     if body.id is not None:
         ids.append(body.id)
+    _batch_body = BatchBody(ids=ids, skus=list(body.skus))  # type: ignore[arg-type]
     if not ids and not body.skus:
         raise HTTPException(400, "id、ids 或 skus 至少传一个")
-    items = _resolve_items(session, ids, body.skus)
+    try:
+        items = _resolve_batch_items(session, _batch_body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not items:
         raise HTTPException(404, "未找到指定商品")
     template_id = body.templateId or _default_watermark_template_id(session)

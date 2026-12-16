@@ -110,7 +110,12 @@ def gap(raw: Any) -> dict[str, Any]:
 
 
 def effective_total(card: dict[str, Any] | None) -> float:
-    """卡片总分：官方 total 优先，未评级回落到公式分。"""
+    """卡内部总分：官方 total 优先，未评级回落到公式分（内部缺口/计划计算用）。
+
+    对外契约不用这个值冒充官方分：``score_item`` 只在 ``source == official``
+    时把官方分放进 ``score.total``，未评级时 ``total`` 为 None、公式分单独走
+    ``estimatedTotal``（见下）。
+    """
     payload = card if isinstance(card, dict) else {}
     total = payload.get("total")
     if total is None:
@@ -121,10 +126,31 @@ def effective_total(card: dict[str, Any] | None) -> float:
         return 0.0
 
 
+def _as_total(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return round(float(value), 1)
+    except (TypeError, ValueError):
+        return None
+
+
 def score_item(card: dict[str, Any]) -> dict[str, Any]:
-    """内部卡片 → 前端 ``ScoreItem``。"""
-    total = effective_total(card)
-    grade = card.get("grade") or spec.grade_for(total) or {
+    """内部卡片 → 前端 ``ScoreItem``。
+
+    口径（方案 v2 数据源冻结）：``score.total`` 只放官方分；没有官方评级时为
+    ``None`` 且 ``ready=False``，公式分只出现在 ``score.estimatedTotal``
+    （``isEstimated=True``、``source='estimated'``），绝不冒充官方分。
+    旧字段 ``formulaTotal`` 同步下发（WS2 预估分展示用）：
+    - ``officialTotal``：官方分或 None；
+    - ``estimatedTotal``：公式预估分（有官方分时同样给出，便于对比）；
+    - ``formulaTotal``：``estimatedTotal`` 的别名（兼容旧代码）。
+    """
+    source = "official" if card.get("source") == "official" else "unrated"
+    official_total = _as_total(card.get("total")) if source == "official" else None
+    estimated_total = _as_total(card.get("formulaTotal"))
+    total_for_grade = official_total if official_total is not None else estimated_total
+    grade = card.get("grade") or spec.grade_for(total_for_grade) or {
         "level": "low", "label": "低", "color": "#f56c6c",
     }
     sku = card.get("sku")
@@ -135,11 +161,17 @@ def score_item(card: dict[str, Any]) -> dict[str, Any]:
         "title": str(card.get("title") or ""),
         "image": str(card.get("image") or ""),
         "score": {
-            "total": total,
+            "total": official_total,
+            "officialTotal": official_total,
+            "estimatedTotal": estimated_total,
+            "formulaTotal": estimated_total,
+            "isEstimated": source != "official",
             "grade": grade,
-            "ready": bool(card.get("ready")),
-            "source": "official" if card.get("source") == "official" else "unrated",
+            "ready": bool(card.get("ready")) and source == "official",
+            "source": source,
             "syncedAt": str(card.get("syncedAt") or card.get("checkedAt") or ""),
+            "checkedAt": str(card.get("checkedAt") or ""),
+            "cached": bool(card.get("cached")),
         },
         "modules": [module(row) for row in card.get("modules") or []],
         "gaps": [gap(row) for row in card.get("gaps") or []],

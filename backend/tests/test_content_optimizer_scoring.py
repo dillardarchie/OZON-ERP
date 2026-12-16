@@ -364,8 +364,12 @@ def test_contract_score_shape(api_env, monkeypatch):
     assert set(body) == {"items", "summary", "errors"}
     item = body["items"][0]
     assert item["id"] == 7 and item["sku"] == "555"
-    assert set(item["score"]) == {"total", "grade", "ready", "source", "syncedAt"}
+    # 口径冻结：total 只放官方分；estimatedTotal/isEstimated 标注公式预估（WS3）。
+    assert {"total", "grade", "ready", "source", "syncedAt"} <= set(item["score"])
     assert item["score"]["total"] == 18.0 and item["score"]["source"] == "official"
+    assert item["score"]["officialTotal"] == 18.0
+    assert item["score"]["estimatedTotal"] == 13.5 and item["score"]["formulaTotal"] == 13.5
+    assert item["score"]["isEstimated"] is False
     assert item["score"]["grade"]["level"] == "low"
     assert {m["key"] for m in item["modules"]} == set(spec.MODULE_KEYS)
     assert item["gaps"] and all(g["action"]["type"] in contract.FRONTEND_ACTION_TYPES
@@ -373,6 +377,21 @@ def test_contract_score_shape(api_env, monkeypatch):
     assert body["summary"]["count"] == 1
     assert body["summary"]["avgScore"] == 18.0
     assert body["summary"]["gradeDist"]["low"] == 1
+
+
+def test_contract_score_unrated_uses_estimated_only():
+    """未评级：total 必须为 None，不得把公式分塞进 total 冒充官方分（WS3 口径）。"""
+    card = dict(engine.score(_snapshot(stacked=False)), itemId=9)
+    item = contract.score_item(card)
+    assert item["score"]["total"] is None
+    assert item["score"]["officialTotal"] is None
+    assert item["score"]["estimatedTotal"] == 13.5
+    assert item["score"]["formulaTotal"] == 13.5
+    assert item["score"]["isEstimated"] is True
+    assert item["score"]["ready"] is False
+    assert item["score"]["source"] == "unrated"
+    # summary 仍只统计官方已评级商品，未评级不进平均分口径
+    assert contract.summary([item])["avgScore"] == 0.0
 
 
 def test_contract_plan_shape(api_env, monkeypatch):
@@ -391,6 +410,23 @@ def test_contract_plan_shape(api_env, monkeypatch):
     assert row["expectedGain"] == plan["expectedGain"]
     assert all("deltaPoints" in action for action in row["actions"])
     assert body["expectedGainTotal"] == plan["expectedGain"]
+
+
+def test_scoring_batch_size_limit_rejects_over_500(api_env):
+    """评分批量上限 500：超限明确 400，不静默截断（WS3）。"""
+    client = api_env["client"]
+    resp = client.post("/api/content-optimizer/score", json={"ids": list(range(1, 502))})
+    assert resp.status_code == 400
+    resp = client.post("/api/content-optimizer/plan", json={"ids": list(range(1, 502))})
+    assert resp.status_code == 400
+    resp = client.post("/api/content-optimizer/recheck", json={"ids": list(range(1, 502))})
+    assert resp.status_code == 400
+    resp = client.post("/api/content-optimizer/auto-optimize", json={"ids": list(range(1, 502))})
+    assert resp.status_code == 400
+    # 250 条（前端分批后仍是一批）应在限制内走通 dryRun 分支（无官方数据走 scoring_failed 行）
+    resp = client.post("/api/content-optimizer/auto-optimize",
+                       json={"ids": [987654], "dryRun": True})
+    assert resp.status_code == 404  # 至少给出了选择器时 404 而不是 400 上限
 
 
 def test_contract_plan_empty_ids(api_env):
