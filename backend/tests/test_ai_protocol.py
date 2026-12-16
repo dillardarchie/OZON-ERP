@@ -71,7 +71,7 @@ def test_reported_protocol_error_retries_optimizer_and_parses_attributes(monkeyp
     assert parse(out)["attributes"]["4384"]["value"] == "скворечник"
     assert [call[0] for call in calls] == [BASE + "/chat/completions", BASE + "/responses"]
     assert all(call[2] == f"Bearer {KEY}" for call in calls)
-    assert calls[0][1]["max_tokens"] == calls[1][1]["max_output_tokens"] == 9000
+    assert calls[0][1]["max_tokens"] == calls[1][1]["max_output_tokens"] == 3400
     assert calls[1][1]["input"][1]["content"] == [{"type": "input_text", "text": '{"outputs":{"attributes":true}}'}]
     assert calls[1][1]["store"] is False
     assert not ({"messages", "temperature", "max_tokens"} & calls[1][1].keys())
@@ -86,6 +86,12 @@ def test_vision_uses_responses_with_image_parts(monkeypatch, wire, mode, base):
         return _cfg(mode, base)
 
     monkeypatch.setattr(ai_service, "get_ai_config", config)
+    monkeypatch.setattr(ai_service, "deliver_images", lambda urls, **kw: {
+        "parts": [{"type": "image_url", "image_url": {"url": url}} for url in urls],
+        "delivered": [{"image_id": f"p{i + 1}", "index": i + 1, "originalUrl": url, "url": url,
+                       "source": "inline"} for i, url in enumerate(urls)],
+        "excluded": [],
+    })
     calls, results = wire
     results.append(_responses("{}"))
     pic = "https://cdn.example/public/photo.jpg"

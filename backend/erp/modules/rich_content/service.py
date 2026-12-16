@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import uuid
 from io import BytesIO
@@ -186,6 +187,232 @@ def build_gallery_widgets(urls: Iterable[str], title: str = "") -> list[dict[str
     return widgets
 
 
+# ---------- paired (image + Russian copy) layout ----------
+
+RICH_SCHEMA_PATH = RICH_CONTENT_DIR / "schema.json"
+_RICH_SCHEMA: dict[str, Any] | None = None
+PAIRED_MAX_BLOCKS = 4
+PAIRED_LAYOUTS = {"chess", "roll", "text"}
+
+
+def rich_schema() -> dict[str, Any]:
+    global _RICH_SCHEMA
+    if _RICH_SCHEMA is None:
+        if not RICH_SCHEMA_PATH.is_file():
+            raise RichContentError("Ozon 富内容 schema.json 不存在")
+        _RICH_SCHEMA = json.loads(RICH_SCHEMA_PATH.read_text(encoding="utf-8"))
+    return _RICH_SCHEMA
+
+
+def validate_rich_schema(document: Any) -> dict[str, Any]:
+    """Validate a finished document with the repository's Ozon Draft7 schema."""
+    try:
+        from jsonschema import Draft7Validator
+    except ImportError as exc:  # pragma: no cover - dependency guard
+        raise RichContentError("缺少 jsonschema 依赖，无法校验富内容文档") from exc
+    validator = Draft7Validator(rich_schema())
+    errors = sorted(validator.iter_errors(document), key=lambda err: list(err.path))
+    if errors:
+        first = errors[0]
+        path = "/".join(str(part) for part in first.path)
+        raise RichContentError(f"富内容未通过 Ozon Schema 校验（{path or '$'}）：{first.message[:220]}")
+    return document
+
+
+def _copy_field(value: str) -> dict[str, Any]:
+    return {"items": [{"type": "text", "content": value}]}
+
+
+def _plain_image(entry: Any, index: int) -> dict[str, Any]:
+    if isinstance(entry, dict):
+        url = entry.get("url") or entry.get("originalUrl") or entry.get("src") or ""
+        image_id = str(entry.get("image_id") or entry.get("id") or f"p{index + 1}")
+    else:
+        url = str(entry or "")
+        image_id = f"p{index + 1}"
+    url = str(url).strip()
+    if not url:
+        raise RichContentError("图片地址为空")
+    return {"image_id": image_id, "index": index + 1, "url": url}
+
+
+def _clean_paired_blocks(blocks: Any) -> list[dict[str, Any]]:
+    if not isinstance(blocks, list) or not blocks:
+        raise RichContentError("没有可用的图文块")
+    if len(blocks) > PAIRED_MAX_BLOCKS:
+        raise RichContentError("图文块最多 4 块")
+    cleaned: list[dict[str, Any]] = []
+    for row in blocks:
+        if not isinstance(row, dict):
+            raise RichContentError("图文块格式不正确")
+        title = " ".join(str(row.get("title") or "").split())
+        text = str(row.get("text") or "").strip()
+        if not title or not text:
+            raise RichContentError("图文块缺少标题或正文")
+        if re.search(r"[<>\x00]|https?://", title + " " + text, re.I):
+            raise RichContentError("图文块包含 HTML 或外链")
+        if len(title) > 120 or len(text) > 2000:
+            raise RichContentError("图文块标题或正文超过长度上限")
+        cleaned.append({
+            **({"image_id": str(row.get("image_id"))} if row.get("image_id") not in (None, "") else {}),
+            "title": title, "text": text, "reverse": bool(row.get("reverse")) if "reverse" in row else None,
+            "fact_ids": list(row.get("fact_ids") or []) if isinstance(row.get("fact_ids"), list) else [],
+            "role": str(row.get("role") or ""),
+        })
+    return cleaned
+
+
+def _walk_widget_names(node: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(node, dict):
+        if isinstance(node.get("widgetName"), str):
+            names.append(node["widgetName"])
+        for value in node.values():
+            names.extend(_walk_widget_names(value))
+    elif isinstance(node, list):
+        for value in node:
+            names.extend(_walk_widget_names(value))
+    return names
+
+
+def _validate_built_document(document: dict[str, Any], layout: str, expected_urls: list[str],
+                             block_count: int) -> None:
+    if document.get("version") != 0.3 or isinstance(document.get("version"), bool):
+        raise RichContentError("富内容 version 必须为数字 0.3")
+    if "raImageList" in _walk_widget_names(document):
+        raise RichContentError("富内容不得输出旧版 raImageList")
+    content = document.get("content")
+    if not isinstance(content, list) or not content:
+        raise RichContentError("富内容缺少组件")
+    if layout == "chess":
+        if len(content) != 1 or content[0].get("widgetName") != "raShowcase" or content[0].get("type") != "chess":
+            raise RichContentError("chess 布局必须为单个 raShowcase/chess 组件")
+        blocks = content[0].get("blocks")
+        if not isinstance(blocks, list) or not 1 <= len(blocks) <= PAIRED_MAX_BLOCKS:
+            raise RichContentError("chess 图文块数量需在 1–4 之间")
+        if len(blocks) != block_count:
+            raise RichContentError("chess 图文块数量与有效图片不一致")
+        urls = []
+        for index, block in enumerate(blocks):
+            img = block.get("img") or {}
+            src = img.get("src")
+            if src != img.get("srcMobile"):
+                raise RichContentError("图文块移动端图片地址与桌面端不一致")
+            urls.append(src)
+            if not isinstance(block.get("reverse"), bool) or block.get("reverse") != (index % 2 == 1):
+                raise RichContentError("图文块 reverse 需按顺序交替")
+            for key in ("title", "text"):
+                fmt = block.get(key)
+                items = fmt.get("items") if isinstance(fmt, dict) else None
+                if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+                        or items[0].get("type") != "text" or not isinstance(items[0].get("content"), str)
+                        or not items[0]["content"].strip()):
+                    raise RichContentError(f"图文块 {key} 必须为 items 文本结构")
+        if urls != expected_urls:
+            raise RichContentError("图文块图片顺序与有效原图不一致")
+    elif layout == "roll":
+        showcase = [w for w in content if w.get("widgetName") == "raShowcase"]
+        text_blocks = [w for w in content if w.get("widgetName") == "raTextBlock"]
+        if len(showcase) != 1 or showcase[0].get("type") != "roll":
+            raise RichContentError("roll 回退布局需要单个 raShowcase/roll 组件")
+        roll_blocks = showcase[0].get("blocks") or []
+        if [((block.get("img") or {}).get("src")) for block in roll_blocks] != expected_urls:
+            raise RichContentError("roll 图片顺序与有效原图不一致")
+        if len(text_blocks) != block_count:
+            raise RichContentError("roll 回退布局的文本块数量与图文块不一致")
+    else:
+        text_blocks = [w for w in content if w.get("widgetName") == "raTextBlock"]
+        if len(text_blocks) != block_count or len(content) != block_count:
+            raise RichContentError("text 布局的文本块数量与图文块不一致")
+
+
+def build_paired_rich_content(blocks: list[dict[str, Any]], images: list[Any],
+                              meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Single source of truth for V03 paired rich content.
+
+    ``chess`` is the default (one raShowcase/chess block per image with title/text
+    items). ``roll`` is the explicit fallback (raShowcase/roll + raTextBlock), and
+    ``text`` is the text-only degradation path. Every output goes through
+    normalize -> sanitize -> Draft7 schema validation -> JSON round trip ->
+    business layout validation; failures raise RichContentError.
+    """
+    meta = dict(meta or {})
+    layout = str(meta.get("layout") or os.getenv("RICH_CONTENT_LAYOUT") or "chess").strip().lower()
+    if layout in {"paired", "paired_v1"}:
+        layout = "chess"
+    if layout not in PAIRED_LAYOUTS:
+        raise RichContentError(f"不支持的富内容布局：{layout}")
+    prepared = _clean_paired_blocks(blocks)
+    if isinstance(images, list) and len(images) > PAIRED_MAX_BLOCKS:
+        raise RichContentError("图片最多 4 张")
+    image_entries = [_plain_image(entry, index) for index, entry in enumerate(images or [])]
+    if layout != "text" and not image_entries:
+        raise RichContentError("没有可用的商品原图，无法生成图文布局")
+
+    expected_urls: list[str] = []
+    if layout == "text":
+        for block in prepared:
+            if block.get("image_id"):
+                raise RichContentError("text 降级布局不允许图片图文块")
+        widgets = [_text_block(b["title"], b["text"]) for b in prepared]
+        block_count = len(prepared)
+    elif layout == "chess":
+        by_id = {entry["image_id"]: entry for entry in image_entries}
+        if any(block.get("image_id") for block in prepared):
+            ordered = []
+            used: set[str] = set()
+            for block in prepared:
+                image_id = str(block.get("image_id") or "")
+                if image_id not in by_id:
+                    raise RichContentError(f"图文块引用了不存在的图片编号：{image_id or '空'}")
+                if image_id in used:
+                    raise RichContentError(f"图片编号重复：{image_id}")
+                used.add(image_id)
+                image = by_id[image_id]
+                ordered.append({**block, "_image": image})
+            ordered.sort(key=lambda row: row["_image"]["index"])
+        else:
+            if len(prepared) > len(image_entries):
+                raise RichContentError("图文块数量超过有效图片数量")
+            ordered = [{**block, "_image": image} for block, image in zip(prepared, image_entries)]
+        style_blocks = []
+        for index, block in enumerate(ordered):
+            url = block["_image"]["url"]
+            expected_urls.append(url)
+            style_blocks.append({
+                "img": {"src": url, "srcMobile": url, "position": "to_the_edge",
+                        "positionMobile": "to_the_edge", "alt": block["title"][:120]},
+                "reverse": bool(block["reverse"]) if block.get("reverse") is not None else index % 2 == 1,
+                "title": _copy_field(block["title"]),
+                "text": _copy_field(block["text"]),
+            })
+        # reverse must alternate strictly from false; handing explicit values through
+        # only when they already alternate keeps the layout predictable.
+        for index, block in enumerate(style_blocks):
+            block["reverse"] = index % 2 == 1
+        widgets = [{"widgetName": "raShowcase", "type": "chess", "blocks": style_blocks}]
+        block_count = len(style_blocks)
+    else:  # roll fallback
+        expected_urls = [entry["url"] for entry in image_entries]
+        roll_blocks = [{"img": {"src": url, "srcMobile": url, "position": "to_the_edge",
+                                "positionMobile": "to_the_edge", "alt": ""}} for url in expected_urls]
+        widgets = [{"widgetName": "raShowcase", "type": "roll", "blocks": roll_blocks}]
+        widgets.extend(_text_block(b["title"], b["text"]) for b in prepared)
+        block_count = len(prepared)
+
+    document = {"version": 0.3, "content": widgets}
+    normalized = normalize_document(document)
+    from ..catalog.normalize import sanitize_rich_content
+
+    cleaned = sanitize_rich_content(normalized)
+    cleaned = normalize_document(cleaned)
+    validate_rich_schema(cleaned)
+    roundtrip = json.loads(json.dumps(cleaned, ensure_ascii=False))
+    validate_rich_schema(roundtrip)
+    _validate_built_document(roundtrip, layout, expected_urls, block_count)
+    return roundtrip
+
+
 # ---------- template storage ----------
 
 
@@ -347,34 +574,67 @@ def ai_generate(
         "known_facts": [],
         "pending_attributes": [],
     }
+    if hasattr(ai_service, "_reset_meta"):
+        ai_service._reset_meta()
     raw = ai_service.generate(
         "product_optimization",
         json.dumps(payload, ensure_ascii=False),
         {
             "language": language,
             "image_urls": image_urls or [],
+            "outputs": payload["outputs"],
+            "output_protocol": "paired_v1" if image_urls else None,
         },
     )
     data = _parse_json_object(raw)
+    meta = ai_service.consume_generation_meta() if hasattr(ai_service, "consume_generation_meta") else {}
+    delivered = meta.get("delivered_images") or []
     blocks = data.get("rich_blocks")
-    widgets: list[dict[str, Any]] = []
+    paired_blocks: list[dict[str, Any]] = []
     if isinstance(blocks, list):
-        for block in blocks[:5]:
+        for block in blocks[:PAIRED_MAX_BLOCKS]:
             if not isinstance(block, dict):
                 continue
             block_title = str(block.get("title") or "").strip()
             block_text = str(block.get("text") or "").strip()
-            if block_title or block_text:
-                widgets.append(_text_block(block_title or product_title[:80], block_text))
-    if not widgets:
-        fallback = product_description or data.get("description") or ""
+            if block_title and block_text:
+                paired_blocks.append({**block, "title": block_title, "text": block_text})
+    layout = "text"
+    images_meta: list[Any] = []
+    if image_urls and paired_blocks:
+        # A real call only binds to the manifest that was actually delivered; a
+        # monkeypatched generate in tests has no meta and falls back to the urls.
+        if delivered or meta:
+            images_meta = delivered[:PAIRED_MAX_BLOCKS]
+        else:
+            images_meta = [{"image_id": f"p{index + 1}", "url": url}
+                           for index, url in enumerate(image_urls[:PAIRED_MAX_BLOCKS])]
+        if images_meta:
+            if not any(block.get("image_id") for block in paired_blocks):
+                for index, block in enumerate(paired_blocks):
+                    if index < len(images_meta):
+                        block["image_id"] = str(images_meta[index].get("image_id") or f"p{index + 1}")
+                paired_blocks = [block for block in paired_blocks if block.get("image_id")][:len(images_meta)]
+            layout = "chess"
+        else:
+            # Delivery failure degrades to text only and rejects image-bound blocks.
+            paired_blocks = [block for block in paired_blocks if not block.get("image_id")]
+            if not paired_blocks:
+                raise RichContentError("图片未能实际送达，且模型未返回纯文本图文块")
+    if not paired_blocks:
+        fallback = data.get("description") or product_description
         paragraphs = [p.strip() for p in re.split(r"\n{2,}", str(fallback)) if p.strip()]
         if not paragraphs:
             raise RichContentError("AI 没有生成可用内容，请补充商品描述后重试")
-        widgets = [_text_block(product_title[:80] or "Описание", p) for p in paragraphs[:5]]
+        paired_blocks = [{"title": product_title[:80] or "Описание", "text": p} for p in paragraphs[:PAIRED_MAX_BLOCKS]]
+        layout = "text"
+        images_meta = []
+    document = build_paired_rich_content(paired_blocks, images_meta, meta={"layout": layout})
+    widgets = document["content"]
     return {
         "content": widgets,
-        "count": len(widgets),
+        "version": document["version"],
+        "count": len(paired_blocks),
         "title": str(data.get("title") or "").strip(),
         "description": str(data.get("description") or "").strip(),
     }

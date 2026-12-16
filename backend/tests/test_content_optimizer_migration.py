@@ -37,3 +37,59 @@ def test_optimizer_history_link_upgrade_and_downgrade_preserves_rows():
         revision.downgrade()
         assert conn.exec_driver_sql("SELECT sku, stage FROM content_optimize_items").one() == ("sku", "confirming")
         assert "record_id" not in {col["name"] for col in inspect(conn).get_columns("content_optimize_items")}
+
+
+def test_optimizer_draft_table_upgrade_downgrade_and_restore():
+    db = create_engine("sqlite://")
+    with db.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        _revision("0028_content_optimizer").upgrade()
+        _revision("0030_optimizer_progress").upgrade()
+        _revision("0031_optimizer_batch_record").upgrade()
+        conn.exec_driver_sql("INSERT INTO content_optimize_records(id, sku) VALUES (1, 'sku-1')")
+
+        revision = _revision("0035_content_optimize_drafts")
+        revision.upgrade()
+        columns = {column["name"] for column in inspect(conn).get_columns("content_optimize_drafts")}
+        assert {
+            "id", "record_id", "version", "source_hash", "content_hash", "status", "payload",
+            "template_id", "template_version", "prompt_version", "provider", "model", "protocol",
+            "usage", "actual_image_count", "degrade_reason", "create_request_id",
+            "create_request_hash", "submit_request_id", "task_id", "submit_result",
+            "created_at", "updated_at", "reviewed_by", "reviewed_at",
+        }.issubset(columns)
+        unique = {constraint["name"]: constraint["column_names"]
+                  for constraint in inspect(conn).get_unique_constraints("content_optimize_drafts")}
+        assert unique["uq_content_optimize_drafts_record_version"] == ["record_id", "version"]
+        fk, = [key for key in inspect(conn).get_foreign_keys("content_optimize_drafts")
+               if key["constrained_columns"] == ["record_id"]]
+        assert fk["referred_table"] == "content_optimize_records" and fk["options"]["ondelete"] == "SET NULL"
+        indexes = {index["name"] for index in inspect(conn).get_indexes("content_optimize_drafts")}
+        assert {"ix_content_optimize_drafts_record_id", "ix_content_optimize_drafts_status",
+                "ix_content_optimize_drafts_create_request_id"}.issubset(indexes)
+
+        conn.exec_driver_sql(
+            "INSERT INTO content_optimize_drafts(record_id, version, payload) VALUES (1, 1, '{\"kind\":\"rich_content\"}')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO content_optimize_drafts(record_id, version, payload) VALUES (1, 2, '{\"kind\":\"rich_content\"}')"
+        )
+        assert conn.exec_driver_sql(
+            "SELECT COUNT(*) FROM content_optimize_drafts WHERE record_id=1").scalar_one() == 2
+        # Existing record rows survive and deleting a record nulls the reference.
+        conn.exec_driver_sql("DELETE FROM content_optimize_records WHERE id=1")
+        assert conn.exec_driver_sql(
+            "SELECT COUNT(*) FROM content_optimize_drafts WHERE record_id IS NULL").scalar_one() == 2
+
+        revision.downgrade()
+        assert "content_optimize_drafts" not in inspect(conn).get_table_names()
+        # Existing tables/rows untouched by downgrade.
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM content_optimize_records").scalar_one() == 0
+
+        # Re-upgrade restores a clean table for recovery/rollback.
+        revision.upgrade()
+        assert "payload" in {column["name"] for column in inspect(conn).get_columns("content_optimize_drafts")}
+        conn.exec_driver_sql(
+            "INSERT INTO content_optimize_drafts(record_id, version, payload) VALUES (NULL, 1, '{}')"
+        )
+        assert conn.exec_driver_sql("SELECT version FROM content_optimize_drafts").scalar_one() == 1

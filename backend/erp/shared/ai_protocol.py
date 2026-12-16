@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .ai_config import ai_request_headers, normalize_catalog_base, normalize_text_protocol
@@ -21,6 +22,7 @@ class TextResult:
     text: str
     model: str
     protocol: str
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -112,12 +114,18 @@ def _requests_responses(status: int, body: str) -> bool:
 
 def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_tokens: int = 2000,
              temperature: float = 0.7, timeout: float = 30, json_object: bool = False,
-             retries: int = 2) -> TextResult:
-    """Call an OpenAI-compatible endpoint, retrying transient gateway/timeout failures.
+             retries: int | None = None, retry_timeout: bool = False) -> TextResult:
+    """Call an OpenAI-compatible endpoint with bounded, configurable retries.
 
-    中转站常见 524/502/503/504 与偶发连接超时：这类错误重试一次往往就能过，
-    直接判失败会让整个商品的优化白跑（批量勾选时尤其明显）。
+    Paid calls default to at most one transient retry (``AI_PROTOCOL_MAX_RETRIES``);
+    request timeouts are not retried automatically unless ``retry_timeout`` is set.
     """
+    if retries is None:
+        try:
+            retries = int(os.getenv("AI_PROTOCOL_MAX_RETRIES", "1"))
+        except ValueError:
+            retries = 1
+    retries = max(0, min(int(retries), 3))
     api_key, base, model = (config.get(field) for field in ("api_key", "base_url", "model"))
     if not api_key:
         raise RuntimeError("AI API Key 未配置")
@@ -166,7 +174,16 @@ def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_toke
                 continue
             detail = (body or str(exc.reason)).replace(api_key, "[REDACTED]")[:300]
             raise RuntimeError(f"AI API HTTP {exc.code} ({endpoint}): {detail}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except TimeoutError:
+            if retry_timeout and attempt < retries:
+                attempt += 1
+                time.sleep(min(2.0 * attempt, 8.0))
+                deadline = time.monotonic() + timeout
+                continue
+            raise RuntimeError(f"AI API 请求超时 ({endpoint})，未自动重试；请核查用量后人工重试") from None
+        except urllib.error.URLError as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError) and not retry_timeout:
+                raise RuntimeError(f"AI API 请求超时 ({endpoint})，未自动重试；请核查用量后人工重试") from None
             if attempt < retries:
                 attempt += 1
                 time.sleep(min(2.0 * attempt, 8.0))
@@ -181,4 +198,6 @@ def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_toke
         if not text:
             raise RuntimeError(f"AI 未返回有效内容 ({endpoint})")
         actual_model = data.get("model")
-        return TextResult(text, actual_model if isinstance(actual_model, str) and actual_model else model, protocol)
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        return TextResult(text, actual_model if isinstance(actual_model, str) and actual_model else model,
+                          protocol, dict(usage))

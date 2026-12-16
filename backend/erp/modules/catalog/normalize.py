@@ -430,6 +430,18 @@ def sanitize_rich_content(value: Any):
     return cleaned
 
 
+def normalize_rich_version(value: Any) -> Any:
+    """Legacy string versions such as ``"0.3"`` read back as the numeric schema value."""
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            parsed = float(text)
+        except ValueError:
+            return value
+        return parsed
+    return value
+
+
 def rich_content_to_json(value: Any) -> str:
     if is_empty_value(value): return ""
     if isinstance(value, str):
@@ -449,6 +461,7 @@ def rich_content_to_json(value: Any) -> str:
         value = sanitize_rich_content(value)
         if not value.get("content"): return ""
         value.setdefault("version", 0.3)
+        value["version"] = normalize_rich_version(value.get("version"))
     try: return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     except (TypeError, ValueError): return ""
 

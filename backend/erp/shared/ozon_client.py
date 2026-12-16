@@ -122,6 +122,8 @@ def _call_ozon_api(
             raise OzonAPIError(f"请求异常: {exc}") from None
         if attempt < attempts - 1:
             time.sleep(1.5 if attempt == 0 else 4.0)
+    if attempts == 1:
+        raise OzonAPIError(f"{last_error}（未自动重试）") from None
     raise OzonAPIError(f"{last_error}（已重试 {attempts} 次）") from None
 
 
@@ -326,13 +328,20 @@ def get_attribute_values_full(
 # ========== 商品发布 / 在线商品（publish、online_products 模块将使用） ==========
 
 
-def import_products(items, client_id=None, api_key=None):
-    return _call_ozon_api("/v3/product/import", {"items": items}, client_id, api_key)
+def import_products(items, client_id=None, api_key=None, *, timeout: float = 45, max_attempts: int = 1):
+    """Whole-card import is a paid/non-idempotent write: never auto-retry."""
+    return _call_ozon_api("/v3/product/import", {"items": items}, client_id, api_key,
+                          timeout=timeout, max_attempts=1)
 
 
-def update_product_attributes(items, client_id=None, api_key=None):
-    """Set existing/new attribute values only. Ozon does not support deletion here."""
-    return _call_ozon_api("/v1/product/attributes/update", {"items": items}, client_id, api_key)
+def update_product_attributes(items, client_id=None, api_key=None, *, timeout: float = 45, max_attempts: int = 1):
+    """Set existing/new attribute values only. Ozon does not support deletion here.
+
+    Writes are sent exactly once; an ambiguous timeout is returned as an error so the
+    caller persists an unknown/pending state instead of silently re-sending.
+    """
+    return _call_ozon_api("/v1/product/attributes/update", {"items": items}, client_id, api_key,
+                          timeout=timeout, max_attempts=1)
 
 
 def get_import_info(task_id, client_id=None, api_key=None):

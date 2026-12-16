@@ -22,7 +22,7 @@ from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
 from ..online_products import reverse, service as op_service
 from . import attribute_review, attributes as attribute_plan, media_plan, product_context, rating, rich_content_ai, rule_engine
-from .models import ContentOptimizeRecord
+from .models import ContentOptimizeDraft, ContentOptimizeRecord
 from .scoring import adapter as scoring_adapter, contract as scoring_contract, engine as scoring_engine
 
 VALID_FLAGS = {
@@ -496,7 +496,9 @@ def diff_attributes(baseline: list[dict[str, Any]],
 def write_back(session: Session, item: dict[str, Any], changed_attrs: list[dict[str, Any]],
                new_title: str | None, new_description: str | None,
                additional_images: list[str] | None = None, new_video: str | None = None,
-               source_gallery: list[str] | None = None) -> dict[str, Any]:
+               source_gallery: list[str] | None = None, *,
+               allow_rich_overwrite: bool = False,
+               rich_state: dict[str, Any] | None = None) -> dict[str, Any]:
     """Apply the selected copy/media changes to the exact current listing."""
     if not (changed_attrs or new_title or new_description or additional_images or new_video):
         return {"changed": False}
@@ -532,13 +534,19 @@ def write_back(session: Session, item: dict[str, Any], changed_attrs: list[dict[
         elif not same_gallery or not is_public_media_url(new_video):
             warnings.append("视频参考原图已变化或托管链接无效，未提交视频。")
             new_video = None
-    rich_present = rule_engine._rich_present(info, data["attrs"] + media_plan.complex_fields(snapshot), data["description"])
+    all_attrs = data["attrs"] + media_plan.complex_fields(snapshot)
+    live_rich = rich_state if isinstance(rich_state, dict) else rich_content_ai.inspect_rich_content(
+        info, all_attrs, data["description"])
+    rich_exists = bool(live_rich.get("exists"))
     rich_fields = [attr for attr in changed_attrs if str(attr.get("id")) == "11254"]
-    if rich_fields and (rich_present or not same_gallery):
-        warnings.append("线上已有富内容，保留原内容。" if rich_present else "富内容参考原图已变化，未提交富内容。")
+    if rich_fields and ((rich_exists and not allow_rich_overwrite) or not same_gallery):
+        warnings.append(
+            ("线上已有富内容，保留原内容。" if rich_exists and not allow_rich_overwrite else "")
+            + ("富内容参考原图已变化，未提交富内容。" if not same_gallery else "")
+        )
         rich_fields = []
     if not (rich_fields or new_title or new_description or added or new_video):
-        return {"changed": False, "mediaWarning": "；".join(warnings)}
+        return {"changed": False, "mediaWarning": "；".join(part for part in warnings if part)}
 
     result = reverse.submit_optimizer_update(
         session, item, info, snapshot, data["description"],
@@ -680,11 +688,701 @@ def new_record(item: dict[str, Any]) -> ContentOptimizeRecord:
     )
 
 
+# ---------------------------------------------------------------- draft workflow
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def rich_content_auto_write_enabled() -> bool:
+    """Default-protection switch: rich content 11254 is draft-only unless explicitly enabled."""
+    return _env_flag("RICH_CONTENT_AUTO_WRITE", False)
+
+
+class DraftError(ValueError):
+    def __init__(self, message: str, status_code: int = 422):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def _digest_json(value: Any) -> str:
+    import hashlib
+
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _compact_delivered(delivered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    keys = ("image_id", "index", "originalUrl", "thumbSha256", "thumbBytes", "sha256", "bytes", "mime", "source")
+    return [{key: row.get(key) for key in keys if row.get(key) not in (None, "")} for row in delivered or []]
+
+
+def _snapshot_template(session: Session, template_id: int) -> dict[str, Any]:
+    template_id = int(template_id or 0)
+    try:
+        opts, name = media_plan.template_options(session, template_id)
+    except ValueError as exc:
+        return {"id": template_id, "name": "", "version": "", "config": {}, "configHash": "", "error": str(exc)}
+    return {"id": template_id, "name": name, "version": name or (f"template-{template_id}" if template_id else "default"),
+            "config": opts, "configHash": _digest_json(opts)}
+
+
+def _rich_original_snapshot(data: dict[str, Any], rich_state: dict[str, Any], template_meta: dict[str, Any]) -> dict[str, Any]:
+    info = data.get("info") or {}
+    snapshot = data.get("attr_info") or {}
+    attrs = list(data.get("attrs") or []) + media_plan.complex_fields(snapshot)
+
+    def attr_values(aid: int) -> list[Any]:
+        result = []
+        for row in attrs:
+            if isinstance(row, dict) and str(row.get("id") or row.get("attribute_id") or "") == str(aid):
+                result = [v for v in (row.get("values") or []) if isinstance(v, dict)]
+                break
+        return json.loads(json.dumps(result, ensure_ascii=False))
+
+    return {
+        "richContent": {
+            "exists": bool(rich_state.get("exists")), "valid": bool(rich_state.get("valid")),
+            "status": rich_state.get("status") or "", "reason": rich_state.get("reason") or "",
+            "raw": rich_state.get("raw"), "digest": rich_state.get("digest") or "",
+        },
+        "title": info.get("name") or "",
+        "description": (data.get("description") or {}).get("description") or info.get("description") or "",
+        "images": media_plan.gallery_urls(snapshot, info),
+        "primaryImage": info.get("primary_image"),
+        "colorImage": info.get("color_image"),
+        "attributeValues": {"4191": attr_values(4191), "4195": attr_values(4195),
+                            "21841": attr_values(21841), "21845": attr_values(21845)},
+        "templateId": template_meta.get("id") or None,
+        "templateVersion": template_meta.get("version") or "",
+        "templateConfigHash": template_meta.get("configHash") or "",
+    }
+
+
+def _model_meta(meta: dict[str, Any] | None, model_status: dict[str, Any] | None, purpose: str,
+                delivered: list[dict[str, Any]], degrade_reason: str = "", fallback_calls: int = 0) -> dict[str, Any]:
+    meta = dict(meta or {})
+    cfg = (model_status or {}).get(purpose) or {}
+    return {
+        "provider": str(meta.get("provider") or cfg.get("resolved_provider") or cfg.get("provider") or ""),
+        "model": str(meta.get("model") or cfg.get("model") or ""),
+        "protocol": str(meta.get("protocol") or cfg.get("api_protocol") or ""),
+        "usage": meta.get("usage") if isinstance(meta.get("usage"), dict) else {},
+        "maxTokens": meta.get("max_tokens"),
+        "promptVersion": str(meta.get("prompt_version") or ("paired_v1" if delivered else "text_only")),
+        "actualImageCount": len(delivered or []),
+        "degradeReason": str(meta.get("degrade_reason") or degrade_reason or ""),
+        "fallbackCalls": int(fallback_calls or 0),
+    }
+
+
+def _generate_rich_draft_material(session: Session, item: dict[str, Any], *, flags_raw: dict[str, Any],
+                                  record: ContentOptimizeRecord | None, data: dict[str, Any] | None = None,
+                                  image_filters: list[Any] | None = None, layout: str | None = None,
+                                  overwrite_existing: bool = False,
+                                  overwrite_requested: bool = False) -> dict[str, Any]:
+    from ...shared import ai_service
+    from ...shared.ai_config import get_purposes_summary
+    from ..rich_content.service import RichContentError
+
+    data = data or fetch_product_data(session, item)
+    snapshot = data["attr_info"]
+    info = data["info"]
+    gallery = media_plan.gallery_urls(snapshot, info)
+    all_attrs = list(data.get("attrs") or []) + media_plan.complex_fields(snapshot)
+    rich_state = rich_content_ai.inspect_rich_content(info, all_attrs, data.get("description") or {})
+    if rich_state["exists"] and rich_state["valid"] and not overwrite_existing:
+        raise DraftError("线上已有有效富内容，默认锁定不覆盖；如确需覆盖请显式选择重新生成（overwriteExisting=true）。", 409)
+    try:
+        model_status = get_purposes_summary() if any(flags_raw.get(k) for k in ("optimizeRichContent",)) else {}
+    except (RuntimeError, OSError, ValueError):
+        model_status = {}
+    selection = product_context.select_original_images(info, all_attrs, gallery, max_images=4)
+    selected = list(selection["selected"])
+    if image_filters:
+        wanted = [str(value).strip() for value in image_filters if str(value).strip()]
+        if wanted:
+            by_key: dict[str, dict[str, Any]] = {}
+            for row in selected:
+                by_key[row["url"]] = row
+                by_key[row["image_id"]] = row
+                by_key[row["id"]] = row
+                by_key[str(row["index"])] = row
+            filtered: list[dict[str, Any]] = []
+            bad: list[str] = []
+            for key in wanted:
+                row = by_key.get(key)
+                if row is None:
+                    bad.append(key)
+                elif row not in filtered:
+                    filtered.append(row)
+            if bad:
+                raise DraftError("imageIds 不属于当前 SKU 的有效原图集合：" + ", ".join(bad[:3]), 422)
+            selected = filtered
+            selection = {**selection, "selected": selected, "validCount": len(selected),
+                         "manualReview": 1 <= len(selected) <= 2}
+    if not selected:
+        note = (selection.get("notes") or ["缺少可用商品原图，请补充清晰原图后再生成图文。"])[0]
+        raise DraftError(note, 422)
+    delivered: list[dict[str, Any]] = []
+    parts: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    degrade_reason = ""
+    if product_context.configured(model_status.get("vision")):
+        delivery = ai_service.deliver_images([row["url"] for row in selected], limit=4,
+                                             allow_remote_fallback=False, use_thumbnails=True)
+        delivered = list(delivery["delivered"])
+        parts = list(delivery["parts"])
+        excluded = list(delivery["excluded"])
+        if not delivered:
+            degrade_reason = "image_delivery_failed"
+    else:
+        degrade_reason = "vision_not_configured"
+    purpose = "vision" if delivered else "text"
+    if not product_context.configured(model_status.get(purpose)):
+        raise DraftError("未配置可用的文本模型（或读图模型），无法生成富内容草稿。", 422)
+    source = _same_product_source(session, item)
+    basis = product_context.fact_basis(data, source)
+    flags = normalize_flags({**flags_raw, "optimizeRichContent": True})
+    outputs = {"rich_blocks": {"minBlocks": 1, "maxBlocks": 4,
+                               "format": "paired_v1" if delivered else "text_only"}}
+
+    def build_request(active_delivered: list[dict[str, Any]]) -> dict[str, Any]:
+        request = product_context.request(data, source, {}, flags, outputs, gallery)
+        request["outputs"] = outputs
+        request["fact_basis"] = basis
+        request["product_info"]["vision_image_count"] = len(active_delivered)
+        request["product_info"]["attached_images"] = [
+            {"image_id": row.get("image_id"), "index": row.get("index")} for row in active_delivered
+        ]
+        return request
+
+    current_delivered = list(delivered)
+    current_parts = list(parts)
+    used_meta: dict[str, Any] = {}
+    reply: dict[str, Any] = {}
+    fallback_calls = 0
+    for attempt in range(2):
+        request = build_request(current_delivered)
+        params: dict[str, Any] = {
+            "purpose": purpose if attempt == 0 else "text", "language": "ru",
+            "max_tokens": 2200 if (current_delivered and attempt == 0) else 1400,
+        }
+        if current_delivered and attempt == 0:
+            params.update({
+                "image_urls": [row["originalUrl"] for row in current_delivered],
+                "image_parts": current_parts, "delivered_images": current_delivered,
+                "excluded_images": excluded, "output_protocol": "paired_v1",
+            })
+        try:
+            if hasattr(ai_service, "_reset_meta"):
+                ai_service._reset_meta()
+            raw_text = _call_ai("product_optimization", json.dumps(request, ensure_ascii=False), params)
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise DraftError(f"富内容模型调用失败：{exc}", 502) from exc
+        if hasattr(ai_service, "consume_generation_meta"):
+            meta = ai_service.consume_generation_meta()
+            if isinstance(meta, dict) and meta:
+                used_meta.update(meta)
+        try:
+            reply = product_context.parse(raw_text)
+        except ValueError as exc:
+            if attempt == 0 and current_delivered:
+                if not product_context.configured(model_status.get("text")):
+                    raise DraftError("读图模型返回无效 JSON，且未配置文本降级模型。", 502) from exc
+                fallback_calls = 1
+                degrade_reason = "vision_parse_failed_text_fallback"
+                current_delivered = []
+                current_parts = []
+                purpose = "text"
+                continue
+            raise DraftError(f"富内容模型未返回有效 JSON：{exc}", 502) from exc
+        break
+    delivered = current_delivered
+    parts = current_parts
+    try:
+        if delivered:
+            parsed = product_context.parse_paired_rich_blocks(
+                reply.get("rich_blocks"), delivered, basis, omitted=reply.get("omitted"))
+            blocks, omitted = parsed["blocks"], parsed["omitted"]
+            layout_use = layout or "chess"
+        else:
+            blocks = product_context.parse_text_rich_blocks(reply.get("rich_blocks"), basis)
+            omitted = []
+            layout_use = "text"
+        document = rich_content_ai.build_paired_rich_content(blocks, delivered, meta={"layout": layout_use})
+    except (ValueError, RichContentError) as exc:
+        raise DraftError(f"富内容校验未通过：{exc}", 422) from exc
+    meta_final = _model_meta(used_meta, model_status, purpose, delivered, degrade_reason, fallback_calls)
+    template_id = rating.positive_id((flags_raw or {}).get("retouchTemplateId") or flags.get("retouchTemplateId") or 0)
+    template_meta = _snapshot_template(session, template_id)
+    template_block = {"id": template_meta.get("id") or None, "name": template_meta.get("name") or "",
+                      "version": template_meta.get("version") or "",
+                      "configHash": template_meta.get("configHash") or ""}
+    original = _rich_original_snapshot(data, rich_state, template_block)
+    identity = attribute_plan.identity(snapshot)
+    content_hash = _digest_json(document)
+    source_hash = _digest_json({
+        "identity": list(identity), "gallery": gallery,
+        "delivered": [row["originalUrl"] for row in delivered],
+        "rich": {"exists": rich_state["exists"], "valid": rich_state["valid"], "digest": rich_state["digest"]},
+        "title": original["title"], "description": original["description"],
+        "template": template_block["configHash"],
+    })
+    validation_warnings = list(selection.get("notes") or [])
+    if rich_state["exists"] and not rich_state["valid"]:
+        validation_warnings.append(rich_state["reason"])
+    if degrade_reason:
+        validation_warnings.append(f"视觉降级：{degrade_reason}")
+    if any(not block.get("image_id") for block in blocks) and delivered:
+        validation_warnings.append("部分已送达图片被模型省略，未进入图文块。")
+    requires_overwrite = bool(rich_state["exists"])
+    payload = {
+        "kind": "rich_content",
+        "item": {"id": item.get("id"), "storeId": item.get("storeId"),
+                 "ozonProductId": str(item.get("ozonProductId") or item.get("productId") or ""),
+                 "ozonOfferId": str(item.get("ozonOfferId") or ""), "sku": str(item.get("sku") or "")},
+        "identity": {"productId": identity[0], "offerId": identity[1],
+                     "categoryId": identity[2], "typeId": identity[3]},
+        "document": document,
+        "documentVersion": document.get("version"),
+        "blocks": [{key: block.get(key) for key in ("image_id", "url", "title", "text", "fact_ids", "role")
+                    if block.get(key) not in (None, "")} for block in blocks],
+        "omitted": omitted,
+        "deliveredImages": _compact_delivered(delivered),
+        "excludedImages": excluded[:20],
+        "selection": {"targetCount": selection.get("targetCount", 4), "validCount": len(selected),
+                      "manualReview": bool(selection.get("manualReview")),
+                      "notes": selection.get("notes") or [], "skipped": selection.get("skipped") or []},
+        "model": meta_final,
+        "template": template_block,
+        "validation": {"valid": True, "schema": "Draft7", "layout": layout_use,
+                       "blockCount": len(blocks), "warnings": validation_warnings},
+        "original": original,
+        "diff": {
+            "beforeRichDigest": rich_state.get("digest") or "",
+            "afterRichDigest": media_plan.rich_digest(document),
+            "changes": [{"field": "11254", "action": "replace" if rich_state["exists"] else "add",
+                         "before": rich_state.get("status"), "after": "V03 paired rich content"}],
+            "preserved": ["4191", "4195", "21841", "21845", "other attributes", "primary image order"],
+            "summary": "仅准备修改 11254 富内容；普通描述 4191、视频字段、其它属性与主图顺序保持不变。",
+        },
+        "requiresExplicitOverwrite": requires_overwrite,
+        "overwriteRequested": bool(overwrite_requested or overwrite_existing),
+        "requestedActions": ["rich_content"],
+    }
+    return {"payload": payload, "source_hash": source_hash, "content_hash": content_hash,
+            "meta": meta_final, "template_meta": template_block, "rich_state": rich_state,
+            "document": document, "blocks": blocks, "omitted": omitted, "delivered": delivered,
+            "excluded": excluded, "selection": selection, "original": original}
+
+
+def _create_draft_row(session: Session, record: ContentOptimizeRecord | None, generated: dict[str, Any], *,
+                      create_request_id: str = "", create_request_hash: str = "",
+                      status: str = "pending_review", version: int | None = None) -> ContentOptimizeDraft:
+    meta = generated["meta"]
+    template = generated["template_meta"]
+    if version is None:
+        latest = None
+        if record is not None and record.id:
+            latest = session.query(ContentOptimizeDraft).filter(
+                ContentOptimizeDraft.record_id == record.id).order_by(ContentOptimizeDraft.version.desc()).first()
+        version = (latest.version + 1) if latest else 1
+    draft = ContentOptimizeDraft(
+        record_id=record.id if record is not None else None,
+        version=version,
+        source_hash=generated["source_hash"],
+        content_hash=generated["content_hash"],
+        status=status,
+        payload=generated["payload"],
+        template_id=(template.get("id") or None),
+        template_version=template.get("version") or "",
+        prompt_version=meta.get("promptVersion") or "",
+        provider=meta.get("provider") or "",
+        model=meta.get("model") or "",
+        protocol=meta.get("protocol") or "",
+        usage=meta.get("usage") or {},
+        actual_image_count=int(meta.get("actualImageCount") or 0),
+        degrade_reason=meta.get("degradeReason") or "",
+        create_request_id=create_request_id or "",
+        create_request_hash=create_request_hash or "",
+    )
+    session.add(draft)
+    session.flush()
+    return draft
+
+
+def _draft_payload(draft: ContentOptimizeDraft) -> dict[str, Any]:
+    payload = draft.payload
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            payload = {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def draft_summary(draft: ContentOptimizeDraft, *, idempotent: bool = False) -> dict[str, Any]:
+    payload = _draft_payload(draft)
+    result = {
+        "id": draft.id, "draftId": draft.id, "recordId": draft.record_id,
+        "version": draft.version, "status": draft.status,
+        "sourceHash": draft.source_hash, "contentHash": draft.content_hash,
+        "templateId": draft.template_id, "templateVersion": draft.template_version,
+        "promptVersion": draft.prompt_version, "provider": draft.provider,
+        "model": draft.model, "protocol": draft.protocol, "usage": draft.usage or {},
+        "actualImageCount": draft.actual_image_count, "degradeReason": draft.degrade_reason,
+        "taskId": draft.task_id or "",
+        "createdAt": draft.created_at.strftime("%Y-%m-%d %H:%M:%S") if draft.created_at else "",
+        "reviewedBy": draft.reviewed_by or "",
+        "reviewedAt": draft.reviewed_at.strftime("%Y-%m-%d %H:%M:%S") if draft.reviewed_at else "",
+        "requiresExplicitOverwrite": bool(payload.get("requiresExplicitOverwrite")),
+        "canConfirm": draft.status == "pending_review",
+    }
+    if idempotent:
+        result["idempotent"] = True
+    return result
+
+
+def create_rich_draft(session: Session, item_id: int, actions: Any = None, *,
+                      image_ids: list[Any] | None = None, request_id: str = "",
+                      overwrite_existing: bool = False, base_draft_id: int | None = None,
+                      layout: str | None = None, created_by: str = "") -> dict[str, Any]:
+    """POST /drafts: generate a preview-only rich content draft; never writes online."""
+    item = op_service.find_by_id(session, item_id)
+    if not item:
+        raise DraftError("在线商品不存在。", 404)
+    if isinstance(actions, dict):
+        flags_raw = dict(actions)
+    elif isinstance(actions, list):
+        aliases = {"rich_content": "optimizeRichContent", "richContent": "optimizeRichContent",
+                   "optimizeRichContent": "optimizeRichContent", "rich": "optimizeRichContent",
+                   "regenerateRichContent": "regenerateRichContent",
+                   "overwriteRichContent": "overwriteRichContent"}
+        other = {"images", "optimizeImages", "completeImageSet", "video", "generateVideo",
+                 "attributes", "optimizeAttributes", "title", "optimizeTitle",
+                 "description", "optimizeDescription"}
+        names = {str(value).strip() for value in actions}
+        flags_raw = {aliases[name]: True for name in names if name in aliases}
+        if (names & other) and not flags_raw.get("optimizeRichContent"):
+            raise DraftError("首版草稿仅支持富内容（rich_content）生成，其他动作未实现。", 422)
+    elif actions is None:
+        flags_raw = {"optimizeRichContent": True}
+    else:
+        raise DraftError("actions 格式不正确。", 422)
+    if not flags_raw.get("optimizeRichContent"):
+        raise DraftError("至少选择一个草稿动作：首版支持 rich_content（富内容）。", 422)
+    requested_overwrite = bool(overwrite_existing or flags_raw.get("regenerateRichContent")
+                               or flags_raw.get("overwriteRichContent"))
+    if requested_overwrite:
+        flags_raw["regenerateRichContent"] = True
+    overwrite_existing = requested_overwrite
+    request_id = str(request_id or "").strip()
+    request_hash = _digest_json({"itemId": int(item_id), "actions": flags_raw,
+                                 "imageIds": list(image_ids or []), "layout": layout or "",
+                                 "overwriteExisting": bool(overwrite_existing),
+                                 "baseDraftId": base_draft_id or None})
+    if request_id:
+        existing = session.query(ContentOptimizeDraft).filter(
+            ContentOptimizeDraft.create_request_id == request_id).order_by(ContentOptimizeDraft.id.desc()).first()
+        if existing is not None:
+            if existing.create_request_hash and existing.create_request_hash != request_hash:
+                raise DraftError("requestId 已用于不同的草稿请求。", 409)
+            return {**draft_summary(existing, idempotent=True), "payloadSummary": _payload_summary(existing)}
+    base = None
+    record: ContentOptimizeRecord | None = None
+    version = None
+    if base_draft_id:
+        base = session.get(ContentOptimizeDraft, int(base_draft_id))
+        if base is None:
+            raise DraftError("基准草稿不存在。", 404)
+        if base.status not in {"pending_review", "failed"}:
+            raise DraftError("已确认或提交中的草稿不能继续追加版本。", 409)
+        if base.record_id:
+            record = session.get(ContentOptimizeRecord, base.record_id)
+            if record is not None:
+                version = int(base.version) + 1
+    if record is None:
+        record = new_record(item)
+        record.status = "draft"
+        record.flags = json.dumps(normalize_flags(flags_raw), ensure_ascii=False)
+        record.started_at = datetime.now()
+        session.add(record)
+        session.flush()
+    generated = _generate_rich_draft_material(
+        session, item, flags_raw=flags_raw, record=record, image_filters=image_ids,
+        layout=layout, overwrite_existing=overwrite_existing,
+        overwrite_requested=bool(overwrite_existing or flags_raw.get("regenerateRichContent")),
+    )
+    draft = _create_draft_row(session, record, generated, create_request_id=request_id,
+                              create_request_hash=request_hash, version=version)
+    record.status = "pending_review"
+    record.result_note = "富内容草稿已生成，待人工确认后提交 Ozon；未修改线上 11254。"
+    record.finished_at = datetime.now()
+    record.report_after = json.dumps({
+        "version": 1, "draft": {"id": draft.id, "version": draft.version, "status": draft.status,
+                                "contentHash": draft.content_hash},
+        "richContent": generated["payload"].get("validation"),
+    }, ensure_ascii=False)
+    session.commit()
+    summary = draft_summary(draft)
+    return {**summary, "draft": summary, "payloadSummary": _payload_summary(draft)}
+
+
+def _payload_summary(draft: ContentOptimizeDraft) -> dict[str, Any]:
+    payload = _draft_payload(draft)
+    return {
+        "kind": payload.get("kind"),
+        "documentVersion": payload.get("documentVersion"),
+        "blockCount": len(payload.get("blocks") or []),
+        "omittedCount": len(payload.get("omitted") or []),
+        "blocks": payload.get("blocks") or [],
+        "deliveredImages": payload.get("deliveredImages") or [],
+        "excludedImages": payload.get("excludedImages") or [],
+        "validation": payload.get("validation") or {},
+        "diff": payload.get("diff") or {},
+        "model": payload.get("model") or {},
+        "selection": payload.get("selection") or {},
+        "originalRichContent": (payload.get("original") or {}).get("richContent") or {},
+        "template": payload.get("template") or {},
+        "requiresExplicitOverwrite": bool(payload.get("requiresExplicitOverwrite")),
+    }
+
+
+def get_draft_detail(session: Session, draft_id: int) -> dict[str, Any]:
+    draft = session.get(ContentOptimizeDraft, int(draft_id))
+    if draft is None:
+        raise DraftError("草稿不存在。", 404)
+    payload = _draft_payload(draft)
+    summary = draft_summary(draft)
+    blocker = ""
+    if draft.status != "pending_review":
+        if draft.status == "unknown":
+            blocker = "草稿提交结果未知，系统不会自动重发；请人工查证 Ozon 任务状态。"
+        elif draft.status == "failed":
+            blocker = "上次提交被拒绝或提交前校验失败；核对后可重新确认生成新的提交请求。"
+        else:
+            blocker = f"草稿当前状态为 {draft.status}，不可再次确认提交。"
+    elif payload.get("requiresExplicitOverwrite") and not payload.get("overwriteRequested"):
+        blocker = "线上已有 11254 富内容（有效或无法解析），确认时需显式传 overwriteExisting=true。"
+    return {
+        **summary,
+        "payload": payload,
+        "document": payload.get("document"),
+        "validation": payload.get("validation") or {},
+        "preview": {
+            "blocks": payload.get("blocks") or [],
+            "omitted": payload.get("omitted") or [],
+            "deliveredImages": payload.get("deliveredImages") or [],
+            "excludedImages": payload.get("excludedImages") or [],
+            "selection": payload.get("selection") or {},
+            "document": payload.get("document"),
+            "documentVersion": payload.get("documentVersion"),
+            "model": payload.get("model") or {},
+            "validation": payload.get("validation") or {},
+            "diff": payload.get("diff") or {},
+        },
+        "diff": payload.get("diff") or {},
+        "confirmBlocker": blocker,
+        "confirmed": draft.status not in {"pending_review", "failed"},
+    }
+
+
+def _safe_confirm_result(draft: ContentOptimizeDraft, idempotent: bool = False) -> dict[str, Any]:
+    stored = draft.submit_result if isinstance(draft.submit_result, dict) else {}
+    result = {**stored}
+    result.update({"draftId": draft.id, "version": draft.version, "contentHash": draft.content_hash,
+                   "status": draft.status if draft.status != "submitting" else "submitting",
+                   "taskId": draft.task_id or stored.get("taskId") or ""})
+    if idempotent:
+        result["idempotent"] = True
+    return result
+
+
+def confirm_draft(session: Session, draft_id: int, *, version: int, content_hash: str,
+                  request_id: str, overwrite_existing: bool = False,
+                  reviewed_by: str = "") -> dict[str, Any]:
+    """Confirm a reviewed draft and perform exactly one Ozon whole-card import."""
+    request_id = str(request_id or "").strip()
+    if not request_id or len(request_id) > 128:
+        raise DraftError("缺少有效的 requestId（1–128 字符）。", 422)
+    if not isinstance(content_hash, str) or len(content_hash) != 64:
+        raise DraftError("contentHash 格式不正确。", 422)
+    draft = session.get(ContentOptimizeDraft, int(draft_id), with_for_update=True)
+    if draft is None:
+        raise DraftError("草稿不存在。", 404)
+    if int(version) != int(draft.version) or content_hash != draft.content_hash:
+        raise DraftError("草稿版本或内容摘要已过期，请刷新后重新确认。", 409)
+    # Same requestId replay returns the original outcome (including failed/unknown); never resend.
+    if draft.submit_request_id == request_id:
+        return _safe_confirm_result(draft, idempotent=True)
+    if draft.status in {"pending_readback", "submitted", "verified", "platform_normalized", "unknown", "submitting"}:
+        if draft.status == "unknown" and draft.submit_request_id != request_id:
+            raise DraftError("草稿提交结果未知，系统不会自动重发；请先人工查证 Ozon 任务状态。", 409)
+        raise DraftError("草稿已提交或正在提交，不能重复提交。", 409)
+    if draft.status not in {"pending_review", "failed"}:
+        raise DraftError(f"草稿状态 {draft.status} 不允许确认提交。", 409)
+    other = session.query(ContentOptimizeDraft).filter(
+        ContentOptimizeDraft.submit_request_id == request_id,
+        ContentOptimizeDraft.id != draft.id).first()
+    if other is not None:
+        raise DraftError("requestId 已用于其他草稿的提交。", 409)
+    payload = _draft_payload(draft)
+    if payload.get("kind") != "rich_content" or not isinstance(payload.get("document"), dict):
+        raise DraftError("草稿缺少可确认的富内容文档。", 422)
+    validation = payload.get("validation") or {}
+    if not validation.get("valid"):
+        raise DraftError("草稿校验未通过，不能确认提交。", 422)
+    from ..rich_content.service import RichContentError, validate_rich_schema
+
+    try:
+        validate_rich_schema(payload["document"])
+    except RichContentError as exc:
+        raise DraftError(f"草稿文档未通过 Ozon Schema 校验：{exc}", 422) from exc
+    original = payload.get("original") or {}
+    original_rich = original.get("richContent") or {}
+    if ((original_rich.get("exists") or payload.get("requiresExplicitOverwrite"))
+            and not (overwrite_existing or payload.get("overwriteRequested"))):
+        raise DraftError("线上已有 11254 富内容（有效或无法解析），默认不覆盖；请显式传 overwriteExisting=true 确认覆盖。", 409)
+    item_snapshot = payload.get("item") or {}
+    if not item_snapshot.get("ozonProductId") or not item_snapshot.get("ozonOfferId"):
+        raise DraftError("草稿缺少商品身份快照。", 422)
+    item = None
+    if item_snapshot.get("id") is not None:
+        item = op_service.find_by_id(session, int(item_snapshot["id"]))
+    if item is None:
+        item = {**item_snapshot, "ozonProductId": item_snapshot["ozonProductId"],
+                "ozonOfferId": item_snapshot["ozonOfferId"]}
+        item["productId"] = item_snapshot["ozonProductId"]
+    else:
+        # Reject a listing whose identity changed since the draft was generated.
+        if (str(item.get("ozonProductId") or item.get("productId") or "") != str(item_snapshot["ozonProductId"])
+                or str(item.get("ozonOfferId") or "") != str(item_snapshot["ozonOfferId"])
+                or int(item.get("storeId") or 0) != int(item_snapshot.get("storeId") or 0)
+                or (str(item.get("sku") or "") and str(item_snapshot.get("sku") or "")
+                    and str(item.get("sku")) != str(item_snapshot.get("sku")))):
+            raise DraftError("在线商品身份已变化，请重新生成草稿后再确认。", 409)
+    data = fetch_product_data(session, item)
+    snapshot = data["attr_info"]
+    info = data["info"]
+    identity = payload.get("identity") or {}
+    expected_identity = (int(identity.get("productId") or 0), str(identity.get("offerId") or ""),
+                         int(identity.get("categoryId") or 0), int(identity.get("typeId") or 0))
+    if any(not item for item in expected_identity) or attribute_plan.identity(snapshot) != expected_identity:
+        raise DraftError("线上商品身份或类目已变化，请重新生成草稿后再确认。", 409)
+    live_gallery = media_plan.gallery_urls(snapshot, info)
+    if live_gallery != list(original.get("images") or []):
+        raise DraftError("线上源图集合或顺序已变化，请重新生成草稿后再确认。", 409)
+    all_attrs = list(data.get("attrs") or []) + media_plan.complex_fields(snapshot)
+    current_rich = rich_content_ai.inspect_rich_content(info, all_attrs, data.get("description") or {})
+    if bool(current_rich.get("exists")) != bool(original_rich.get("exists")):
+        raise DraftError("线上 11254 富内容状态已变化，请重新生成草稿后再确认。", 409)
+    if original_rich.get("exists") and (current_rich.get("digest") != original_rich.get("digest")
+                                        or bool(current_rich.get("valid")) != bool(original_rich.get("valid"))):
+        raise DraftError("线上 11254 富内容已变化，请重新生成草稿后再确认。", 409)
+    # Persist the write intent before calling Ozon; one requestId maps to one import.
+    draft.status = "submitting"
+    draft.submit_request_id = request_id
+    draft.reviewed_by = reviewed_by or "manual"
+    draft.reviewed_at = datetime.now()
+    draft.submit_result = {"draftId": draft.id, "version": draft.version,
+                           "contentHash": draft.content_hash, "status": "submitting", "taskId": ""}
+    session.commit()
+    rich_fields = [{"id": "11254", "complex_id": 0,
+                    "values": [{"value": json.dumps(payload["document"], ensure_ascii=False)}]}]
+    try:
+        write_result = write_back(
+            session, item, rich_fields, None, None,
+            source_gallery=list(original.get("images") or []),
+            allow_rich_overwrite=True, rich_state=current_rich,
+        )
+    except OzonAPIError as exc:
+        definite = exc.status_code in {400, 401, 403, 404, 422, 429}
+        status = "failed" if definite else "unknown"
+        message = ("提交被 Ozon 拒绝：" if definite else "提交结果未知（可能超时/无回执），系统不会自动重发，请人工查证：") + exc.message
+        result = {"draftId": draft.id, "version": draft.version, "contentHash": draft.content_hash,
+                  "status": status, "taskId": "", "message": message, "idempotent": False}
+        draft.status = status
+        draft.submit_result = result
+        session.commit()
+        return result
+    except (ValueError, PermissionError) as exc:
+        message = f"提交前校验未通过，未写入 Ozon：{exc}"
+        result = {"draftId": draft.id, "version": draft.version, "contentHash": draft.content_hash,
+                  "status": "failed", "taskId": "", "message": message, "idempotent": False}
+        draft.status = "failed"
+        draft.submit_result = result
+        session.commit()
+        return result
+    except Exception as exc:  # noqa: BLE001 - after write intent, never auto-resend
+        message = f"提交结果未知（{type(exc).__name__}），系统不会自动重发，请人工查证 Ozon 状态：{str(exc)[:200]}"
+        result = {"draftId": draft.id, "version": draft.version, "contentHash": draft.content_hash,
+                  "status": "unknown", "taskId": "", "message": message, "idempotent": False}
+        draft.status = "unknown"
+        draft.submit_result = result
+        session.commit()
+        return result
+    if not write_result.get("changed"):
+        message = "提交未产生整卡变更：" + str(write_result.get("mediaWarning") or "线上状态已变化")
+        result = {"draftId": draft.id, "version": draft.version, "contentHash": draft.content_hash,
+                  "status": "failed", "taskId": "", "message": message, "idempotent": False}
+        draft.status = "failed"
+        draft.submit_result = result
+        session.commit()
+        return result
+    task_id = str(write_result.get("taskId") or "")
+    message = "富内容整卡已单次提交 Ozon，等待回读；页面与回读以任务号为准。"
+    result = {"draftId": draft.id, "version": draft.version, "contentHash": draft.content_hash,
+              "status": "pending_readback", "taskId": task_id, "message": message, "idempotent": False}
+    draft.status = "pending_readback"
+    draft.task_id = task_id
+    draft.submit_result = result
+    record = session.get(ContentOptimizeRecord, draft.record_id) if draft.record_id else None
+    if record is None:
+        record = new_record(item)
+        record.flags = json.dumps({"optimizeRichContent": True}, ensure_ascii=False)
+        session.add(record)
+        session.flush()
+        draft.record_id = record.id
+    try:
+        platform = _platform_state(record)
+    except Exception:  # noqa: BLE001
+        platform = {}
+    platform = platform if isinstance(platform, dict) and platform else {"version": 1}
+    platform.update(version=1, sku=str(platform.get("sku") or record.sku or ""))
+    platform["card"] = {"status": "pending_submission", "taskId": task_id, "changedCopyFields": []}
+    platform["media"] = {"richContent": {
+        "status": "submitted", "digest": media_plan.rich_digest(payload["document"]),
+        "semantics": media_plan.rich_semantics(payload["document"]),
+        "message": "富内容已提交，待 Ozon 回读。",
+    }}
+    record.status = "pending_submission"
+    record.session_id = task_id
+    record.result_note = (record.result_note or "") + " 富内容草稿已人工确认并通过整卡单次提交 Ozon，待回读。"
+    record.error = ""
+    record.finished_at = datetime.now()
+    record.report_after = json.dumps(platform, ensure_ascii=False)
+    session.commit()
+    return result
+
+
 def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, Any] | None,
                  record: ContentOptimizeRecord | None = None, *,
                  on_stage: Callable[[str, float | None], None] | None = None) -> dict[str, Any]:
-    """Plan and execute one optimization, recording platform confirmations separately."""
+    """Plan and execute one optimization, recording platform confirmations separately.
+
+    Default protection: rich content 11254 is generated as a reviewable draft
+    (``pending_review``) and is never written to Ozon unless the explicit
+    ``RICH_CONTENT_AUTO_WRITE`` switch is enabled for isolated tests/release.
+    """
     flags = normalize_flags(flags_raw)
+    raw_flags = dict(flags_raw or {})
+    regenerate_requested = bool(raw_flags.get("regenerateRichContent") or raw_flags.get("overwriteRichContent"))
     record = record or new_record(item)
     record.flags = json.dumps(flags, ensure_ascii=False)
     record.started_at = datetime.now()
@@ -708,10 +1406,16 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     except OzonAPIError:
         ozon_rating = {}
     media_info = {**data["info"], "primary_image": [], "color_image": "", "images": gallery}
+    all_attrs = list(data.get("attrs") or []) + media_plan.complex_fields(data["attr_info"])
+    rich_state = rich_content_ai.inspect_rich_content(data["info"], all_attrs, data["description"])
     card, snapshot = build_score_card(item, data, ozon_rating, info=media_info)
     report = (report_from_card(item, data, ozon_rating, card, snapshot) if card.get("ready")
-              else rule_engine.check_product(media_info, data["attrs"] + media_plan.complex_fields(data["attr_info"]),
-                                             data["description"]))
+              else rule_engine.check_product(media_info, all_attrs, data["description"]))
+    report["richContentState"] = {key: rich_state.get(key) for key in ("exists", "valid", "status", "reason", "digest")}
+    if rich_state["valid"]:
+        report["rich_content"] = True
+    elif rich_state["exists"] or not report.get("rich_content"):
+        report["rich_content"] = False
     record.report_before = json.dumps(report, ensure_ascii=False)
     record.rating_before = None
 
@@ -772,20 +1476,25 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         if card_gaps is None:
             return False
         return any(gap.get("auto") and not gap.get("blocked")
-                   and str(gap.get("code") or "").startswith(prefix + ".") for gap in card_gaps)
+                   and str(gap.get("code") or "").startswith(prefix + ".")
+                   for gap in card_gaps)
 
     annotation_length = int(report.get("annotation_length") or 0)
     improve_ids = {str(value) for value in report.get("improve_attributes") or []}
     for key in ("text", "media"):
         group = rating.get_group(ozon_rating, key) or {}
         improve_ids.update(str(field.get("id")) for field in group.get("improve_attributes") or [] if isinstance(field, dict))
+    rich_workload = bool(
+        flags.get("optimizeRichContent") and gallery and (
+            regenerate_requested
+            or (not rich_state["valid"] and (rich_state["exists"] or wants("text.rich_content", not report.get("rich_content"))))
+        )
+    )
     workloads = {
         "title": flags.get("optimizeTitle"),
         "description": flags.get("optimizeDescription") and (annotation_length < 500 or bool(improve_ids & {"4191", "4195"})),
         "attributes": flags.get("optimizeAttributes") and wants_prefix("other_attributes", bool(improve_ids)),
-        "rich_content": (flags.get("optimizeRichContent")
-                         and wants("text.rich_content", not report.get("rich_content"))
-                         and bool(gallery)),
+        "rich_content": rich_workload,
     }
     if history_skip:
         # A previous title/media import says nothing about the current platform attribute gaps.
@@ -800,9 +1509,24 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
                               else {"status": "planned", "sourceCount": len(gallery)} if gallery
                               else {"status": "skipped", "message": "缺少商品原图，跳过视频。"})
         if flags.get("optimizeRichContent"):
-            media["richContent"] = ({"status": "planned"} if workloads["rich_content"] else
-                                    {"status": "skipped", "message": "已有富内容，保留原内容。" if report["rich_content"]
-                                     else "缺少商品原图，跳过图文富内容。"})
+            if not gallery:
+                media["richContent"] = {"status": "skipped", "message": "缺少商品原图，跳过图文富内容。"}
+            elif rich_workload:
+                media["richContent"] = {
+                    "status": "planned",
+                    "existingRich": {"exists": rich_state["exists"], "valid": rich_state["valid"],
+                                     "status": rich_state["status"], "reason": rich_state["reason"]},
+                    "requiresExplicitOverwrite": bool(rich_state["exists"]),
+                    "message": ("线上已有 11254 富内容，默认不自动覆盖；仅生成草稿待人工确认。"
+                                if rich_state["exists"] else "将按实际送达原图生成图文富内容草稿。"),
+                }
+            elif rich_state["valid"]:
+                media["richContent"] = {"status": "skipped",
+                                        "message": "已有有效富内容，保留原内容；如需重新生成请显式选择覆盖。"}
+            else:
+                media["richContent"] = {"status": "skipped",
+                                        "message": "已有富内容，保留原内容。" if report.get("rich_content")
+                                        else "缺少商品原图，跳过图文富内容。"}
     if media:
         report["media"] = platform["media"] = media
     image_work = media.get("images", {}).get("status") == "planned"
@@ -825,71 +1549,145 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     changed_attrs: list[dict[str, Any]] = []
     media_urls = gallery
 
+    from ...shared import ai_service
     from ...shared.ai_config import get_purposes_summary
 
     try:
         model_status = get_purposes_summary() if any(workloads.values()) else {}
     except (RuntimeError, OSError, ValueError):
         model_status = {}
-    vision_urls = product_context.vision_images(media_urls) if product_context.configured(model_status.get("vision")) else []
-    model_purpose = "vision" if vision_urls else "text"
-    image_note = ""
+    need_vision = bool((workloads["rich_content"] or workloads["attributes"])
+                       and product_context.configured(model_status.get("vision")) and media_urls)
+    selection_info: dict[str, Any] = {}
+    actual_delivered: list[dict[str, Any]] = []
+    current_parts: list[dict[str, Any]] = []
+    current_excluded: list[dict[str, Any]] = []
+    degrade_reason = ""
+    if need_vision:
+        selection_info = product_context.select_original_images(data["info"], all_attrs, media_urls, max_images=4)
+        selected_urls = [row["url"] for row in selection_info.get("selected") or []]
+        if selected_urls:
+            delivery = ai_service.deliver_images(selected_urls, limit=4, allow_remote_fallback=False, use_thumbnails=True)
+            actual_delivered = list(delivery["delivered"])
+            current_parts = list(delivery["parts"])
+            current_excluded = list(delivery["excluded"])
+            if not actual_delivered:
+                degrade_reason = "image_delivery_failed"
+        else:
+            degrade_reason = "no_eligible_original_images"
+    elif workloads["rich_content"] and not product_context.configured(model_status.get("vision")):
+        degrade_reason = "vision_not_configured"
+    rich_skip_reason = ""
+    if workloads["rich_content"] and need_vision and selection_info and not selection_info.get("selected"):
+        # 0 eligible original images: skip with an actionable suggestion, never fabricate blocks.
+        rich_skip_reason = (selection_info.get("notes") or ["缺少可用于图文的清晰原图，请补充原图后再生成。"])[0]
+        workloads["rich_content"] = False
+        if "richContent" in media:
+            media["richContent"] = {"status": "skipped", "message": rich_skip_reason}
+        report["media"] = platform["media"] = media
+        if not any(workloads.values()) and not (image_work or video_work):
+            record.status = "skipped"
+            record.result_note = rich_skip_reason
+            record.finished_at = datetime.now()
+            _checkpoint(record, platform)
+            return {"status": "skipped", "note": record.result_note, "report": report}
+    model_purpose = "vision" if actual_delivered else "text"
     model_ready = product_context.configured(model_status.get(model_purpose))
     source = _same_product_source(session, item) if any(workloads.values()) else {}
     need = 500 if annotation_length >= 100 else 100
     copy_outputs = {key: value for key, value, enabled in (
         ("title", {"maxChars": 200}, workloads["title"]),
         ("description", {"minChars": need}, workloads["description"]),
-        ("rich_blocks", {"minBlocks": 2}, workloads["rich_content"]),
     ) if enabled}
+    if workloads["rich_content"]:
+        copy_outputs["rich_blocks"] = {"minBlocks": 1, "maxBlocks": 4,
+                                       "format": "paired_v1" if actual_delivered else "text_only"}
     model_reply: dict[str, Any] = {}
     model_error = ""
     model_attempted = False
+    used_meta: dict[str, Any] = {}
+    fallback_calls = 0
+
+    def _build_request(outputs: dict[str, Any], delivered_now: list[dict[str, Any]], pending: list[dict[str, Any]]) -> dict[str, Any]:
+        request = product_context.request(data, source, ozon_rating, flags, outputs, media_urls)
+        request["pending_attributes"] = pending
+        request["sources"].update({})
+        request["product_info"]["vision_image_count"] = len(delivered_now)
+        request["product_info"]["attached_images"] = [
+            {"image_id": row.get("image_id"), "index": row.get("index")} for row in delivered_now
+        ]
+        request["fact_basis"] = product_context.fact_basis(data, source)
+        known = {row["id"]: row for row in request["known_facts"]}
+        request["known_facts"] = list(known.values())[:120]
+        return request
 
     def compose(plan: dict[str, Any]) -> dict[str, Any]:
-        nonlocal model_reply, model_attempted, model_error
+        nonlocal model_reply, model_attempted, model_error, actual_delivered, current_parts
+        nonlocal model_purpose, degrade_reason, used_meta, fallback_calls
         model_attempted = True
         stage("ai")
         outputs = dict(copy_outputs)
         if plan.get("pending_attributes"):
             outputs["attributes"] = True
-        nonlocal image_note
-        vision_extras = bool(vision_urls) and not os.environ.get("PYTEST_CURRENT_TEST")
-        if vision_extras and plan.get("pending_attributes") and not image_note:
+        pending = plan.get("pending_attributes") or []
+        vision_extras = (bool(actual_delivered) and _env_flag("RICH_CONTENT_ENABLE_EXTRA_VISION", False)
+                         and not os.environ.get("PYTEST_CURRENT_TEST"))
+        image_note = ""
+        if vision_extras and pending:
             for _attempt in range(2):
                 try:
-                    image_note = _observe_images(vision_urls)
-                except (RuntimeError, OSError, ValueError) as exc:
+                    image_note = _observe_images([row["originalUrl"] for row in actual_delivered])
+                except (RuntimeError, OSError, ValueError):
                     image_note = ""
-                    try:
-                        open(r"C:\Users\Administrator\AppData\Local\Temp\attr-note-err.txt", "a", encoding="utf-8").write(str(exc)[:200] + "\n")
-                    except OSError:
-                        pass
                 if image_note:
                     break
-        request = product_context.request(data, source, ozon_rating, flags, outputs, media_urls)
-        if image_note:
-            request["sources"]["image_observations"] = image_note[:4000]
-        request["pending_attributes"] = plan.get("pending_attributes") or []
-        request["sources"].update(plan.get("sources") or {})
-        request["product_info"]["vision_image_count"] = len(vision_urls)
-        known = {row["id"]: row for row in request["known_facts"]}
-        known.update({row["id"]: row for row in plan.get("known_facts", [])})
-        request["known_facts"] = list(known.values())[:120]
         try:
-            try:
-                model_reply = product_context.parse(_call_ai("product_optimization", json.dumps(request, ensure_ascii=False),
-                                                             {"purpose": model_purpose, "image_urls": vision_urls}))
-            except ValueError:
-                # Vision models can drop a very large JSON request; the copy-only pass still works.
-                if not vision_urls:
-                    raise
-                model_reply = product_context.parse(_call_ai("product_optimization", json.dumps(request, ensure_ascii=False),
-                                                             {"purpose": "text", "image_urls": []}))
-
-            if vision_extras and plan.get("pending_attributes"):
+            for attempt in range(2):
+                request = _build_request(outputs, actual_delivered, pending)
+                if image_note:
+                    request["sources"]["image_observations"] = image_note[:4000]
+                params: dict[str, Any] = {
+                    "purpose": model_purpose if attempt == 0 else "text", "language": "ru",
+                    "max_tokens": (2200 if (actual_delivered and attempt == 0) else 1400)
+                    if workloads["rich_content"] and not pending else None,
+                }
+                params = {k: v for k, v in params.items() if v is not None}
+                if actual_delivered and attempt == 0:
+                    params.update({
+                        "image_urls": [row["originalUrl"] for row in actual_delivered],
+                        "image_parts": current_parts, "delivered_images": actual_delivered,
+                        "excluded_images": current_excluded,
+                        "output_protocol": "paired_v1" if workloads["rich_content"] else None,
+                    })
                 try:
-                    picks = _vision_picks(vision_urls, plan["pending_attributes"])
+                    if hasattr(ai_service, "_reset_meta"):
+                        ai_service._reset_meta()
+                    raw_text = _call_ai("product_optimization", json.dumps(request, ensure_ascii=False), params)
+                except ValueError:
+                    raise
+                if hasattr(ai_service, "consume_generation_meta"):
+                    meta = ai_service.consume_generation_meta()
+                    if isinstance(meta, dict) and meta:
+                        used_meta.update(meta)
+                try:
+                    model_reply = product_context.parse(raw_text)
+                except ValueError as exc:
+                    if attempt == 0 and actual_delivered:
+                        if not product_context.configured(model_status.get("text")):
+                            raise ValueError("读图模型返回无效 JSON，且未配置文本降级模型") from exc
+                        fallback_calls = 1
+                        degrade_reason = "vision_parse_failed_text_fallback"
+                        actual_delivered = []
+                        current_parts = []
+                        model_purpose = "text"
+                        if workloads["rich_content"]:
+                            outputs["rich_blocks"] = {"minBlocks": 1, "maxBlocks": 4, "format": "text_only"}
+                        continue
+                    raise
+                break
+            if vision_extras and pending and actual_delivered:
+                try:
+                    picks = _vision_picks([row["originalUrl"] for row in actual_delivered], pending)
                 except (RuntimeError, OSError, ValueError):
                     picks = {}
                 if picks:
@@ -901,7 +1699,7 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
             model_error = str(exc)
             raise ValueError("商品优化模型未返回可用结果") from exc
         proposals = model_reply.get("attributes")
-        if plan.get("pending_attributes") and not isinstance(proposals, dict):
+        if pending and not isinstance(proposals, dict):
             raise ValueError("模型未返回属性对象")
         return proposals if isinstance(proposals, dict) else {}
 
@@ -910,7 +1708,8 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         try:
             new_attributes, attr_report = attribute_plan.build_plan(
                 data, ozon_rating, credentials, source=source, propose=compose if model_ready else None,
-                image_count=len(vision_urls), historical_copy=_previous_copy_fields(session, item),
+                image_count=lambda: len(actual_delivered),
+                historical_copy=_previous_copy_fields(session, item),
             )
         except (OzonAPIError, RuntimeError, ValueError) as exc:
             attr_report = {"status": "unavailable", "message": str(exc), "fields": []}
@@ -939,8 +1738,8 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         else:
             model_error = "未配置可用文本模型"
     if model_attempted:
-        platform["model"] = {"purpose": model_purpose, "imageCount": len(vision_urls),
-                             "status": "failed" if model_error else "received"}
+        model_meta = _model_meta(used_meta, model_status, model_purpose, actual_delivered, degrade_reason, fallback_calls)
+        platform["model"] = {"purpose": model_purpose, "imageCount": len(actual_delivered), **model_meta}
     if model_error:
         warnings.append(f"AI 商品优化未完成：{model_error}")
 
@@ -960,12 +1759,25 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         done["description"] = bool(new_description)
         if not new_description:
             warnings.append(f"描述未通过俄语或长度校验（目标 ≥{need} 字符），保留原文。")
+
     if image_work or video_work or workloads["rich_content"]:
         stage("media")
-    new_images = media_plan.prepare_images(session, media["images"], gallery,
-                                          template_id=flags.get("retouchTemplateId", 0)) if image_work else []
+    try:
+        new_images = media_plan.prepare_images(
+            session, media["images"], gallery,
+            template_id=(flags.get("retouchTemplateId")
+                         or (rating.positive_id(raw_flags.get("retouchTemplateId")) if flags.get("completeImageSet") else 0)
+                         or 0),
+        ) if image_work else []
+    except (OzonAPIError, PermissionError, RuntimeError, ValueError) as exc:
+        new_images = []
+        if image_work:
+            media["images"].update(status="failed", message=f"图片处理失败（未影响其他动作）：{exc}")
+            warnings.append(media["images"]["message"])
     if image_work and len(new_images) < media["images"]["targetCount"] - len(gallery):
-        warnings.append(media["images"]["message"])
+        message = media["images"].get("message") or "补图未达到目标数量。"
+        if message not in warnings:
+            warnings.append(message)
 
     new_video: str | None = None
     if video_work:
@@ -974,7 +1786,6 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         try:
             if not images_service.has_public_hosting():
                 raise video_builder.VideoBuildError("缺少公网素材托管配置。")
-            # One original is sufficient; never render from unverified AI variants.
             new_video = video_builder.upload_video_to_ozon(video_builder.build_slideshow_video(gallery))
             media["video"].update(status="generated", message="已生成并托管 MP4。")
         except (OSError, ValueError) as exc:
@@ -982,18 +1793,128 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
             media["video"].update(status="failed", message=message)
             warnings.append(message)
 
+    rich_draft: ContentOptimizeDraft | None = None
+    rich_generated: dict[str, Any] | None = None
     if workloads["rich_content"]:
         settled.add("rich_content")
-        blocks = product_context.rich_blocks(model_reply.get("rich_blocks"))
-        rich = rich_content_ai.build_rich_content(blocks, gallery[:4]) if not model_error else None
-        if rich:
-            changed_attrs.extend(rich_content_ai.sync_rich_content([], rich))
-            media["richContent"].update(status="generated", digest=media_plan.rich_digest(rich),
-                                        message="已使用商品原图生成图文富内容。")
-        else:
-            message = "富内容未返回有效俄语图文块，保留原文。"
+        if model_error or not model_attempted:
+            message = "富内容未生成：模型未返回可用结果。" + (f" {model_error}" if model_error else "")
             media["richContent"].update(status="failed", message=message)
             warnings.append(message)
+        else:
+            from ..rich_content.service import RichContentError
+
+            try:
+                basis = product_context.fact_basis(data, source)
+                if actual_delivered:
+                    parsed = product_context.parse_paired_rich_blocks(
+                        model_reply.get("rich_blocks"), actual_delivered, basis, omitted=model_reply.get("omitted"))
+                    rich_blocks = parsed["blocks"]
+                    rich_omitted = parsed["omitted"]
+                    layout_use = "chess"
+                else:
+                    rich_blocks = product_context.parse_text_rich_blocks(model_reply.get("rich_blocks"), basis)
+                    rich_omitted = []
+                    layout_use = "text"
+                rich_doc = rich_content_ai.build_paired_rich_content(
+                    rich_blocks, actual_delivered, meta={"layout": layout_use})
+                rich_content_ok = True
+            except (ValueError, RichContentError) as exc:
+                rich_content_ok = False
+                message = f"富内容校验未通过，未产出可确认草稿：{exc}"
+                media["richContent"].update(status="failed", message=message)
+                warnings.append(message)
+            if rich_content_ok:
+                model_meta = _model_meta(used_meta, model_status, model_purpose, actual_delivered, degrade_reason, fallback_calls)
+                template_id = rating.positive_id(raw_flags.get("retouchTemplateId") or flags.get("retouchTemplateId") or 0)
+                template_meta = _snapshot_template(session, template_id)
+                template_block = {"id": template_meta.get("id") or None, "name": template_meta.get("name") or "",
+                                  "version": template_meta.get("version") or "",
+                                  "configHash": template_meta.get("configHash") or ""}
+                original = _rich_original_snapshot(data, rich_state, template_block)
+                identity = attribute_plan.identity(data["attr_info"])
+                content_hash = _digest_json(rich_doc)
+                source_hash = _digest_json({
+                    "identity": list(identity), "gallery": gallery,
+                    "delivered": [row["originalUrl"] for row in actual_delivered],
+                    "rich": {"exists": rich_state["exists"], "valid": rich_state["valid"], "digest": rich_state["digest"]},
+                    "title": original["title"], "description": original["description"],
+                    "template": template_block["configHash"],
+                })
+                validation_warnings = list(selection_info.get("notes") or [])
+                if rich_state["exists"] and not rich_state["valid"]:
+                    validation_warnings.append(rich_state["reason"])
+                if degrade_reason:
+                    validation_warnings.append(f"视觉降级：{degrade_reason}")
+                payload = {
+                    "kind": "rich_content",
+                    "item": {"id": item.get("id"), "storeId": item.get("storeId"),
+                             "ozonProductId": str(item.get("ozonProductId") or item.get("productId") or ""),
+                             "ozonOfferId": str(item.get("ozonOfferId") or ""), "sku": str(item.get("sku") or "")},
+                    "identity": {"productId": identity[0], "offerId": identity[1],
+                                 "categoryId": identity[2], "typeId": identity[3]},
+                    "document": rich_doc, "documentVersion": rich_doc.get("version"),
+                    "blocks": [{key: block.get(key) for key in ("image_id", "url", "title", "text", "fact_ids", "role")
+                                if block.get(key) not in (None, "")} for block in rich_blocks],
+                    "omitted": rich_omitted,
+                    "deliveredImages": _compact_delivered(actual_delivered),
+                    "excludedImages": current_excluded[:20],
+                    "selection": {"targetCount": selection_info.get("targetCount", 4),
+                                  "validCount": len(selection_info.get("selected") or []),
+                                  "manualReview": bool(selection_info.get("manualReview")),
+                                  "notes": selection_info.get("notes") or [],
+                                  "skipped": selection_info.get("skipped") or []},
+                    "model": model_meta, "template": template_block,
+                    "validation": {"valid": True, "schema": "Draft7", "layout": layout_use,
+                                   "blockCount": len(rich_blocks), "warnings": validation_warnings},
+                    "original": original,
+                    "diff": {
+                        "beforeRichDigest": rich_state.get("digest") or "",
+                        "afterRichDigest": media_plan.rich_digest(rich_doc),
+                        "changes": [{"field": "11254", "action": "replace" if rich_state["exists"] else "add",
+                                     "before": rich_state.get("status"), "after": "V03 paired rich content"}],
+                        "preserved": ["4191", "4195", "21841", "21845", "other attributes", "primary image order"],
+                        "summary": "仅准备修改 11254 富内容；普通描述 4191、视频字段、其它属性与主图顺序保持不变。",
+                    },
+                    "requiresExplicitOverwrite": bool(rich_state["exists"]),
+                    "overwriteRequested": bool(regenerate_requested),
+                    "requestedActions": ["rich_content"],
+                }
+                rich_generated = {
+                    "payload": payload, "source_hash": source_hash, "content_hash": content_hash,
+                    "meta": model_meta, "template_meta": template_block, "rich_state": rich_state,
+                    "document": rich_doc, "blocks": rich_blocks, "omitted": rich_omitted,
+                    "delivered": actual_delivered, "excluded": current_excluded,
+                    "selection": selection_info, "original": original,
+                }
+                direct_write = (rich_content_auto_write_enabled()
+                                and (not rich_state["exists"] or regenerate_requested))
+                if direct_write:
+                    changed_attrs.extend(rich_content_ai.sync_rich_content([], rich_doc))
+                    media["richContent"].update(
+                        status="generated", digest=media_plan.rich_digest(rich_doc),
+                        semantics=media_plan.rich_semantics(rich_doc),
+                        actualImageCount=len(actual_delivered), model=model_meta,
+                        message="已使用商品原图生成图文富内容。")
+                else:
+                    rich_draft = _create_draft_row(session, record, rich_generated)
+                    direct_status = "pending_review"
+                    media["richContent"].update(
+                        status=direct_status, draftId=rich_draft.id, draftVersion=rich_draft.version,
+                        contentHash=rich_draft.content_hash, digest=media_plan.rich_digest(rich_doc),
+                        semantics=media_plan.rich_semantics(rich_doc),
+                        actualImageCount=len(actual_delivered), model=model_meta,
+                        requiresExplicitOverwrite=bool(rich_state["exists"]),
+                        message=("富内容草稿已生成（待人工确认后提交），默认未写入线上 11254。"
+                                 if not rich_state["exists"] else
+                                 "线上已有 11254 富内容，默认保留；已生成待确认草稿，需显式确认覆盖。"))
+                    platform["draft"] = {"id": rich_draft.id, "version": rich_draft.version,
+                                         "status": direct_status, "contentHash": rich_draft.content_hash}
+                    notes.append(f"富内容草稿 #{rich_draft.id} v{rich_draft.version} 待人工确认（默认不写线上 11254）")
+                if degrade_reason:
+                    notes.append(f"富内容使用文本降级/降级原因：{degrade_reason}")
+                if selection_info.get("notes"):
+                    notes.extend(str(value) for value in selection_info["notes"][:2])
 
     _checkpoint(record, platform)
     # 7) Whole-card changes precede scoped attribute writes; never run them concurrently.
@@ -1002,7 +1923,8 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     session.flush()
     try:
         write_result = write_back(session, item, changed_attrs, new_title, new_description,
-                                  additional_images=new_images, new_video=new_video, source_gallery=gallery)
+                                  additional_images=new_images, new_video=new_video, source_gallery=gallery,
+                                  allow_rich_overwrite=bool(regenerate_requested and rich_content_auto_write_enabled()))
     except (OzonAPIError, PermissionError, ValueError) as exc:
         record.status = "failed"
         record.error = f"回写失败: {getattr(exc, 'message', exc) or exc}"
@@ -1054,9 +1976,9 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
             warnings.append(message)
         else:
             stage("attributes")
-            source = attribute_plan.identity(data["attr_info"])
+            attr_source = attribute_plan.identity(data["attr_info"])
             try:
-                _submit_scoped_attributes(session, record, platform, source, new_attributes, credentials)
+                _submit_scoped_attributes(session, record, platform, attr_source, new_attributes, credentials)
             except (OzonAPIError, ValueError) as exc:
                 message = f"属性预检未通过，未写入：{exc}"
                 local_warnings.append(message)
@@ -1070,11 +1992,16 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     projection = _score_projection(card, platform, done)
     if projection:
         platform["scorePlan"] = projection
-    record.status = _job_outcome(platform, bool(warnings))
+    outcome = _job_outcome(platform, bool(warnings))
+    if rich_draft is not None and outcome in {"skipped", "done"} and not _confirmed_write(platform):
+        outcome = "pending_review"
+    record.status = outcome
     note = _result_note(report, {"optimizeAttributes": True} if history_skip else flags, done)
     card_state = platform.get("card")
     attributes_state = platform.get("attributes", {}).get("status")
-    if not card_state and attributes_state in (None, "skipped"):
+    if rich_draft is not None:
+        note += " 富内容已生成草稿，待人工确认后提交（未写线上 11254）。"
+    elif not card_state and attributes_state in (None, "skipped"):
         note += " 无变化，未提交 Ozon。"
     elif confirmation.get("status") == "done":
         note += " Ozon 已确认导入；内容评级与导入状态分开核对。"
@@ -1089,8 +2016,12 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         stage("rating")
     _observe_rating(record, platform, credentials)
     _checkpoint(record, platform)
-    return {"status": record.status, "note": note, "warning": record.error,
-            "report": report, "taskId": record.session_id or platform.get("attributes", {}).get("taskId", ""), "confirmation": confirmation.get("response")}
+    result = {"status": record.status, "note": note, "warning": record.error,
+              "report": report, "taskId": record.session_id or platform.get("attributes", {}).get("taskId", ""),
+              "confirmation": confirmation.get("response")}
+    if rich_draft is not None:
+        result["draft"] = draft_summary(rich_draft)
+    return result
 
 
 _ATTRIBUTE_PENDING = {"submitting", "pending_submission", "pending_readback", "unknown"}
