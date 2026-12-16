@@ -6,11 +6,14 @@
  *
  * 数据源：GET /api/online-products/{id}/content-rating
  * （后端走 Ozon /v1/product/rating-by-sku，并把规整结果缓存进 content_groups）
+ * 口径：官方评级由 Ozon 计算；缓存时间仅作同步提示（见 scoreFormat）。
  */
 import { computed, ref, watch } from 'vue'
 import { Loader2, RefreshCw, Sparkles } from 'lucide-vue-next'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
+
+import { formatCachedAt, formatPoints } from '../utils/scoreFormat'
 
 interface Condition { key: string; description: string; fulfilled: boolean; cost: number }
 interface ImproveAttr { id: number | null; name: string }
@@ -177,7 +180,7 @@ watch(() => props.item.id, () => {
           <p class="sub" :title="item.title">{{ item.title }}</p>
         </div>
         <div class="head-actions">
-          <button class="icon-btn" :disabled="refreshing || loading" title="从 Ozon 重新拉取" @click="load(true)">
+          <button class="icon-btn" :disabled="refreshing || loading" title="刷新本行评分（从 Ozon 拉取本商品评级）" aria-label="刷新本行评分（从 Ozon 拉取本商品评级）" @click="load(true)">
             <RefreshCw :size="15" :class="{ spin: refreshing }" />
           </button>
           <button class="x" aria-label="关闭" @click="emit('close')">×</button>
@@ -205,15 +208,15 @@ watch(() => props.item.id, () => {
                 :stroke-dashoffset="dashOffset"
               />
             </svg>
-            <div class="ring-text">
-              <strong>{{ total }}</strong>
+            <div class="ring-text" role="img" :aria-label="`内容评分 ${formatPoints(total)}`">
+              <strong>{{ formatPoints(total) }}</strong>
               <span>/ 100</span>
             </div>
           </div>
           <div class="hero-meta">
             <span class="grade" :class="gradeClass">{{ grade }}</span>
             <div class="sku">Ozon SKU：{{ data.sku }}</div>
-            <div class="synced">同步于 {{ data.syncedAt || '—' }}</div>
+            <div class="synced">官方评级由 Ozon 计算 · {{ formatCachedAt(data.syncedAt) }}</div>
             <div class="total-line">
               加权总分 = Σ（模块得分率 × 权重）：{{ data.groups.map((g) => `${g.rating}×${g.weight}%`).join(' + ') }}
             </div>
@@ -259,9 +262,9 @@ watch(() => props.item.id, () => {
       </div>
 
       <footer class="dialog-foot">
-        <span class="foot-note">分数由 Ozon 实时计算，仅统计媒体、描述与其他属性三块</span>
+        <span class="foot-note">分数由 Ozon 实时计算，仅统计媒体、描述与其他属性三块；预估分按本地规则推算，仅未评级时显示并标注「预估」</span>
         <button class="btn" @click="emit('close')">关闭</button>
-        <button class="btn primary" @click="emit('optimize', item.id)">立即优化</button>
+        <button class="btn primary" @click="emit('optimize', item.id)">优化本商品</button>
       </footer>
     </section>
   </div>

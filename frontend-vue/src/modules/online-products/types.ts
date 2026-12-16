@@ -115,6 +115,10 @@ export interface ScoreItem {
     /** official=已同步官方评级；unrated=尚未评级。 */
     source: 'official' | 'unrated'
     syncedAt: string
+    /** 公式预估总分（本地规则推算，未评级时后端可能回落到此值，界面须标注「预估」，不得冒充官方分）。 */
+    formulaTotal?: number | null
+    /** 评分来源：official=官方分 / estimated=公式预估（未评级）/ unrated=无数据。WS2 展示层用此区分「官方分 vs 预估分」。 */
+    scoreSource?: 'official' | 'estimated' | 'unrated'
   }
   modules: ScoreModule[]
   gaps: ScoreGap[]
@@ -172,25 +176,53 @@ export interface BatchOptimizeFlags {
   completeImageSet?: boolean
   generateVideo?: boolean
   skipOptimized?: boolean
+  /** 水印模板 id（0=不加水印仍裁切放大）；后端 service.py 归一为正整数才保留。 */
+  retouchTemplateId?: number
 }
 
-/** 批量任务进度（既有 /api/content-optimizer/batch/progress/{groupId}）。 */
+/** 批量任务进度行（既有 /api/content-optimizer/batch/progress/{groupId} 的 items[]，字段与 BatchOptimizeDialog 历史实现对齐）。 */
 export interface BatchProgressItem {
   id: number
   sku?: string
   title?: string
+  image?: string
+  offerId?: string
+  ratingBefore?: number | null
+  ratingAfter?: number | null
+  scoreBefore?: number | null
+  scoreExpected?: number | null
+  scoreSynced?: boolean
+  stage?: string
   status: string
   note?: string
+  warning?: string
+  taskId?: string
+  historyId?: number
+  canRefresh?: boolean
+  attributeGroup?: unknown
+  attributeCompletion?: unknown
+  media?: unknown
+  scoreGroups?: unknown
+  attributes?: unknown
+  platformRating?: { value?: number; status?: string; message?: string } | null
 }
 
+/** 批量任务进度（既有 /api/content-optimizer/batch/progress/{groupId}）。 */
 export interface BatchProgress {
+  groupId?: string
   status: string
   total: number
   done: number
   running: number
   skipped: number
   failed: number
+  partial?: number
+  cancelled?: number
+  pending_submission?: number
+  previouslyOptimized?: number
   percent?: number
+  createdAt?: string
+  finishedAt?: string
   items: BatchProgressItem[]
 }
 
