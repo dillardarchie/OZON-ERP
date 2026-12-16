@@ -18,6 +18,7 @@ import type {
   OptimizeScopeSnapshot,
 } from '../types'
 import { num } from '../utils/scoreFormat'
+import { isRichDraftPending } from '../utils/richDraft'
 
 /* ── 选择交接 handoff ─────────────────────────────────────────────── */
 
@@ -332,6 +333,7 @@ export interface OptimizeTaskSummary {
   cancelled: number
   interrupted: number
   pendingSubmission: number
+  pendingReview: number
 }
 
 export interface OptimizeTask {
@@ -576,6 +578,7 @@ export function summarizeProgress(progressList: BatchProgress[]): OptimizeTaskSu
     cancelled: 0,
     interrupted: 0,
     pendingSubmission: 0,
+    pendingReview: 0,
   }
   for (const group of progressList) {
     summary.total += num(group.total)
@@ -585,6 +588,8 @@ export function summarizeProgress(progressList: BatchProgress[]): OptimizeTaskSu
     summary.failed += num(group.failed)
     summary.cancelled += num(group.cancelled)
     summary.pendingSubmission += num(group.pending_submission)
+    const derivedPendingReview = (group.items ?? []).filter((item) => isRichDraftPending(item)).length
+    summary.pendingReview += Math.max(num(group.pending_review), derivedPendingReview)
     summary.interrupted += (group.items ?? []).filter((item) => item.status === 'interrupted').length
   }
   return summary

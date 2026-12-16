@@ -16,8 +16,10 @@ import { toast } from '@/shared/toast'
 import AttributeCompletionDetails, { type AttributeCompletionReport } from './AttributeCompletionDetails.vue'
 import AttributeGroupRating, { type AttributeGroupResult, type AttributeWriteResult } from './AttributeGroupRating.vue'
 import MediaOptimizationDetails, { type MediaResults, type ScoreGroups } from './MediaOptimizationDetails.vue'
+import RichContentDraftDialog from './RichContentDraftDialog.vue'
 import { refreshHistoryOzonResult, type PreflightCheck } from '../api/contentOptimizer'
 import { useScoreOptimizeFlow } from '../composables/useScoreOptimizeFlow'
+import { extractRichDraftRef, isRichDraftPending } from '../utils/richDraft'
 import {
   ACTION_FLAG_KEYS,
   buildScopeSnapshot,
@@ -46,6 +48,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'finished', taskId?: string): void
+  (e: 'draft-confirmed', payload: { draftId: number; status: string; taskId: string }): void
 }>()
 
 /* ── 冻结范围快照（打开即冻结，后续父组件选择变化不影响本次任务） ── */
@@ -242,6 +245,24 @@ const refreshing = reactive(new Set<number>())
 const showScopeList = ref(false)
 const confirmCancel = ref(false)
 const confirmCleanup = ref(false)
+const draftDialogId = ref<number | null>(null)
+
+function draftIdOf(item: BatchProgressItem): number | null {
+  return extractRichDraftRef(item).draftId
+}
+function isPendingDraft(item: BatchProgressItem): boolean {
+  return isRichDraftPending(item)
+}
+function displayStatusOf(item: BatchProgressItem): string {
+  return isPendingDraft(item) ? 'pending_review' : item.status
+}
+function openDraft(id: number) {
+  draftDialogId.value = id
+}
+function onDraftConfirmed(payload: { draftId: number; status: string; taskId: string }) {
+  emit('draft-confirmed', payload)
+  void flow.pollOnce()
+}
 
 const activeTask = computed(() => flow.task.value)
 const effectiveIds = computed<number[]>(() => {
@@ -286,8 +307,12 @@ const priorCount = computed(() => {
 })
 const optimizedCount = computed(() => {
   if (!flow.progressList.value.length) return null
-  return progressItems.value.filter((item) => ['done', 'partial', 'pending_submission'].includes(item.status)).length
+  return progressItems.value.filter((item) => ['done', 'partial', 'pending_submission'].includes(item.status) && !isPendingDraft(item)).length
 })
+const pendingReviewCount = computed(() => progressItems.value.filter((item) => isPendingDraft(item)).length || 0)
+const failedCount = computed(() =>
+  progressItems.value.filter((item) => item.status === 'failed' && !isPendingDraft(item)).length,
+)
 const pendingCount = computed(() => {
   if (!flow.progressList.value.length) return null
   const settled = progressItems.value.filter((item) =>
@@ -308,6 +333,8 @@ const progressLabel = computed(() => {
   const status = activeTask.value?.status
   const statuses = flow.progressList.value.map((group) => group.status)
   if (status === 'unknown' && !flow.progressList.value.length) return '提交结果未知 · 待核对'
+  if (statuses.some((value) => value.startsWith('finished')) && pendingPlatform.value && pendingReviewCount.value) return '本地处理结束 · 富内容草稿待确认 / 待平台确认'
+  if (statuses.some((value) => value.startsWith('finished')) && pendingReviewCount.value) return '本地处理结束 · 富内容草稿待确认'
   if (statuses.some((value) => value.startsWith('finished')) && pendingPlatform.value) return '本地处理结束 · 待平台确认'
   if (statuses.includes('running')) return '处理中'
   if (statuses.includes('pending')) return '等待执行'
@@ -329,7 +356,8 @@ const stats = computed(() => {
     ...(isRunning.value ? [{ value: sum('running'), label: '进行中', tone: 'running' }] : []),
     { value: sum('partial'), label: '部分完成', tone: 'running' },
     { value: sum('skipped'), label: '跳过', tone: '' },
-    { value: sum('failed'), label: '失败', tone: 'err' },
+    { value: failedCount.value, label: '失败', tone: 'err' },
+    { value: pendingReviewCount.value, label: '富内容待确认', tone: 'running' },
     { value: pendingPlatform.value, label: '待平台确认', tone: 'running' },
     { value: sum('cancelled'), label: '已取消', tone: '' },
     { value: interrupted.value, label: '已中断', tone: 'err' },
@@ -507,6 +535,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   cancelled: { label: '已取消', cls: 'muted' },
   interrupted: { label: '已中断', cls: 'err' },
   pending_submission: { label: '待平台确认', cls: 'warn' },
+  pending_review: { label: '富内容草稿待确认', cls: 'warn' },
 }
 
 const dialogTitle = computed(() => {
@@ -551,8 +580,11 @@ const terminalBannerMessage = computed(() => {
   if (!current) return ''
   if (current.error) return current.error
   if (!summary) return ''
-  if (current.status === 'pending_confirmation' || summary.pendingSubmission > 0) {
-    return `本地处理已结束，${summary.pendingSubmission} 件待平台确认，尚未计为成功且未计 100% 完成；可在该行或在优化历史刷新 Ozon 结果。`
+  if (current.status === 'pending_confirmation' || summary.pendingReview > 0 || summary.pendingSubmission > 0) {
+    const parts: string[] = []
+    if (summary.pendingReview > 0) parts.push(`${summary.pendingReview} 件富内容草稿待确认`)
+    if (summary.pendingSubmission > 0) parts.push(`${summary.pendingSubmission} 件待平台确认`)
+    return `本地处理已结束，${parts.join('，')}，尚未计为成功且未计 100% 完成；富内容草稿请在任务行打开预览并确认，平台回读可在优化历史刷新。`
   }
   return `写入成功 ${summary.done}，部分完成 ${summary.partial}，跳过 ${summary.skipped}，失败 ${summary.failed}`
     + (summary.cancelled ? `，取消 ${summary.cancelled}` : '')
@@ -685,7 +717,7 @@ onMounted(async () => {
             <div class="progress-bar" role="progressbar" aria-label="批量处理进度" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100">
               <span :style="{ width: `${percent}%` }"></span>
             </div>
-            <div class="pct">{{ percent }}%<span v-if="pendingPlatform" class="pending-note"> · 待平台确认 {{ pendingPlatform }} 件，不计入 100%</span></div>
+            <div class="pct">{{ percent }}%<span v-if="pendingReviewCount || pendingPlatform" class="pending-note"> · <template v-if="pendingReviewCount">富内容草稿待确认 {{ pendingReviewCount }} 件</template><template v-if="pendingReviewCount && pendingPlatform">、</template><template v-if="pendingPlatform">待平台确认 {{ pendingPlatform }} 件</template>，不计入 100%</span></div>
           </div>
           <div class="stats">
             <div v-for="stat in stats" :key="stat.label" class="stat" :class="stat.tone"><b>{{ stat.value }}</b><span>{{ stat.label }}</span></div>
@@ -706,13 +738,26 @@ onMounted(async () => {
                       {{ it.ratingBefore ?? it.scoreBefore ?? '—' }}<template v-if="(it.ratingAfter ?? it.platformRating?.value) != null"> → {{ it.ratingAfter ?? it.platformRating?.value }}</template>
                       <template v-else-if="it.scoreExpected != null"> → <em class="expect" title="约 5 分钟后同步官方内容评级">预计 {{ formatPoints(it.scoreExpected) }}</em></template>
                     </td>
-                    <td class="row-status"><span class="badge" :class="STATUS_META[it.status]?.cls"><Loader2 v-if="it.status === 'running'" :size="11" class="spin" />{{ it.status === 'done' && (it.attributes as AttributeWriteResult | undefined)?.verifiedCount ? '写入已确认' : STATUS_META[it.status]?.label || it.status }}</span></td>
+                    <td class="row-status"><span class="badge" :class="STATUS_META[displayStatusOf(it)]?.cls"><Loader2 v-if="it.status === 'running'" :size="11" class="spin" />{{ displayStatusOf(it) === 'pending_review' ? '富内容草稿待确认' : (displayStatusOf(it) === 'done' && (it.attributes as AttributeWriteResult | undefined)?.verifiedCount ? '写入已确认' : STATUS_META[displayStatusOf(it)]?.label || displayStatusOf(it)) }}</span></td>
                     <td class="inote">
                       <div>{{ it.note || '等待执行…' }}</div>
                       <div v-if="it.warning && it.warning !== it.note" class="item-warning">{{ it.warning }}</div>
                       <div v-if="(it.attributes as AttributeWriteResult | undefined)?.verifiedCount != null" class="task-id">属性补 {{ (it.attributes as AttributeWriteResult).verifiedCount }} 项（Ozon 回读确认）</div>
                       <AttributeGroupRating v-if="it.attributeGroup" :result="it.attributeGroup as AttributeGroupResult" />
-                      <MediaOptimizationDetails :media="it.media as MediaResults | null" :scores="it.scoreGroups as ScoreGroups | null" />
+                      <button
+                        v-if="draftIdOf(it) != null"
+                        type="button"
+                        class="retry row-draft-open"
+                        data-action="open-draft"
+                        @click="openDraft(draftIdOf(it) as number)"
+                      >{{ isPendingDraft(it) ? '查看并确认富内容草稿' : '查看富内容草稿' }}</button>
+                      <div v-else-if="isPendingDraft(it)" class="item-warning">富内容草稿待确认，但后端暂未返回 draftId；请刷新任务进度或到优化历史查看。</div>
+                      <MediaOptimizationDetails
+                        :media="it.media as MediaResults | null"
+                        :scores="it.scoreGroups as ScoreGroups | null"
+                        :show-draft-action="false"
+                        @open-draft="openDraft"
+                      />
                       <div v-if="it.platformRating?.status === 'unchanged'" class="task-id">Ozon 总分当前未变</div>
                       <div v-if="(it.attributes as AttributeWriteResult | undefined)?.message" class="task-id">{{ (it.attributes as AttributeWriteResult).message }}</div>
                       <div v-if="attributeNote(it)" class="item-warning">{{ attributeNote(it) }}</div>
@@ -738,6 +783,7 @@ onMounted(async () => {
             </table>
           </div>
           <p v-if="!isRunning && pendingPlatform" class="hint advisory">待确认项尚未计为成功（任务保留，不计 100%），可在该行或在优化历史刷新 Ozon 结果。</p>
+          <p v-if="!isRunning && pendingReviewCount" class="hint advisory">富内容草稿待确认 {{ pendingReviewCount }} 件：请点击行内「查看并确认富内容草稿」核对后单次提交，未确认不会写入线上 11254，也不计入 100% 完成。</p>
           <p v-if="activeTask?.groups.length" class="hint">已创建 {{ activeTask.groups.length }} 组 · 任务编号 {{ activeTask.taskId }}（保留在任务注册表，收起后可再次查看）</p>
         </template>
       </div>
@@ -787,6 +833,12 @@ onMounted(async () => {
       </footer>
     </section>
   </div>
+  <RichContentDraftDialog
+    v-if="draftDialogId != null"
+    :draft-id="draftDialogId"
+    @close="draftDialogId = null"
+    @confirmed="onDraftConfirmed"
+  />
 </template>
 
 <style scoped>
@@ -816,6 +868,7 @@ onMounted(async () => {
 .task-error{margin-bottom:8px}
 .cancel-ask{font-size:11px;color:#a56810}
 .row-refresh{margin-top:6px}
+.row-draft-open{margin-top:6px;border:1px solid #b9d0ff;border-radius:6px;background:#f2f7ff;color:#1c56d6;padding:2px 8px;font-size:11px;font-weight:650;cursor:pointer}
 .details-row td{background:#fbfdff}
 .opt-mask{position:fixed;inset:0;background:#0f172a66;display:flex;align-items:center;justify-content:center;z-index:200;padding:12px}
 .opt-dialog{width:min(756px,100%);max-height:calc(100dvh - 24px);overflow:hidden;background:#fff;border-radius:11px;display:flex;flex-direction:column;color:#10192b;font-size:13px;box-shadow:0 12px 36px #13223a1c}

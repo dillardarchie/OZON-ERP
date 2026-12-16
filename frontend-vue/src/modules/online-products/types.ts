@@ -245,6 +245,14 @@ export interface BatchProgressItem {
   attributeCompletion?: unknown
   media?: unknown
   scoreGroups?: unknown
+  /** 富内容草稿相关的待确认/草稿编号字段（后端可能平铺，也可能在 media.richContent）。 */
+  draftId?: number | string
+  draft_id?: number | string
+  draft?: unknown
+  draftVersion?: number
+  contentHash?: string
+  requiresExplicitOverwrite?: boolean
+  pendingReview?: boolean
   attributes?: unknown
   platformRating?: { value?: number; status?: string; message?: string } | null
 }
@@ -261,6 +269,8 @@ export interface BatchProgress {
   partial?: number
   cancelled?: number
   pending_submission?: number
+  /** 富内容草稿待人工确认数量（不计入完成百分比）。 */
+  pending_review?: number
   previouslyOptimized?: number
   percent?: number
   createdAt?: string
