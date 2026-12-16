@@ -12,6 +12,7 @@
 import { http } from '@/shared/api/http'
 
 import type {
+  BatchItemAction,
   BatchOptimizeFlags,
   BatchProgress,
   GapActionType,
@@ -21,6 +22,11 @@ import type {
   ScorePlanResponse,
   ScoreResponse,
 } from '../types'
+
+/** 后端单次评分/计划/复评上限（scoring/router.py MAX_SCORING_ITEMS=500）。 */
+export const SCORE_REQUEST_CHUNK_SIZE = 500
+/** 前端批量建组块大小（≤200/组，与既有批次编排一致）。 */
+export const BATCH_GROUP_CHUNK_SIZE = 200
 
 export interface ScoreRequest {
   ids?: number[]
@@ -62,10 +68,39 @@ export async function fetchPlan(payload: PlanRequest): Promise<ScorePlanResponse
   return data
 }
 
-/** 执行后复评：返回 before / after / delta。 */
+function chunkList<T>(list: T[], size: number): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size))
+  return out
+}
+
+/**
+ * 执行后复评：返回 before / after / delta。
+ * 后端单次最多 500 条，这里自动分块；任一块失败不吞掉其余结果，错误按块写入 errors 供界面逐条展示。
+ */
 export async function recheckScores(ids: number[]): Promise<RecheckResponse> {
-  const { data } = await http.post<RecheckResponse>('/api/content-optimizer/recheck', { ids })
-  return data
+  const unique = [...new Set(ids.filter((id) => Number.isFinite(id) && id > 0))]
+  if (!unique.length) return { items: [], errors: [] }
+  const chunks = chunkList(unique, SCORE_REQUEST_CHUNK_SIZE)
+  const items: RecheckResponse['items'] = []
+  const errors: string[] = []
+  for (let index = 0; index < chunks.length; index += 1) {
+    const chunk = chunks[index]
+    try {
+      const { data } = await http.post<RecheckResponse>('/api/content-optimizer/recheck', { ids: chunk })
+      items.push(...(data.items ?? []))
+      if (Array.isArray(data.errors)) {
+        for (const err of data.errors) {
+          const message = typeof err === 'string' ? err : JSON.stringify(err)
+          errors.push(chunks.length > 1 ? `第 ${index + 1}/${chunks.length} 批：${message}` : message)
+        }
+      }
+    } catch (error) {
+      const message = (error as Error).message || '复评请求失败'
+      errors.push(chunks.length > 1 ? `第 ${index + 1}/${chunks.length} 批复评失败：${message}` : message)
+    }
+  }
+  return { items, errors }
 }
 
 /**
@@ -100,23 +135,33 @@ export interface BatchStartResponse {
   total: number
 }
 
+export interface PreflightResponse {
+  ready: boolean
+  checks: PreflightCheck[]
+  /** 后端实际解析到的商品 ID；调用方须与冻结快照集合完全一致。 */
+  resolvedIds?: number[]
+  capabilities?: Record<string, unknown>
+}
+
+/** 统一批量载荷：三条路径（弹窗手勾 / 提拉计划 / 自动按缺口）共用同一形态。 */
+export interface BatchPayload {
+  ids: number[]
+  flags: BatchOptimizeFlags
+  /** 逐件动作（可选）：每项只带自己的动作 flags，绝不把多商品动作取并集。 */
+  items?: BatchItemAction[]
+}
+
 /** 启动前检查（不消耗 AI）。 */
-export async function preflightBatch(payload: { ids: number[]; flags: BatchOptimizeFlags }) {
-  const { data } = await http.post<{ ready: boolean; checks: PreflightCheck[] }>(
+export async function preflightBatch(payload: BatchPayload): Promise<PreflightResponse> {
+  const { data } = await http.post<PreflightResponse>(
     '/api/content-optimizer/preflight',
     payload,
   )
   return data
 }
 
-/** 统一批量载荷：三条路径（弹窗手勾 / 提拉计划 / 一键优化）共用同一形态。 */
-export interface BatchPayload {
-  ids: number[]
-  flags: BatchOptimizeFlags
-}
-
 /** 启动批量优化（后台编排，进度用 groupId 轮询）。 */
-export async function startBatch(payload: BatchPayload) {
+export async function startBatch(payload: BatchPayload): Promise<BatchStartResponse> {
   const { data } = await http.post<BatchStartResponse>('/api/content-optimizer/batch', payload)
   return data
 }
@@ -155,6 +200,7 @@ export interface AutoOptimizeItem {
   plannedGain: number
   actions: string[]
   blocked: { code: string; reason: string }[]
+  note?: string
 }
 
 export interface AutoOptimizeResponse {
@@ -166,6 +212,9 @@ export interface AutoOptimizeResponse {
   items: AutoOptimizeItem[]
   reason?: string
   recheck?: { endpoint: string; ids: number[] }
+  /** 后端完成就绪检查时回传（dryRun 预览放行真实提交的前提）。 */
+  ready?: boolean
+  checks?: PreflightCheck[]
 }
 
 export interface AutoOptimizeRequest {

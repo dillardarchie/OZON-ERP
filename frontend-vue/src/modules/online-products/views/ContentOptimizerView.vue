@@ -13,9 +13,9 @@
     官方评级由 Ozon 计算，本地缓存时间仅作同步提示。
 -->
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { History, RefreshCw, Sparkles, Wand2 } from 'lucide-vue-next'
+import { History, ListChecks, RefreshCw, Sparkles, Wand2 } from 'lucide-vue-next'
 
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
@@ -24,19 +24,26 @@ import GapActionList from '../components/GapActionList.vue'
 import BatchOptimizeDialog from '../components/BatchOptimizeDialog.vue'
 import ScoreModuleCard from '../components/ScoreModuleCard.vue'
 import ScorePlanDrawer from '../components/ScorePlanDrawer.vue'
-import { fetchScore, fetchScores, recheckScores, syncContentScores } from '../api/contentOptimizer'
-import {
-  autoOptimize,
-} from '../api/contentOptimizer'
+import { ACTION_TO_FLAGS, autoOptimize, fetchScore, fetchScores, recheckScores, syncContentScores, type AutoOptimizeItem } from '../api/contentOptimizer'
 import {
   chunkIds,
+  consumeSelectionHandoff,
   parseIdsParam,
   readSelectionHandoff,
   useScoreOptimizeFlow,
-  writeActiveTask,
 } from '../composables/useScoreOptimizeFlow'
+import {
+  buildScopeSnapshot,
+  getTask,
+  isActiveTaskStatus,
+  listTasks,
+  loadTaskRegistry,
+  removeTask,
+} from '../composables/scoreTaskStore'
 import type {
   ImproveAttribute,
+  OptimizeScopeItem,
+  OptimizeScopeSnapshot,
   RecheckResponse,
   ScoreGap,
   ScoreItem,
@@ -101,19 +108,42 @@ const rows = ref<ScoreRow[]>([])
 const summary = ref<ScoreSummary>(emptySummary())
 const selection = ref<number[]>([])
 const autoRunning = ref(false)
-const autoDone = ref(0)
-const autoGroupId = ref('')
-const autoTotal = ref(0)
+const autoSubmitting = ref(false)
+const autoPreviewVisible = ref(false)
+const autoPreview = ref<AutoPreviewState | null>(null)
+const chunkErrors = ref<string[]>([])
+const scoreTableRef = ref<{ toggleRowSelection?: (row: ScoreRow, selected: boolean) => void } | null>(null)
+let syncingSelection = false
 const focusId = ref<number | null>(null)
 const planVisible = ref(false)
 const planIds = ref<number[]>([])
 const optimizeVisible = ref(false)
+const dialogSnapshot = ref<OptimizeScopeSnapshot | null>(null)
+const dialogSession = ref<{
+  key: string
+  ids: number[]
+  items: OptimizeScopeItem[]
+  retry: boolean
+  source: string
+  taskId?: string
+} | null>(null)
+const taskPanelOpen = ref(false)
 const historyActive = ref<string[]>([])
 const historyLoading = ref(false)
 const historyRows = ref<HistoryRow[]>([])
 const route = useRoute()
 const incomingIds = ref<number[]>([])
 const flow = useScoreOptimizeFlow()
+
+interface AutoPreviewState {
+  ids: number[]
+  items: AutoOptimizeItem[]
+  expectedGain: number
+  total: number
+  reason?: string
+  ready: boolean
+  errors: string[]
+}
 // 用 'all' 作哨兵而不是 ''：Element Plus 把空字符串当成「未选择」，会退回显示 placeholder「请选择」，
 // 和真正想表达的全量视图语义对不上。
 type LevelFilter = 'all' | ScoreLevel
@@ -217,20 +247,6 @@ function normalizeItem(raw: ScoreItem): ScoreRow {
   }
 }
 
-function normalizeSummary(raw: ScoreSummary, list: ScoreRow[]): ScoreSummary {
-  if (!raw) return recomputeSummary(list)
-  return {
-    count: num(raw.count, list.length),
-    avgScore: Math.round(num(raw.avgScore) * 10) / 10,
-    gradeDist: {
-      low: num(raw.gradeDist?.low),
-      basic: num(raw.gradeDist?.basic),
-      high: num(raw.gradeDist?.high),
-    },
-    totalGain: Math.round(num(raw.totalGain) * 10) / 10,
-  }
-}
-
 function recomputeSummary(list: ScoreRow[]): ScoreSummary {
   const gradeDist: Record<ScoreLevel, number> = { low: 0, basic: 0, high: 0 }
   let rated = 0
@@ -266,18 +282,38 @@ function describeScoreError(message: string): string {
 
 async function runScore(ids: number[], refresh = false): Promise<boolean> {
   scoring.value = true
+  chunkErrors.value = []
   try {
-    // 分批评分（≤200/批）：全量 688 条时分页循环在 loadAll 完成，这里只负责 ids 分批拉评分。
-    const chunks = chunkIds(ids)
+    const unique = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))]
+    const chunks = chunkIds(unique)
     const merged: ScoreRow[] = []
-    let lastSummary: ScoreSummary | null = null
-    for (const chunk of chunks) {
-      const result = await fetchScores({ ids: chunk, refresh })
-      merged.push(...(result.items ?? []).map(normalizeItem))
-      if (result.summary) lastSummary = result.summary
+    const errors: string[] = []
+    for (let index = 0; index < chunks.length; index += 1) {
+      try {
+        const result = await fetchScores({ ids: chunks[index], refresh })
+        merged.push(...(result.items ?? []).map(normalizeItem))
+      } catch (e) {
+        const reason = describeScoreError((e as Error).message)
+        errors.push(chunks.length > 1 ? `第 ${index + 1}/${chunks.length} 批评分失败：${reason}` : reason)
+      }
+    }
+    if (!merged.length && errors.length) {
+      const reason = errors.join('；')
+      error.value = reason
+      chunkErrors.value = errors
+      toast('评分计算失败：' + reason, 'error')
+      return false
     }
     rows.value = merged
-    summary.value = normalizeSummary(lastSummary as ScoreSummary, rows.value)
+    // 全量汇总：按所有分块合并后的行重算，688 件 = 4 块时 count 仍为 688（不再只取 lastSummary）。
+    summary.value = recomputeSummary(merged)
+    chunkErrors.value = errors
+    if (errors.length) {
+      error.value = `部分批次的评分失败（已展示其余商品）：${errors.join('；')}`
+      toast(error.value, 'warning')
+    } else {
+      error.value = ''
+    }
     if (!focusId.value || !rows.value.some((row) => row.id === focusId.value)) {
       focusId.value = topRow.value?.id ?? null
     }
@@ -341,104 +377,220 @@ async function batchScore() {
   if (ok) toast('评分已重新计算', 'success')
 }
 
+async function syncTableSelection() {
+  await nextTick()
+  const table = scoreTableRef.value
+  if (!table || typeof table.toggleRowSelection !== 'function') return
+  syncingSelection = true
+  try {
+    const wanted = new Set(selection.value)
+    for (const row of viewRows.value) {
+      table.toggleRowSelection(row, wanted.has(row.id))
+    }
+  } finally {
+    await nextTick()
+    syncingSelection = false
+  }
+}
+
 /**
- * 跳转带入初始化（v2 M2）：解析 ?ids=（≤100 走 query）或 sessionStorage handoff（>100）。
- * 任一来源命中 → 设置 selection → 仅对 ids 执行 runScore，不 loadAll 全量；
- * 无效/已删 id toast 并剔除；query 保留，handoff 消费后清除。
+ * 跳转带入初始化：
+ * - handoff（统一 createdAt/expiresAt，30min TTL）存在且有效时优先以完整 handoff 为准，不再被 query 前 100 条截断；
+ * - 校验成功并消费后才清理 handoff；过期/损坏/存储不可用明确提示重选；
+ * - 旧 ?ids= 继续兼容；请求过 ID 但全部失效时禁止回落全选，提示重选。
  */
 async function initFromRoute(): Promise<boolean> {
   const parsed = parseIdsParam(route.query.ids)
-  const handoff = parsed.ids.length ? null : readSelectionHandoff(true)
-  const requested = parsed.ids.length ? parsed.ids : handoff?.ids ?? []
-  incomingIds.value = requested
-  if (parsed.invalidCount) {
-    toast(`已剔除 ${parsed.invalidCount} 个无效商品 id`, 'warning')
+  const handoff = readSelectionHandoff()
+  let requested: number[] = []
+  let usingHandoff = false
+  if (handoff.status === 'ok' && handoff.ids?.length) {
+    requested = handoff.ids
+    usingHandoff = true
+  } else if (handoff.status === 'expired' || handoff.status === 'corrupt' || handoff.status === 'storage_error') {
+    toast(handoff.error || '带入的选择已失效，请返回列表重新选择商品', 'warning')
+    incomingIds.value = []
+    selection.value = []
+    await syncTableSelection()
+    return false
+  } else if (parsed.ids.length) {
+    requested = parsed.ids
+    if (parsed.invalidCount) toast(`已剔除 ${parsed.invalidCount} 个无效商品 id`, 'warning')
   }
   if (!requested.length) return false
+  incomingIds.value = requested
   const ok = await runScore(requested, false)
   if (!ok) return true
+  if (usingHandoff) consumeSelectionHandoff()
   const found = new Set(rows.value.map((row) => row.id))
   const missing = requested.filter((id) => !found.has(id))
-  if (missing.length) {
-    incomingIds.value = requested.filter((id) => found.has(id))
-    toast(`已剔除 ${missing.length} 个不存在的商品`, 'warning')
+  const validIds = requested.filter((id) => found.has(id))
+  if (missing.length) toast(`已剔除 ${missing.length} 个不存在的商品`, 'warning')
+  incomingIds.value = validIds
+  if (!validIds.length) {
+    // 请求过 ID 但全部失效：禁止回落全选当前全部已载入行。
+    selection.value = []
+    toast('带入的商品均已失效，请重新选择商品', 'warning')
+    await syncTableSelection()
+    return true
   }
-  selection.value = incomingIds.value.length ? [...incomingIds.value] : currentIds()
-  if (incomingIds.value.length && topRow.value) focusId.value = topRow.value.id
+  selection.value = validIds
+  if (topRow.value) focusId.value = topRow.value.id
+  await syncTableSelection()
   return true
 }
 
-async function refreshPartial(ids: number[]) {  if (!ids.length) return
+async function refreshPartial(ids: number[]) {
+  const unique = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))]
+  if (!unique.length) return
   try {
-    const result = await fetchScores({ ids })
-    const next = new Map((result.items ?? []).map((item) => [item.id, normalizeItem(item)]))
+    const chunks = chunkIds(unique)
+    const next = new Map<number, ScoreRow>()
+    const errors: string[] = []
+    for (let index = 0; index < chunks.length; index += 1) {
+      try {
+        const result = await fetchScores({ ids: chunks[index] })
+        for (const item of result.items ?? []) next.set(item.id, normalizeItem(item))
+      } catch (e) {
+        const message = (e as Error)?.message || '刷新失败'
+        errors.push(chunks.length > 1 ? `第 ${index + 1}/${chunks.length} 批刷新失败：${message}` : message)
+      }
+    }
     rows.value = rows.value.map((row) => next.get(row.id) ?? row)
     summary.value = recomputeSummary(rows.value)
+    if (errors.length) {
+      const message = '复评后刷新部分失败：' + errors.join('；')
+      error.value = message
+      toast(message, 'error')
+    }
   } catch (e) {
-    toast('复评后刷新失败：' + (e as Error).message, 'error')
+    const message = '复评后刷新失败：' + ((e as Error)?.message || String(e))
+    error.value = message
+    toast(message, 'error')
   }
 }
 
-/* ── 评分优化（自动按缺口）：走 auto-optimize 兼容别名启动，进度统一走 useScoreOptimizeFlow ── */
+/* ── 自动按缺口：先 dryRun 预览逐件动作/阻塞/影响；真实执行以后端就绪检查通过为前提 ── */
 async function runAutoOptimize() {
   if (autoRunning.value) return
-  const ids = selection.value.length ? selection.value : viewRows.value.map((row) => row.id)
+  const ids = selection.value.length ? [...selection.value] : viewRows.value.map((row) => row.id)
   if (!ids.length) {
     toast('请先勾选商品', 'info')
     return
   }
   autoRunning.value = true
-  autoDone.value = 0
-  autoTotal.value = ids.length
   try {
-    // >200 分批串行建组（v2 M7）：逐批 auto-optimize，收集 groupId 后统一轮询。
     const chunks = chunkIds(ids)
-    const groupIds: string[] = []
-    let total = 0
+    const allItems: AutoOptimizeItem[] = []
+    const errors: string[] = []
+    const reasons: string[] = []
     let expectedGain = 0
-    for (const chunk of chunks) {
-      const res = await autoOptimize({ ids: chunk })
-      if (!res.started) {
-        toast(res.reason || '没有可自动执行的缺口', 'warning')
-        continue
+    let total = 0
+    let sawReadyField = false
+    let allReady = true
+    for (let index = 0; index < chunks.length; index += 1) {
+      try {
+        const res = await autoOptimize({ ids: chunks[index], dryRun: true })
+        allItems.push(...(res.items ?? []))
+        expectedGain += num(res.expectedGain)
+        total += num(res.total, chunks[index].length)
+        if (res.reason) reasons.push(res.reason)
+        if (typeof res.ready === 'boolean') {
+          sawReadyField = true
+          if (!res.ready) allReady = false
+        } else {
+          sawReadyField = false
+        }
+      } catch (e) {
+        const message = (e as Error)?.message || '预览失败'
+        errors.push(chunks.length > 1 ? `第 ${index + 1}/${chunks.length} 批预览失败：${message}` : message)
+        sawReadyField = false
       }
-      if (res.groupId) groupIds.push(res.groupId)
-      total += num(res.total)
-      expectedGain += num(res.expectedGain)
     }
-    if (!groupIds.length) {
-      toast('没有可自动执行的缺口', 'warning')
-      return
+    autoPreview.value = {
+      ids,
+      items: allItems,
+      expectedGain: Math.round(expectedGain * 10) / 10,
+      total: total || ids.length,
+      reason: reasons.join('；'),
+      ready: sawReadyField && allReady && errors.length === 0,
+      errors,
     }
-    autoGroupId.value = groupIds[0]
-    autoTotal.value = total || ids.length
-    toast(`已启动评分优化：${autoTotal.value} 个商品，预计提分 +${expectedGain.toFixed(1)}`, 'success')
-    // 统一轮询：写入活跃任务键（与弹窗/抽屉同一进度源），再交给 flow 轮询
-    writeActiveTask({ groupIds, total: autoTotal.value, startedAt: new Date().toISOString() })
-    flow.activeGroupIds.value = groupIds
-    flow.started.value = true
-    // 用单个 group 轮询进度计数（flow.pollOnce 已支持多组）
-    await flow.pollOnce()
-    // 等待终态：轮询到全部结束或超时兜底（flow 内部已有续接/退避，这里等其终态）
-    const deadline = Date.now() + 30 * 60 * 1000
-    while (flow.isRunning.value && Date.now() < deadline) {
-      autoDone.value = flow.doneCount.value
-      autoTotal.value = flow.aggregateTotal.value || autoTotal.value
-      await new Promise((resolve) => setTimeout(resolve, 1500))
-      await flow.pollOnce()
-    }
-    await recheckScores(ids).catch(() => undefined)
-    await refreshPartial(ids)
-    toast('已提交 Ozon，评分已复测', 'success')
+    autoPreviewVisible.value = true
+    if (errors.length) toast('自动按缺口预览部分失败：' + errors[0], 'error')
   } catch (e) {
-    toast('评分优化失败：' + (e as Error).message, 'error')
+    toast('自动按缺口预览失败：' + ((e as Error)?.message || String(e)), 'error')
   } finally {
     autoRunning.value = false
-    autoGroupId.value = ''
   }
 }
 
-/* ── 未评级：同步官方评分（recheck + 单商品重取） ───────────────── */
+function scopeItemFromRow(row: ScoreRow): OptimizeScopeItem {
+  const extended = row as ScoreRow & { storeId?: string | number; store?: string }
+  return {
+    id: row.id,
+    storeId: extended.storeId,
+    store: extended.store,
+    offerId: row.offerId,
+    sku: row.sku,
+    title: row.title,
+    image: row.image,
+  }
+}
+
+function buildAutoActionItems(items: AutoOptimizeItem[]) {
+  const out: { id: number; flags: Record<string, boolean> }[] = []
+  for (const item of items) {
+    const flags: Record<string, boolean> = {}
+    for (const action of item.actions ?? []) {
+      const mapped = ACTION_TO_FLAGS[action as keyof typeof ACTION_TO_FLAGS]
+      if (!mapped) continue
+      for (const [key, value] of Object.entries(mapped)) {
+        if (value === true) flags[key] = true
+      }
+    }
+    if (Object.keys(flags).length) out.push({ id: item.id, flags })
+  }
+  return out
+}
+
+async function executeAutoPreview() {
+  const preview = autoPreview.value
+  if (!preview || autoSubmitting.value) return
+  if (preview.ready !== true) {
+    toast('后端逐件就绪检查尚未通过或未返回 ready，当前仅保留预览，真实执行暂未开放', 'warning')
+    return
+  }
+  const actions = buildAutoActionItems(preview.items)
+  if (!actions.length) {
+    toast('预览中没有可执行的逐件动作', 'info')
+    return
+  }
+  const ids = actions.map((item) => item.id)
+  const scopeItems = rows.value.filter((row) => ids.includes(row.id)).map(scopeItemFromRow)
+  autoSubmitting.value = true
+  try {
+    const result = await flow.start(
+      { ids, flags: {}, items: actions.map((item) => ({ id: item.id, flags: item.flags })) },
+      {
+        source: 'auto',
+        scopeItems,
+        onFinish: (task) => { void refreshPartial(task.ids) },
+      },
+    )
+    if (result?.partialError) toast(result.partialError, 'warning')
+    if (result) {
+      autoPreviewVisible.value = false
+      taskPanelOpen.value = true
+      toast('已提交自动按缺口任务，可在任务列表查看进度', 'info')
+    }
+  } catch (e) {
+    toast('自动优化提交失败：' + ((e as Error)?.message || String(e)), 'error')
+  } finally {
+    autoSubmitting.value = false
+  }
+}
+
 async function syncOne(row: ScoreRow) {
   if (syncingRowId.value !== null) return
   syncingRowId.value = row.id
@@ -522,20 +674,80 @@ function openPlan(ids?: number[]) {
   planVisible.value = true
 }
 
-/** 在本页打开统一评分优化弹窗（已选集合）；未选时提示。 */
+/** 在本页打开统一评分优化弹窗：冻结当前选中范围为只读快照；未选时提示且不发请求。 */
 function openOptimizeDialog() {
   if (!selection.value.length) {
     toast('请先勾选商品', 'info')
     return
   }
+  const wanted = new Set(selection.value)
+  const items = rows.value.filter((row) => wanted.has(row.id)).map(scopeItemFromRow)
+  if (!items.length) {
+    toast('所选商品不在当前列表中，请重新选择', 'info')
+    return
+  }
+  dialogSnapshot.value = buildScopeSnapshot('center', items)
+  dialogSession.value = {
+    key: `new-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    ids: [...dialogSnapshot.value.ids],
+    items: dialogSnapshot.value.items.map((item) => ({ ...item })),
+    retry: false,
+    source: 'center',
+  }
   optimizeVisible.value = true
 }
 
-const optimizeItems = computed(() =>
-  rows.value
-    .filter((row) => selection.value.includes(row.id))
-    .map((row) => ({ id: row.id, sku: row.sku, title: row.title, image: row.image, offerId: row.offerId })),
-)
+const taskList = computed(() => {
+  loadTaskRegistry()
+  return listTasks()
+})
+const activeTaskCount = computed(() => taskList.value.filter((task) => isActiveTaskStatus(task.status)).length)
+const TASK_STATUS_LABELS: Record<string, string> = {
+  starting: '准备中',
+  running: '进行中',
+  partial_failed: '部分建组失败/进行中',
+  unknown: '结果未知/待核对',
+  finished: '已结束',
+  pending_confirmation: '待平台确认',
+  cancelled: '已取消',
+  failed: '启动失败',
+}
+function blockedReasonText(item: AutoOptimizeItem): string {
+  return (item.blocked ?? []).map((entry) => entry.reason).filter(Boolean).join('；')
+}
+
+function taskStatusLabel(status: string): string {
+  return TASK_STATUS_LABELS[status] || status
+}
+function viewTask(taskId: string) {
+  const target = getTask(taskId)
+  dialogSession.value = {
+    key: `view-${taskId}`,
+    ids: target?.ids ? [...target.ids] : [],
+    items: [],
+    retry: false,
+    source: target?.source || 'center',
+    taskId,
+  }
+  optimizeVisible.value = true
+  taskPanelOpen.value = false
+}
+function closeOptimize() {
+  optimizeVisible.value = false
+}
+function removeTaskRecord(taskId: string) {
+  const target = getTask(taskId)
+  if (target && isActiveTaskStatus(target.status)) {
+    toast('任务仍在进行中，请等待终态后再清理记录', 'warning')
+    return
+  }
+  removeTask(taskId)
+}
+function onOptimizeDialogFinished(taskId?: string) {
+  const target = taskId ? getTask(taskId) : null
+  const ids = target?.ids?.length ? target.ids : dialogSession.value?.ids ?? []
+  void refreshPartial(ids)
+}
 
 function onRowClick(row: ScoreRow) {
   focusId.value = row.id
@@ -609,6 +821,7 @@ function formatTime(value?: string): string {
 }
 
 function onSelectionChange(picked: ScoreRow[]) {
+  if (syncingSelection) return
   selection.value = picked.map((row) => row.id)
 }
 
@@ -651,7 +864,7 @@ watch(
   <div class="optimizer-page">
     <header class="page-head">
       <div class="head-text">
-        <h1>评分优化<span class="new-badge" aria-label="新">New</span></h1>
+        <h1>评分优化中心<span class="new-badge" aria-label="新">New</span></h1>
         <p>
           官方三模块口径：图片和视频 45 分 · 描述和富文本描述 25 分 · 其他属性 30 分。
           缺口按边际收益排序，执行后自动复评。官方评级由 Ozon 计算，公式预估分会标注「预估」。
@@ -677,31 +890,99 @@ watch(
           @click="runAutoOptimize()"
         >
           <Sparkles v-if="!autoRunning" :size="14" />
-          评分优化（自动按缺口）{{ selection.length ? `（${selection.length}）` : '' }}
+          自动按缺口（先预览）{{ selection.length ? `（${selection.length}）` : '' }}
         </el-button>
         <el-button
           :disabled="!selection.length"
           title="请先勾选商品"
           @click="openOptimizeDialog"
         >
-          评分优化（自选能力）
+          评分优化（自选能力）{{ selection.length ? `（${selection.length}）` : '' }}
+        </el-button>
+        <el-button @click="taskPanelOpen = !taskPanelOpen">
+          <ListChecks :size="14" />
+          进行中任务/查看进度（{{ activeTaskCount }}）
         </el-button>
       </div>
     </header>
     <p v-if="incomingIds.length" class="incoming-note" role="status">
-      已从在线商品页带入 {{ incomingIds.length }} 个商品，可在表格内勾选调整后开始优化。
+      已带入 {{ incomingIds.length }} 件商品（本页范围），已在表格中回显勾选；可按需调整后开始优化。
     </p>
 
     <el-alert
       v-if="autoRunning"
-      type="success"
+      type="info"
       :closable="false"
       show-icon
       class="page-alert"
-      :title="`正在生成并提交 Ozon：${autoDone}/${autoTotal}`"
+      title="正在按缺口做 dryRun 预览（不写入 Ozon）…"
     />
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon class="page-alert" />
+    <el-alert
+      v-for="(chunkError, idx) in chunkErrors"
+      :key="`score-err-${idx}`"
+      :title="chunkError"
+      type="warning"
+      :closable="false"
+      show-icon
+      class="page-alert"
+    />
+
+    <section v-if="autoPreviewVisible && autoPreview" class="auto-preview">
+      <header class="block-head">
+        <h3>自动按缺口预览（dryRun）· {{ autoPreview.total }} 件 · 预计 +{{ formatPoints(autoPreview.expectedGain) }}</h3>
+        <span class="block-sub">仅预览，不写入 Ozon；逐件展示将执行动作、阻塞与影响</span>
+      </header>
+      <p v-if="autoPreview.errors.length" class="preview-error" role="alert">
+        部分批次预览失败：{{ autoPreview.errors.join('；') }}
+      </p>
+      <p v-if="autoPreview.reason" class="preview-note">{{ autoPreview.reason }}</p>
+      <ul class="preview-list">
+        <li v-for="item in autoPreview.items" :key="item.id">
+          <span class="preview-offer">{{ item.offerId || item.sku || `#${item.id}` }}</span>
+          <span class="preview-title" :title="item.title">{{ item.title || '—' }}</span>
+          <span class="preview-actions">
+            动作：{{ item.actions?.length ? item.actions.join('、') : '无可自动执行动作' }}
+            <template v-if="item.blocked?.length"> · 阻塞：{{ blockedReasonText(item) }}</template>
+          </span>
+          <span class="preview-gain">+{{ formatPoints(item.plannedGain) }}</span>
+        </li>
+        <li v-if="!autoPreview.items.length" class="preview-empty">没有可自动执行的缺口</li>
+      </ul>
+      <div class="preview-foot">
+        <span class="preview-run-hint">
+          <template v-if="autoPreview.ready">后端逐件就绪检查通过，确认后可提交 Ozon。</template>
+          <template v-else>真实执行需以后端逐件就绪检查通过（ready=true）为前提；当前仅保留预览，真实提交已禁用。</template>
+        </span>
+        <el-button size="small" @click="autoPreviewVisible = false">关闭预览</el-button>
+        <el-button
+          size="small"
+          type="primary"
+          :loading="autoSubmitting"
+          :disabled="autoPreview.ready !== true"
+          @click="executeAutoPreview"
+        >
+          确认并提交 Ozon（{{ autoPreview.items.length }}）
+        </el-button>
+      </div>
+    </section>
+
+    <section v-if="taskPanelOpen" class="task-panel">
+      <header class="block-head">
+        <h3>任务记录（按 taskId 分开保存，新建/重试/查看进度互不覆盖）</h3>
+        <el-button size="small" link @click="taskPanelOpen = false">收起</el-button>
+      </header>
+      <div v-if="!taskList.length" class="task-empty">暂无任务记录</div>
+      <div v-for="task in taskList" :key="task.taskId" class="task-row">
+        <span class="task-id">{{ task.taskId }}</span>
+        <span>{{ task.ids.length }} 件</span>
+        <span class="task-status">{{ taskStatusLabel(task.status) }}</span>
+        <span v-if="task.error" class="task-error" :title="task.error">{{ task.error }}</span>
+        <el-button size="small" @click="viewTask(task.taskId)">查看进度</el-button>
+        <el-button size="small" link type="danger" @click="removeTaskRecord(task.taskId)">清理记录</el-button>
+      </div>
+    </section>
 
     <!-- ① 总分卡：大号分数 + 等级徽章 + 圆环 + 三模块条 -->
     <section v-if="focus" class="hero">
@@ -861,9 +1142,9 @@ watch(
           <span class="toolbar-count">共 {{ viewRows.length }} 个商品</span>
         </div>
         <div class="toolbar-right">
-          <span v-if="selectedCount" class="toolbar-selected">已选 {{ selectedCount }}</span>
+          <span v-if="selectedCount" class="toolbar-selected">本页已选 {{ selectedCount }} 件</span>
           <el-button size="small" :disabled="!selection.length" title="请先勾选商品" @click="openOptimizeDialog">
-            评分优化
+            评分优化（{{ selection.length }}）
           </el-button>
           <el-button size="small" type="primary" :disabled="!viewRows.length" @click="openPlan()">
             生成优化计划
@@ -872,6 +1153,7 @@ watch(
       </div>
 
       <el-table
+        ref="scoreTableRef"
         v-loading="loading || scoring"
         :data="viewRows"
         row-key="id"
@@ -1009,11 +1291,16 @@ watch(
     />
 
     <BatchOptimizeDialog
-      v-if="optimizeVisible"
-      :ids="selection"
-      :items="optimizeItems"
-      @close="optimizeVisible = false"
-      @finished="refreshPartial(selection)"
+      v-if="dialogSession"
+      v-show="optimizeVisible"
+      :key="dialogSession.key"
+      :ids="dialogSession.ids"
+      :items="dialogSession.items"
+      :retry="dialogSession.retry"
+      :task-id="dialogSession.taskId"
+      :source="dialogSession.source"
+      @close="closeOptimize"
+      @finished="onOptimizeDialogFinished"
     />
   </div>
 </template>
@@ -1033,6 +1320,25 @@ watch(
 .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .page-alert { margin: 0; }
 .incoming-note { margin: 0; padding: 8px 12px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--bg-secondary); font-size: 12px; color: var(--text-secondary); }
+.auto-preview, .task-panel { padding: 12px 14px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-card); display: flex; flex-direction: column; gap: 8px; }
+.preview-list { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; border: 1px solid var(--border-color); border-radius: 8px; }
+.preview-list li { display: flex; gap: 10px; align-items: center; padding: 6px 10px; border-top: 1px solid var(--border-color-light); font-size: 12px; }
+.preview-list li:first-child { border-top: 0; }
+.preview-offer { flex: none; min-width: 90px; color: var(--el-color-primary); }
+.preview-title { flex: 1; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preview-actions { flex: 2; color: var(--text-secondary); }
+.preview-gain { flex: none; color: #67c23a; font-weight: 600; }
+.preview-empty { color: var(--text-tertiary); justify-content: center; }
+.preview-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.preview-run-hint { margin-right: auto; font-size: 12px; color: var(--text-tertiary); }
+.preview-note { margin: 0; font-size: 12px; color: var(--text-secondary); }
+.preview-error { margin: 0; font-size: 12px; color: #c42b2b; }
+.task-row { display: flex; align-items: center; gap: 10px; font-size: 12px; padding: 4px 0; border-top: 1px solid var(--border-color-light); }
+.task-row:first-of-type { border-top: 0; }
+.task-id { color: var(--text-tertiary); font-family: ui-monospace, monospace; }
+.task-status { font-weight: 600; color: var(--text-secondary); }
+.task-error { flex: 1; color: #c42b2b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-empty { font-size: 12px; color: var(--text-tertiary); }
 
 /* 总分卡 */
 .hero {

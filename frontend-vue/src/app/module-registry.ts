@@ -46,6 +46,7 @@ export const navigationGroups: Array<{
           { label: '上架记录', path: '/publish', icon: 'clipboard-list', order: 1 },
           { label: '定价计算器', path: '/pricing', icon: 'calculator', order: 2 },
           { label: '在线商品', path: '/online-products', icon: 'package', order: 3 },
+          { label: '评分优化中心', path: '/content-optimizer', icon: 'wand-2', order: 4 },
         ],
       },
     ],
