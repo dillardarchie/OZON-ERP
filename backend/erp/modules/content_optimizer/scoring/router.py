@@ -17,6 +17,18 @@ from . import contract, service as scoring_service, spec
 
 router = APIRouter(tags=["content-optimizer"])
 
+# 评分批量上限：score/plan/recheck/auto-optimize 同步计算，超限拒绝而非截断。
+# 批量执行（/batch）不走这里——它落库后后台线程串行跑，上限由 content_optimizer.router 的 MAX_BATCH_ITEMS 控制。
+MAX_SCORING_ITEMS = 500
+
+
+def _check_batch_size(ids: list[int], skus: list[str]) -> None:
+    if len(set(ids)) + len(set(skus)) > MAX_SCORING_ITEMS:
+        raise HTTPException(
+            400,
+            f"单次最多评分 {MAX_SCORING_ITEMS} 条，请分批提交（旧 ids 形态与上限见 MAX_BATCH_ITEMS）。",
+        )
+
 
 class ScoreBody(BaseModel):
     ids: list[int] = Field(default_factory=list)
@@ -65,6 +77,7 @@ def score_batch(body: ScoreBody, session: Session = Depends(get_session)) -> dic
     """批量评分：官方分组照抄，公式分与缺口并行给出。"""
     if not body.ids and not body.skus:
         raise HTTPException(400, "ids 与 skus 至少给一个。")
+    _check_batch_size(body.ids, body.skus)
     return scoring_service.score_batch(session, body.ids, body.skus, refresh=body.refresh)
 
 
@@ -119,6 +132,7 @@ def contract_score(body: ScoreBody, session: Session = Depends(get_session)) -> 
     """批量评分：前端 ``ScoreResponse``（items + summary）。"""
     if not body.ids and not body.skus:
         raise HTTPException(400, "ids 与 skus 至少给一个。")
+    _check_batch_size(body.ids, body.skus)
     result = scoring_service.score_batch(session, body.ids, body.skus, refresh=body.refresh)
     items = [contract.score_item(card) for card in result.get("items") or []]
     return {
@@ -142,6 +156,7 @@ def contract_plan(body: ContractPlanBody,
     if not body.ids:
         return {"items": [], "expectedGainTotal": 0.0,
                 "byModule": {key: 0.0 for key in spec.MODULE_KEYS}}
+    _check_batch_size(body.ids, [])
     result = scoring_service.plan_batch(session, body.ids, body.modules, body.maxActions)
     payload = contract.plan_response(result.get("items") or [])
     payload["errors"] = result.get("errors") or []
@@ -154,6 +169,7 @@ def contract_recheck(body: ContractRecheckBody,
     """批量复测：强制回拉官方，before 取客户端传入或服务端缓存总分。"""
     if not body.ids:
         return {"items": []}
+    _check_batch_size(body.ids, [])
     result = scoring_service.recheck_batch(session, body.ids, body.before)
     return {"items": result.get("items") or [], "errors": result.get("errors") or []}
 
@@ -171,6 +187,7 @@ def contract_auto_optimize(body: AutoOptimizeBody,
     """一键优化：评分 → 自动缺口 → 直接启动 AI 生成并提交 Ozon（无需人工勾选）。"""
     if not body.ids and not body.skus:
         raise HTTPException(400, "ids 与 skus 至少给一个。")
+    _check_batch_size(body.ids, body.skus)
     try:
         return scoring_service.auto_optimize(
             session, body.ids, body.skus, body.modules, dry_run=body.dryRun,

@@ -170,6 +170,8 @@ def score_item(session: Session, item: dict[str, Any], *, refresh: bool = False)
     card["evidence"] = _evidence(snapshot)
     card["checkedAt"] = snapshot.get("fetchedAt")
     card["cached"] = False
+    # 对外口径由 contract 负责；这里只补“缓存期”提示字段，不改双缓存结构。
+    card["cacheTtlSeconds"] = CACHE_TTL
     _cache_put(key, card)
     return card
 

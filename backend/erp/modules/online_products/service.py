@@ -53,6 +53,33 @@ BATCH_EDITABLE_FIELDS = {"group", "rating", "status", "note", "publisher"}
 
 STATUS_ORDER = ["onsale", "ready", "reviewing", "rejected", "offline", "archived"]
 
+# 列表排序白名单：前端参数名（sortBy）→ ORM 列。含任务约定的 total_stock /
+# content_rating 与方案 v2 的 stock / content_score 两种命名，全部指向同一列。
+SORT_COLUMNS = {
+    "stock": OnlineProduct.stock,
+    "total_stock": OnlineProduct.stock,
+    "total_fbs_stock": OnlineProduct.stock,
+    "content_score": OnlineProduct.content_score,
+    "content_rating": OnlineProduct.content_score,
+    "score": OnlineProduct.content_score,
+    "listed_at": OnlineProduct.created_at,
+    "created_at": OnlineProduct.created_at,
+    "time": OnlineProduct.time,
+    "updated_at": OnlineProduct.updated_at,
+}
+SORT_DIRECTIONS = {"asc", "desc"}
+
+# 概览口径：官方分低于该值且已有官方评级缓存（content_groups 非空）计为低分。
+LOW_SCORE_THRESHOLD = 60.0
+
+
+def _has_official_groups(groups: Any) -> bool:
+    """官方评级缓存是否真实存在：dict payload 含非空 groups，或非空 list。"""
+    if isinstance(groups, dict):
+        inner = groups.get("groups")
+        return isinstance(inner, list) and len(inner) > 0
+    return isinstance(groups, list) and len(groups) > 0
+
 
 class OnlineProductError(ValueError):
     """业务错误，router 层转为 HTTP 4xx。"""
@@ -236,15 +263,13 @@ def from_ozon_info(
 # ===== 查询 =====
 
 
-def find_all(
-    session: Session,
+def apply_filters(
+    stmt: Any,
     filters: dict[str, Any] | None = None,
-    page: int = 1,
-    page_size: int = 50,
     keyword: str = "",
-) -> tuple[list[dict[str, Any]], int]:
+) -> Any:
+    """统一筛选谓词：列表与状态计数共用同一份语义（除 status 外的口径可控）。"""
     filters = filters or {}
-    stmt = select(OnlineProduct)
     if filters.get("status"):
         stmt = stmt.where(OnlineProduct.status == filters["status"])
     if filters.get("group"):
@@ -254,7 +279,12 @@ def find_all(
     if filters.get("store"):
         stmt = stmt.where(OnlineProduct.store == filters["store"])
     if filters.get("storeId"):
-        stmt = stmt.where(OnlineProduct.store_id == int(filters["storeId"]))
+        try:
+            store_id = int(filters["storeId"])
+        except (TypeError, ValueError):
+            store_id = None
+        if store_id is not None:
+            stmt = stmt.where(OnlineProduct.store_id == store_id)
     if keyword:
         like = f"%{keyword}%"
         stmt = stmt.where(
@@ -264,10 +294,41 @@ def find_all(
             | (OnlineProduct.product_id.ilike(like))
             | (OnlineProduct.ozon_offer_id.ilike(like))
         )
+    return stmt
+
+
+def normalize_sort(sort_by: str | None, sort_dir: str | None) -> tuple[Any, str]:
+    """把前端 sortBy/sortDir 归一为 (列, 方向)；非法值由 router 层先 422，这里兜底默认。"""
+    column = SORT_COLUMNS.get(str(sort_by or "").strip().lower(), OnlineProduct.updated_at)
+    direction = str(sort_dir or "").strip().lower() or "desc"
+    if direction not in SORT_DIRECTIONS:
+        direction = "desc"
+    return column, direction
+
+
+def _order_clause(column: Any, direction: str) -> Any:
+    primary = column.asc() if direction == "asc" else column.desc()
+    if column is OnlineProduct.updated_at:
+        return [primary, OnlineProduct.id.desc()]
+    # 次级键保证分页稳定：同值时按 updated_at desc、id desc。
+    return [primary, OnlineProduct.updated_at.desc(), OnlineProduct.id.desc()]
+
+
+def find_all(
+    session: Session,
+    filters: dict[str, Any] | None = None,
+    page: int = 1,
+    page_size: int = 50,
+    keyword: str = "",
+    sort_by: str | None = None,
+    sort_dir: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    stmt = apply_filters(select(OnlineProduct), filters, keyword)
 
     total = int(session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    column, direction = normalize_sort(sort_by, sort_dir)
     rows = session.scalars(
-        stmt.order_by(OnlineProduct.updated_at.desc()).limit(page_size).offset((page - 1) * page_size)
+        stmt.order_by(*_order_clause(column, direction)).limit(page_size).offset((page - 1) * page_size)
     ).all()
     return [row_dict(row) for row in rows], total
 
@@ -297,14 +358,97 @@ def find_by_ozon_product_id(session: Session, ozon_product_id: str) -> OnlinePro
     )
 
 
-def get_stats(session: Session) -> dict[str, Any]:
-    rows = session.execute(
-        select(OnlineProduct.status, func.count()).group_by(OnlineProduct.status)
-    ).all()
+def _status_buckets(session: Session, filters: dict[str, Any] | None, keyword: str) -> tuple[dict[str, int], int]:
+    """按当前筛选（不含 status 桶本身）分组计数；未知状态原样保留在桶里并计入 total。"""
+    bucket_filters = {k: v for k, v in (filters or {}).items() if k != "status" and v not in (None, "")}
+    stmt = apply_filters(select(OnlineProduct.status, func.count()), bucket_filters, keyword)
+    rows = session.execute(stmt.group_by(OnlineProduct.status)).all()
     stats = {key: 0 for key in STATUS_ORDER}
     for status, cnt in rows:
-        stats[status] = cnt
-    return {"stats": stats, "total": sum(stats.values())}
+        key = str(status or "")
+        stats[key] = stats.get(key, 0) + int(cnt or 0)
+    return stats, sum(stats.values())
+
+
+def get_stats(session: Session) -> dict[str, Any]:
+    stats, total = _status_buckets(session, {}, "")
+    return {"stats": stats, "total": total}
+
+
+def get_count_by_filter(
+    session: Session,
+    *,
+    keyword: str = "",
+    group: str = "",
+    store: str = "",
+    store_id: str = "",
+    rating: str = "",
+) -> dict[str, Any]:
+    """状态页签计数：除 status 外的筛选全部生效（含 keyword），status 传了也不参与分桶。
+
+    响应：{"stats": {...六桶...}, "total": 全量筛选后总数, "filteredTotal": 同 total,
+    "appliedFilters": {...实际生效的筛选...}}。不传任何筛选时与 /stats 等价。
+    """
+    filters = {"group": group, "store": store, "storeId": store_id, "rating": rating}
+    filters = {k: v for k, v in filters.items() if v not in (None, "")}
+    stats, total = _status_buckets(session, filters, keyword)
+    applied = dict(filters)
+    if keyword:
+        applied["keyword"] = keyword
+    return {"stats": stats, "total": total, "filteredTotal": total, "appliedFilters": applied}
+
+
+def get_overview(session: Session) -> dict[str, Any]:
+    """轻量概览：口径按方案 v2 M8——
+
+    * onsale：status == 'onsale' 的行数；
+    * lowScore：官方 content_score < 60 且 content_groups 非空（有官方评级缓存才算）；
+    * pendingOptimize：当前有进行中批量任务组涉及的未完成商品数（pending/running 的
+      item 数，跨组去重到商品 id）；优化表不存在时为 0；
+    * addedThisMonth：created_at 落在本月的行数。
+    """
+    from datetime import datetime as _dt
+
+    onsale = int(session.scalar(
+        select(func.count()).select_from(OnlineProduct).where(OnlineProduct.status == "onsale")
+    ) or 0)
+    # lowScore 在 Python 侧判定“官方评级缓存真实存在”：content_groups 是含 groups
+    # 的 dict  payload（真实同步形态）或非空 list；空 {} / [] / None 都是未评级缓存占位。
+    low_score_rows = session.execute(
+        select(OnlineProduct.content_groups).where(
+            OnlineProduct.content_score.is_not(None),
+            OnlineProduct.content_score < LOW_SCORE_THRESHOLD,
+        )
+    ).scalars().all()
+    low = sum(1 for groups in low_score_rows if _has_official_groups(groups))
+    now = _dt.now()
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    added = int(session.scalar(
+        select(func.count()).select_from(OnlineProduct).where(OnlineProduct.created_at >= month_start)
+    ) or 0)
+
+    pending = 0
+    try:
+        from ...modules.content_optimizer.models import (
+            ContentOptimizeGroup as _Group,
+            ContentOptimizeItem as _Item,
+        )
+
+        pending = int(session.scalar(select(func.count(func.distinct(_Item.product_id))).join(
+            _Group, _Group.id == _Item.group_id
+        ).where(
+            _Item.status.in_(("pending", "running")),
+            _Group.status.in_(("pending", "running", "cancelling")),
+        )) or 0)
+    except Exception:  # 优化表未迁移时概览仍可用
+        pending = 0
+    return {
+        "onsale": onsale,
+        "lowScore": low,
+        "lowScoreThreshold": LOW_SCORE_THRESHOLD,
+        "pendingOptimize": pending,
+        "addedThisMonth": added,
+    }
 
 
 def count(session: Session) -> int:

@@ -83,6 +83,10 @@ def list_online_products(
     store: str = "",
     storeId: str = "",
     keyword: str = "",
+    # 排序白名单（方案 v2 M8）：stock/content_score/listed_at(+别名)，非法值 422；
+    # 不传时仍按 updated_at desc，向后兼容。
+    sortBy: str = Query(default="", pattern=r"^(stock|total_stock|total_fbs_stock|content_score|content_rating|score|listed_at|created_at|time|updated_at)?$"),
+    sortDir: str = Query(default="", pattern=r"^(asc|desc)?$"),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     items, total = service.find_all(
@@ -91,6 +95,8 @@ def list_online_products(
         page=page,
         page_size=pageSize,
         keyword=keyword,
+        sort_by=sortBy or None,
+        sort_dir=sortDir or None,
     )
     optimization = list_statuses(session, items)
     for item in items:
@@ -101,6 +107,27 @@ def list_online_products(
 @router.get("/stats", summary="在线商品状态统计")
 def stats(session: Session = Depends(get_session)) -> dict[str, Any]:
     return service.get_stats(session)
+
+
+@router.get("/count-by-filter", summary="按当前筛选的状态页签计数")
+def count_by_filter(
+    keyword: str = "",
+    group: str = "",
+    store: str = "",
+    storeId: str = "",
+    rating: str = "",
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """页签徽标计数：除 status 外筛选全生效（含 keyword）。不传筛选时与 /stats 等价。"""
+    return service.get_count_by_filter(
+        session, keyword=keyword, group=group, store=store, store_id=storeId, rating=rating,
+    )
+
+
+@router.get("/overview", summary="在线商品概览统计")
+def overview(session: Session = Depends(get_session)) -> dict[str, Any]:
+    """{onsale, lowScore, lowScoreThreshold, pendingOptimize, addedThisMonth}（见 service.get_overview）。"""
+    return service.get_overview(session)
 
 
 def _attribute_edit_http_error(exc: attribute_edits.AttributeEditError | OzonAPIError) -> HTTPException:
