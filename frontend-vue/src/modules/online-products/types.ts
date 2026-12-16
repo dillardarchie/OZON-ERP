@@ -107,16 +107,27 @@ export interface ScoreItem {
   title: string
   image: string
   score: {
-    /** 总分（三模块之和，0.1 精度）。 */
-    total: number
+    /** 官方总分（未评级为 null；旧后端可能回落公式分，前端 normalize 后统一为官方分或 null）。 */
+    total: number | null
+    /** 官方等级徽章（未评级时为后端兜底档，界面以 ready/source 判定未评级）。 */
     grade: ScoreGrade
     /** 官方评级是否已取到；false 时界面必须显示"未评级"。 */
     ready: boolean
-    /** official=已同步官方评级；unrated=尚未评级。 */
-    source: 'official' | 'unrated'
+    /** official=已同步官方评级；unrated=尚未评级；estimated=仅公式预估（新后端 source 口径，旧后端无此值）。 */
+    source: 'official' | 'unrated' | 'estimated'
     syncedAt: string
-    /** 公式预估总分（本地规则推算，未评级时后端可能回落到此值，界面须标注「预估」，不得冒充官方分）。 */
+    /** 官方分（与 total 同值，未评级为 null；新后端下发，旧后端无此字段）。 */
+    officialTotal?: number | null
+    /** 公式预估总分（本地规则推算；有官方分时同样下发供对比，界面须标注「预估」）。 */
+    estimatedTotal?: number | null
+    /** 公式预估总分（estimatedTotal 的别名，兼容旧后端/旧代码）。 */
     formulaTotal?: number | null
+    /** 是否为公式预估（未评级时 true，官方分时 false）。 */
+    isEstimated?: boolean
+    /** 本次评分检查时间（ISO 字符串，新后端下发）。 */
+    checkedAt?: string
+    /** 是否命中后端进程内评分卡缓存（300s）。 */
+    cached?: boolean
     /** 评分来源：official=官方分 / estimated=公式预估（未评级）/ unrated=无数据。WS2 展示层用此区分「官方分 vs 预估分」。 */
     scoreSource?: 'official' | 'estimated' | 'unrated'
   }

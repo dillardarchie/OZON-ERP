@@ -141,7 +141,20 @@ function placeholderModule(key: ScoreModuleKey): ScoreModule {
 }
 
 function unratedScore(): ScoreItem['score'] {
-  return { total: 0, grade: { level: 'low', label: '低', color: '#f56c6c' }, ready: false, source: 'unrated', syncedAt: '', formulaTotal: null, scoreSource: 'unrated' }
+  return {
+    total: null,
+    grade: { level: 'low', label: '低', color: '#f56c6c' },
+    ready: false,
+    source: 'unrated',
+    syncedAt: '',
+    officialTotal: null,
+    estimatedTotal: null,
+    formulaTotal: null,
+    isEstimated: true,
+    checkedAt: '',
+    cached: false,
+    scoreSource: 'unrated',
+  }
 }
 
 function normalizeItem(raw: ScoreItem): ScoreRow {
@@ -165,18 +178,38 @@ function normalizeItem(raw: ScoreItem): ScoreRow {
   })
   const score = raw.score ?? unratedScore()
   const kind = scoreDisplayKind(score)
-  const formulaTotal = score.formulaTotal != null ? num(score.formulaTotal) : kind === 'estimated' ? num(score.total) : null
-  const rated = kind === 'official' && score.ready !== false
+  // 新后端：官方分只走 total/officialTotal（未评级 null），公式分走 estimatedTotal/formulaTotal。
+  // 旧后端：未评级时 total 回落公式分且 ready=false，此时 officialTotal 缺失，需按 kind 区分避免冒充官方分。
+  const estimatedTotal =
+    score.estimatedTotal != null
+      ? num(score.estimatedTotal)
+      : score.formulaTotal != null
+        ? num(score.formulaTotal)
+        : kind === 'estimated'
+          ? num(score.total)
+          : null
+  const officialTotal =
+    score.officialTotal != null
+      ? num(score.officialTotal)
+      : kind === 'official'
+        ? num(score.total)
+        : null
+  const rated = kind === 'official' && score.ready !== false && officialTotal != null
   return {
     ...raw,
     score: {
-      total: num(score.total),
+      total: rated ? officialTotal : null,
       grade: score.grade ?? unratedScore().grade,
       ready: rated,
-      source: rated ? 'official' : 'unrated',
+      source: rated ? 'official' : kind === 'unrated' ? 'unrated' : 'estimated',
       syncedAt: score.syncedAt ?? '',
-      formulaTotal,
-      scoreSource: kind,
+      officialTotal,
+      estimatedTotal,
+      formulaTotal: estimatedTotal,
+      isEstimated: !rated,
+      checkedAt: score.checkedAt ?? '',
+      cached: score.cached === true,
+      scoreSource: rated ? 'official' : kind,
     },
     modules,
     gaps: raw.gaps ?? [],
