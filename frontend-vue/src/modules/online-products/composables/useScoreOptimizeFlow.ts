@@ -490,6 +490,8 @@ export function useScoreOptimizeFlow(): ScoreOptimizeFlow {
       const groupIds: string[] = []
       let partialError: string | undefined
       let unknown = false
+      let failureDetail: Record<string, unknown> = {}
+      const DETAIL_KEYS = ['checks', 'missingIds', 'missingSkus', 'extraIds', 'syncOnlyIds', 'groupId', 'groupIds'] as const
       for (let index = 0; index < chunks.length; index += 1) {
         const chunk = chunks[index]
         const chunkPayload = buildBatchChunkPayload(
@@ -517,6 +519,11 @@ export function useScoreOptimizeFlow(): ScoreOptimizeFlow {
             })
           } else {
             partialError = `第 ${index + 1}/${chunks.length} 组（${chunk.length} 件）创建失败：${message}`
+            const source = error as Error & Record<string, unknown>
+            failureDetail = {}
+            for (const key of DETAIL_KEYS) {
+              if (source?.[key] !== undefined) failureDetail[key] = source[key]
+            }
             updateTask(taskId, {
               status: groupIds.length ? 'partial_failed' : 'failed',
               incomplete: true,
@@ -534,7 +541,9 @@ export function useScoreOptimizeFlow(): ScoreOptimizeFlow {
         }
         removeTask(taskId)
         currentTaskId.value = null
-        throw new Error(partialError || '创建优化任务失败')
+        const failure = new Error(partialError || '创建优化任务失败') as Error & Record<string, unknown>
+        Object.assign(failure, failureDetail)
+        throw failure
       }
       // 已成功创建至少一组：立即开始跟踪（即使后续组失败也保留已建组）。
       await pollTask(taskId)

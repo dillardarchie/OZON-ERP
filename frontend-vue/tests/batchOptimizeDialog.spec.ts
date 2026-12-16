@@ -25,7 +25,11 @@ const defaultStubs = {
   MediaOptimizationDetails: true,
 }
 
-function setupHttp(overrides: { preflight?: (payload: any) => Promise<any>; templates?: () => Promise<any> } = {}) {
+function setupHttp(overrides: {
+  preflight?: (payload: any) => Promise<any>
+  batch?: (payload: any) => Promise<any>
+  templates?: () => Promise<any>
+} = {}) {
   mocks.http.get.mockImplementation(async (url: string) => {
     if (url === '/api/media/watermark/templates') {
       if (overrides.templates) return overrides.templates()
@@ -51,6 +55,7 @@ function setupHttp(overrides: { preflight?: (payload: any) => Promise<any>; temp
       return { data: { ready: true, checks: [], resolvedIds: ids } }
     }
     if (url === '/api/content-optimizer/batch') {
+      if (overrides.batch) return overrides.batch(payload)
       return { data: { groupId: 'g1', total: payload.ids?.length ?? 0 } }
     }
     return { data: {} }
@@ -200,6 +205,27 @@ describe('BatchOptimizeDialog 配置与提交契约', () => {
     await flushPromises()
     const batch = mocks.http.post.mock.calls.find(([url]) => url === '/api/content-optimizer/batch')
     expect(batch?.[1].ids).toEqual([1, 2])
+  })
+
+  it('后端 /batch 409 结构化 detail：展示缺失商品明细而不只是通用失败', async () => {
+    setupHttp({
+      batch: async () => {
+        const error = new Error('部分所选商品已不存在，请刷新列表后重试。') as Error & {
+          checks?: unknown[]
+          missingIds?: number[]
+        }
+        error.checks = [{ key: 'all_products_found', label: '商品选择有效', ok: false, required: true }]
+        error.missingIds = [2]
+        throw error
+      },
+    })
+    const wrapper = mountDialog()
+    await flushPromises()
+    await buttonByText(wrapper, '确认并提交 Ozon').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('部分所选商品已不存在')
+    expect(wrapper.text()).toContain('缺失 1 件')
+    expect(wrapper.text()).toContain('ID 2')
   })
 
   it('空范围不提交', async () => {

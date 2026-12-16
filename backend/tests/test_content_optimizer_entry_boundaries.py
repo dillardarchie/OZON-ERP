@@ -165,6 +165,50 @@ def test_batch_missing_id_after_preflight_returns_409_without_groups(api_env, mo
     assert db_session.query(ContentOptimizeGroup).count() == 0
 
 
+def test_sync_only_items_preflight_and_batch_contract(api_env, monkeypatch, db_session):
+    ids = _seed(api_env, [{"sku": "SYNC-1"}, {"sku": "SYNC-2"}])
+    _mock_ready(monkeypatch)
+    calls = _capture_optimize_one(monkeypatch)
+    client = api_env["client"]
+    body = {"items": [{"id": ids[0], "flags": {}}, {"id": ids[1], "flags": {}}]}
+    preflight = client.post("/api/content-optimizer/preflight", json=body)
+    assert preflight.status_code == 200, preflight.text
+    checked = preflight.json()
+    assert checked["ready"] is False
+    assert checked["resolvedIds"] == ids
+    assert checked["syncOnlyIds"] == ids
+    selection = next(check for check in checked["checks"] if check["key"] == "selection")
+    assert selection["ok"] is False
+
+    response = client.post("/api/content-optimizer/batch", json=body)
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["syncOnlyIds"] == ids
+    assert calls == []
+    assert db_session.query(ContentOptimizeGroup).count() == 0
+
+
+def test_preflight_and_batch_report_missing_ids_and_skus(api_env, monkeypatch, db_session):
+    _seed(api_env, [{"sku": "EXIST-1"}])
+    _mock_ready(monkeypatch)
+    client = api_env["client"]
+    body = {"ids": [999999], "skus": ["NO-SUCH-SKU"]}
+    preflight = client.post("/api/content-optimizer/preflight", json=body)
+    assert preflight.status_code == 200, preflight.text
+    checked = preflight.json()
+    assert checked["ready"] is False
+    assert checked["resolvedIds"] == []
+    assert checked["missingIds"] == [999999]
+    assert checked["missingSkus"] == ["NO-SUCH-SKU"]
+
+    response = client.post("/api/content-optimizer/batch", json=body)
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["missingIds"] == [999999]
+    assert detail["missingSkus"] == ["NO-SUCH-SKU"]
+    assert db_session.query(ContentOptimizeGroup).count() == 0
+
+
 def test_legacy_ids_flags_request_expands_same_flags(api_env, monkeypatch, db_session):
     ids = _seed(api_env, [{"sku": "L1"}, {"sku": "L2"}])
     _inline_worker(monkeypatch)

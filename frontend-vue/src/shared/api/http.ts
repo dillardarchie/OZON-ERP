@@ -36,11 +36,43 @@ function extractMessage(data: unknown, fallback: string): string {
   return fallback
 }
 
+export interface HttpError extends Error {
+  /** FastAPI 原始 detail（字符串或结构化对象）。 */
+  detail?: unknown
+  status?: number
+  checks?: unknown
+  missingIds?: number[]
+  missingSkus?: string[]
+  extraIds?: number[]
+  groupId?: string
+  groupIds?: string[]
+  [key: string]: unknown
+}
+
+/**
+ * 构造前端统一 HTTP 错误：保留可读 message，并把结构化 detail 的字段
+ * （checks / missingIds / syncOnlyIds / groupId 等）挂到 Error 上，供预检/批量入口直接展示。
+ */
+export function buildHttpError(data: unknown, fallback: string, status?: number): HttpError {
+  const error = new Error(extractMessage(data, fallback)) as HttpError
+  if (status !== undefined) error.status = status
+  const detail = (data as { detail?: unknown } | undefined)?.detail
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    error.detail = detail
+    for (const [key, value] of Object.entries(detail as Record<string, unknown>)) {
+      if (key === 'message' || key === 'msg' || key === 'name' || key === 'stack' || key === 'detail') continue
+      error[key] = value
+    }
+  }
+  return error
+}
+
 http.interceptors.response.use(
   (response) => response,
   (error) => {
-    const message = extractMessage(error.response?.data, error.message || '请求失败')
-    return Promise.reject(new Error(message))
+    const data = error.response?.data
+    const fallback = error.message || '请求失败'
+    return Promise.reject(buildHttpError(data, fallback, error.response?.status))
   },
 )
 

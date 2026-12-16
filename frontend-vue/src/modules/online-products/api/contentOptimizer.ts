@@ -133,6 +133,10 @@ export function actionTypesToFlags(types: GapActionType[]): BatchOptimizeFlags {
 export interface BatchStartResponse {
   groupId: string
   total: number
+  /** 后端实际解析到的商品 ID（含仅同步评分件）。 */
+  resolvedIds?: number[]
+  /** 本次请求中仅需复评、未进入写入批次的商品 ID。 */
+  syncOnlyIds?: number[]
 }
 
 export interface PreflightResponse {
@@ -140,6 +144,12 @@ export interface PreflightResponse {
   checks: PreflightCheck[]
   /** 后端实际解析到的商品 ID；调用方须与冻结快照集合完全一致。 */
   resolvedIds?: number[]
+  /** 逐件动作中没有任何内容动作、只需复评的商品 ID。 */
+  syncOnlyIds?: number[]
+  /** 显式 ids/items 中未解析到的 ID（filter 不做全命中校验）。 */
+  missingIds?: number[]
+  /** 显式 skus 中未解析到的 SKU。 */
+  missingSkus?: string[]
   capabilities?: Record<string, unknown>
 }
 
@@ -215,6 +225,8 @@ export interface AutoOptimizeResponse {
   /** 后端完成就绪检查时回传（dryRun 预览放行真实提交的前提）。 */
   ready?: boolean
   checks?: PreflightCheck[]
+  /** 真实执行前的逐件就绪检查结果（后端新契约；ready/checks 同时提升到顶层供 dryRun 预览读取）。 */
+  readiness?: { ready?: boolean; checks?: PreflightCheck[] }
 }
 
 export interface AutoOptimizeRequest {
