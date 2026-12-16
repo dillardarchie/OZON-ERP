@@ -413,20 +413,39 @@ def test_contract_plan_shape(api_env, monkeypatch):
 
 
 def test_scoring_batch_size_limit_rejects_over_500(api_env):
-    """评分批量上限 500：超限明确 400，不静默截断（WS3）。"""
+    """评分/计划/自动优化单次上限 500：超限明确 400，不静默截断（WS3）；recheck 服务端分块。"""
     client = api_env["client"]
     resp = client.post("/api/content-optimizer/score", json={"ids": list(range(1, 502))})
-    assert resp.status_code == 400
+    assert resp.status_code == 400 and "500" in resp.json()["detail"]
     resp = client.post("/api/content-optimizer/plan", json={"ids": list(range(1, 502))})
-    assert resp.status_code == 400
-    resp = client.post("/api/content-optimizer/recheck", json={"ids": list(range(1, 502))})
-    assert resp.status_code == 400
+    assert resp.status_code == 400 and "500" in resp.json()["detail"]
     resp = client.post("/api/content-optimizer/auto-optimize", json={"ids": list(range(1, 502))})
-    assert resp.status_code == 400
+    assert resp.status_code == 400 and "500" in resp.json()["detail"]
     # 250 条（前端分批后仍是一批）应在限制内走通 dryRun 分支（无官方数据走 scoring_failed 行）
     resp = client.post("/api/content-optimizer/auto-optimize",
                        json={"ids": [987654], "dryRun": True})
     assert resp.status_code == 404  # 至少给出了选择器时 404 而不是 400 上限
+
+
+def test_contract_recheck_over_500_chunks_server_side(api_env, monkeypatch):
+    """recheck 超过 500 条由服务端分块复用基线逻辑，不再返回 400。"""
+    client = api_env["client"]
+    calls: list[list[int]] = []
+
+    def fake_recheck(session, ids, before=None):
+        calls.append(list(ids))
+        return {"items": [{"id": ids[0], "before": 10.0, "after": 10.0, "delta": 0.0,
+                           "changed": False, "byModule": {}}], "errors": []}
+
+    monkeypatch.setattr(scoring_service, "recheck_batch", fake_recheck)
+    resp = client.post("/api/content-optimizer/recheck",
+                       json={"ids": list(range(1, 601)), "before": {"1": 10.0}})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert [len(chunk) for chunk in calls] == [500, 100]
+    assert body["chunkCount"] == 2
+    assert [row["id"] for row in body["items"]] == [1, 501]
+    assert body["errors"] == []
 
 
 def test_contract_plan_empty_ids(api_env):

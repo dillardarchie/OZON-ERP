@@ -23,6 +23,19 @@ ACTION_TYPE_MAP: dict[str, str] = {
     "manual_review": "sync_rating",
 }
 FRONTEND_ACTION_TYPES: frozenset[str] = frozenset(ACTION_TYPE_MAP.values())
+# 需要人工显式授权、自动按缺口路径绝不选择的动作。
+AUTO_EXCLUDED_ACTIONS: frozenset[str] = frozenset({"rewrite_title"})
+AUTO_EXCLUDED_INTERNAL_ACTIONS: frozenset[str] = frozenset({
+    key for key, mapped in ACTION_TYPE_MAP.items() if mapped in AUTO_EXCLUDED_ACTIONS
+})
+
+
+def is_auto_action(internal_type: Any) -> bool:
+    """内部动作类型是否允许自动执行（标题改写/同款变体对齐一律排除）。"""
+    key = str(internal_type or "")
+    if key in AUTO_EXCLUDED_INTERNAL_ACTIONS:
+        return False
+    return key in spec.AUTO_ACTIONS and action_type(key) not in AUTO_EXCLUDED_ACTIONS
 
 
 def action_type(raw: Any) -> str:
