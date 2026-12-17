@@ -343,12 +343,4 @@ export async function applyAutofill(payload: {
   return data
 }
 
-export async function applyAutofillBatch(payload: {
-  items: { id: number; materials: MaterialsPayload; dryRun?: boolean }[]
-}) {
-  const { data } = await http.post<{ items: AutofillApplyResult[] }>(
-    '/api/content-optimizer/autofill/batch',
-    payload,
-  )
-  return data
-}
+

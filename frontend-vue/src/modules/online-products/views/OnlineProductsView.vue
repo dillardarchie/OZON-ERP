@@ -44,6 +44,16 @@ import type {
 } from '../types'
 import { fetchScoreSyncStatus } from '../api/contentOptimizer'
 import { formatSyncClock, parseSyncTime, scoreSyncStateOf } from '../utils/scoreFormat'
+import {
+  createSyncJob,
+  getLatestSyncJob,
+  getSyncJob,
+  isActiveSyncJob,
+  syncJobSummary,
+  SYNC_JOB_POLL_MS,
+  type SyncJob,
+  type SyncJobKind,
+} from '../api/syncJobs'
 
 interface WarehouseItem {
   warehouseId: string
@@ -112,7 +122,6 @@ const pageSize = ref(50)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const loading = ref(false)
 const busy = ref(false)
-const syncing = ref(false)
 const exporting = ref(false)
 const error = ref('')
 const selected = ref<Set<number>>(new Set())
@@ -596,16 +605,24 @@ async function savePriceStock() {
   }
   busy.value = true
   try {
+    const priceChanged = editForm.price !== Number(item.price || 0)
+      || editForm.originalPrice !== Number(item.originalPrice || 0)
+    const stockChanged = editForm.stock !== Number(item.stock || 0)
     await http.put(`/api/online-products/${item.id}`, { group: editForm.group, note: editForm.note })
-    if (editForm.price !== Number(item.price || 0) || editForm.originalPrice !== Number(item.originalPrice || 0)) {
+    if (priceChanged) {
       await http.put(`/api/online-products/${item.id}/price`, { price: editForm.price, oldPrice: editForm.originalPrice })
     }
-    if (editForm.stock !== Number(item.stock || 0)) {
+    if (stockChanged) {
       await http.put(`/api/online-products/${item.id}/stock`, { stock: editForm.stock })
     }
-    await http.post(`/api/online-products/${item.id}/sync`)
+    // 仅价格/库存实际变化时才推 Ozon 并回读；只改分组/备注不再触发 Ozon 请求。
+    if (priceChanged || stockChanged) {
+      await http.post(`/api/online-products/${item.id}/sync`)
+      toast('已保存并从 Ozon 回读确认', 'success')
+    } else {
+      toast('已保存本地分组与备注（未变更价格/库存，不请求 Ozon）', 'success')
+    }
     showPriceStock.value = false
-    toast('已保存并从 Ozon 回读确认', 'success')
     await load()
   } catch (e) { toast('保存失败：' + (e as Error).message, 'error') }
   finally { busy.value = false }
@@ -729,7 +746,7 @@ async function applyBatch() {
   if (batchForm.status) updates.status = batchForm.status
   if (batchForm.note) updates.note = batchForm.note
   if (!Object.keys(updates).length) {
-    toast('未选择要修改的内容（价格请单条在「改价格库存」里修改）', 'info')
+    toast('未选择要修改的内容（价格请单条点行内「改价」修改）', 'info')
     return
   }
   busy.value = true
@@ -744,7 +761,7 @@ async function applyBatch() {
 async function batchDelete() {
   const ids = [...selected.value]
   if (!ids.length) { toast('请先选择商品', 'info'); return }
-  if (!window.confirm(`确定删除选中的 ${ids.length} 个商品？`)) return
+  if (!window.confirm(`确定删除选中的 ${ids.length} 个本地记录？仅删除本地记录，Ozon 商品不受影响，同步后会重新出现。`)) return
   busy.value = true
   try {
     await http.post('/api/online-products/batch/delete', { ids })
@@ -1290,6 +1307,7 @@ const TASK_STATUS_LABELS: Record<string, string> = {
   running: '进行中',
   partial_failed: '部分建组失败/进行中',
   unknown: '结果未知/待核对',
+  interrupted: '已中断/待核对',
   finished: '已结束',
   pending_confirmation: '待平台确认',
   cancelled: '已取消',
@@ -1359,25 +1377,97 @@ const overviewLowScore = computed(() =>
 )
 const overviewPending = computed(() => (overview.value?.pendingOptimize ?? (optimizing.value ? 1 : 0)))
 
-// ===== 同步内容评分 / 全量同步 =====
-// 防重复点击：syncing 期间按钮禁用；调用期间记录开始时间，完成后给耗时提示（v2 M10 P1）。
-let syncStartedAt = 0
-function syncElapsed() {
-  const s = Math.round((Date.now() - syncStartedAt) / 1000)
-  return s >= 2 ? `（耗时约 ${s} 秒）` : ''
+// ===== 后台同步任务（products / ratings 各自独立状态、轮询、恢复） =====
+interface SyncButtonState {
+  job: SyncJob | null
+  loading: boolean
+  error: string
 }
-async function syncContentScores() {
-  if (syncing.value) return
-  syncing.value = true
-  syncStartedAt = Date.now()
-  toast('正在同步内容评级，请稍候…（遍历全店评级，耗时因店铺规模而异）', 'info')
+const syncStates = reactive<Record<SyncJobKind, SyncButtonState>>({
+  products: { job: null, loading: false, error: '' },
+  ratings: { job: null, loading: false, error: '' },
+})
+const syncTimers: Record<SyncJobKind, ReturnType<typeof setTimeout> | null> = {
+  products: null,
+  ratings: null,
+}
+const syncNotifiedJob: Record<SyncJobKind, string> = { products: '', ratings: '' }
+const syncHandledJob: Record<SyncJobKind, string> = { products: '', ratings: '' }
+
+function clearSyncTimer(kind: SyncJobKind) {
+  const timer = syncTimers[kind]
+  if (timer) clearTimeout(timer)
+  syncTimers[kind] = null
+}
+function scheduleSyncPoll(kind: SyncJobKind, jobId: string, delay = SYNC_JOB_POLL_MS) {
+  clearSyncTimer(kind)
+  syncTimers[kind] = setTimeout(() => {
+    syncTimers[kind] = null
+    void pollSyncJob(kind, jobId)
+  }, delay)
+}
+function syncBusy(kind: SyncJobKind): boolean {
+  return syncStates[kind].loading || isActiveSyncJob(syncStates[kind].job)
+}
+function syncPercent(kind: SyncJobKind): number {
+  return Math.max(0, Math.min(100, Number(syncStates[kind].job?.percent || 0)))
+}
+function syncBaseLabel(kind: SyncJobKind): string {
+  return kind === 'products' ? '同步产品' : '同步内容评级'
+}
+function syncButtonLabel(kind: SyncJobKind): string {
+  const state = syncStates[kind]
+  if (syncBusy(kind)) {
+    const job = state.job
+    if (!job) return '同步中…'
+    return `同步中 ${job.processed ?? 0}/${job.total ?? 0}（${syncPercent(kind)}%）`
+  }
+  if (state.job && ['failed', 'interrupted', 'partial'].includes(state.job.status)) return `重试${syncBaseLabel(kind)}`
+  return syncBaseLabel(kind)
+}
+function syncButtonTitle(kind: SyncJobKind): string {
+  const base = kind === 'products'
+    ? '后台同步全部可同步店铺商品（逐店处理，跳过未授权/CK 失效店铺）'
+    : '后台同步官方内容评级并回填列表（按店铺逐批处理）'
+  const job = syncStates[kind].job
+  if (job && !isActiveSyncJob(job) && job.error) return `${base}；上次失败原因：${job.error}`
+  return base
+}
+function syncResultText(kind: SyncJobKind): string {
+  const state = syncStates[kind]
+  const job = state.job
+  if (!job || state.loading || isActiveSyncJob(job)) return ''
+  const statusLabel: Record<string, string> = {
+    succeeded: '成功',
+    partial: '部分完成',
+    failed: '失败',
+    interrupted: '已中断/待核对',
+    cancelled: '已取消',
+  }
+  const title = kind === 'products' ? '同步产品' : '同步评级'
+  return `${title}上次：${statusLabel[job.status] || job.status}（${syncJobSummary(kind, job)}）`
+}
+async function handleSyncTerminal(kind: SyncJobKind, job: SyncJob, showToast: boolean) {
+  const state = syncStates[kind]
+  state.loading = false
+  clearSyncTimer(kind)
+  if (syncHandledJob[kind] === job.jobId) return
+  syncHandledJob[kind] = job.jobId
+  if (showToast && syncNotifiedJob[kind] !== job.jobId) {
+    syncNotifiedJob[kind] = job.jobId
+    const base = syncBaseLabel(kind)
+    const summary = syncJobSummary(kind, job)
+    const reason = job.error ? `；原因：${job.error}` : ''
+    if (job.status === 'succeeded') toast(`${base}完成：${summary}`, 'success')
+    else if (job.status === 'partial') toast(`${base}部分完成：${summary}${reason}`, 'warning')
+    else if (job.status === 'interrupted') toast(`${base}已中断/待核对：${summary}${reason || '；请重新点击同步'}`, 'warning')
+    else if (job.status === 'cancelled') toast(`${base}已取消：${summary}`, 'info')
+    else toast(`${base}失败：${summary}${reason}`, 'error')
+  }
   try {
-    const response = await http.post<{ updated: number; unrated: number; failed: number }>('/api/online-products/sync-content-scores')
-    const d = response.data || {}
-    toast(`内容评分同步完成：更新 ${d.updated || 0}，未评分 ${d.unrated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
     await load()
-  } catch (e) { toast('内容评分同步失败：' + (e as Error).message, 'error') }
-  finally { syncing.value = false }
+    await Promise.all([loadCounts(), loadOverview()])
+  } catch { /* 刷新失败不覆盖任务终态提示 */ }
 }
 async function syncStore(store: StoreOption) {
   if (syncing.value) return
@@ -1397,48 +1487,76 @@ async function syncStore(store: StoreOption) {
 function syncSelectedStore() {
   if (selectedStore.value) return syncStore(selectedStore.value)
 }
-async function syncAll() {
-  if (syncing.value) return
-  syncing.value = true
-  syncStartedAt = Date.now()
-  const storeCount = stores.value.length
-  // 全量同步遍历所有可同步店铺，可能持续较久；先给即时反馈，避免用户以为没反应。
-  toast(
-    storeCount > 0
-      ? `正在依次同步 ${storeCount} 家店铺商品，请稍候…`
-      : '正在从 Ozon 全量同步商品，请稍候…（可能持续数十秒）',
-    'info',
-  )
+async function pollSyncJob(kind: SyncJobKind, jobId: string) {
+  clearSyncTimer(kind)
+  const state = syncStates[kind]
+  if (state.job?.jobId !== jobId) return
   try {
-    const response = await http.post<SyncAllResponse>('/api/online-products/sync', {})
-    const d = response.data || {}
-    const results: StoreSyncResult[] = d.storeResults || []
-    const skipped: SkippedStore[] = d.skippedStores || []
-    if (results.length || skipped.length) {
-      const okStores = results.filter(r => r.ok)
-      const failedStores = results.filter(r => !r.ok)
-      const summary = `同步完成：成功 ${okStores.length} 家，失败 ${failedStores.length} 家，跳过 ${skipped.length} 家${syncElapsed()}`
-      toast(summary, failedStores.length || skipped.length ? 'info' : 'success')
-      syncReport.value = {
-        summary,
-        details: [
-          ...results.map(r => (
-            r.ok
-              ? `${r.alias}：成功（拉取 ${r.total}，新增 ${r.inserted}，更新 ${r.updated}，失败 ${r.failed}）`
-              : `${r.alias}：失败（${r.error || '未知错误'}）`
-          )),
-          ...skipped.map(s => `${s.alias}：跳过（${s.reason}）`),
-        ],
-      }
-    } else {
-      // 兼容旧后端响应（无 storeResults/skippedStores）
-      toast(`同步完成：共 ${d.total || 0}，新增 ${d.inserted || 0}，更新 ${d.updated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
-      syncReport.value = null
+    const job = await getSyncJob(jobId)
+    if (state.job?.jobId !== jobId) return
+    state.job = job
+    state.error = ''
+    if (isActiveSyncJob(job)) {
+      state.loading = true
+      scheduleSyncPoll(kind, jobId, SYNC_JOB_POLL_MS)
+      return
     }
-    await Promise.all([load(), loadStoreOptions()])
-  } catch (e) { toast('同步失败：' + (e as Error).message, 'error') }
-  finally { syncing.value = false }
+    await handleSyncTerminal(kind, job, true)
+  } catch (e) {
+    if (state.job?.jobId !== jobId) return
+    state.error = (e as Error)?.message || String(e)
+    if (state.job && isActiveSyncJob(state.job)) {
+      // 轮询瞬时失败继续退避轮询，不伪造终态。
+      scheduleSyncPoll(kind, jobId, SYNC_JOB_POLL_MS * 2)
+    } else {
+      state.loading = false
+      toast(`读取同步任务进度失败：${state.error}`, 'error')
+    }
+  }
 }
+}
+async function startSyncJob(kind: SyncJobKind) {
+  if (syncBusy(kind)) return
+  const state = syncStates[kind]
+  state.loading = true
+  state.error = ''
+  syncNotifiedJob[kind] = ''
+  try {
+    const job = await createSyncJob(kind)
+    state.job = job
+    if (isActiveSyncJob(job)) {
+      state.loading = true
+      // 幂等返回已有运行中任务时继续轮询该任务，不重复触发 Ozon。
+      await pollSyncJob(kind, job.jobId)
+    } else {
+      await handleSyncTerminal(kind, job, true)
+    }
+  } catch (e) {
+    state.loading = false
+    toast(`${syncBaseLabel(kind)}启动失败：${(e as Error)?.message || String(e)}`, 'error')
+  }
+}
+async function restoreSyncJobs() {
+  for (const kind of ['products', 'ratings'] as SyncJobKind[]) {
+    try {
+      const job = await getLatestSyncJob(kind)
+      if (!job || !job.jobId) continue
+      const state = syncStates[kind]
+      if (state.job?.jobId && state.job.jobId !== job.jobId) continue
+      state.job = job
+      if (isActiveSyncJob(job)) {
+        state.loading = true
+        await pollSyncJob(kind, job.jobId)
+      } else {
+        state.loading = false
+        syncHandledJob[kind] = job.jobId
+        syncNotifiedJob[kind] = job.jobId
+      }
+    } catch { /* latest 查询失败不阻断页面加载 */ }
+  }
+}
+function syncAll() { void startSyncJob('products') }
+function syncContentScores() { void startSyncJob('ratings') }
 
 // ===== 导出 CSV =====
 // 分页后 rows 只有当前页，导出必须按当前筛选条件重新拉全量，否则只能导出 50 条。
@@ -1481,16 +1599,18 @@ async function exportCsv() {
 // 「更多」菜单：表格容器与 .page-container 都是 overflow:hidden，绝对定位会被裁切，
 // 因此用 Teleport 挂到 body + position:fixed，并按按钮位置实时计算坐标（含上下翻转）。
 const showMoreMenu = ref<number | null>(null)
+const moreMenuRef = ref<HTMLElement | null>(null)
 const moreMenuPos = reactive({ x: 0, y: 0 })
+// 菜单共 7 项（改属性/同步/监控/复制草稿/归档/查看详情/删除）；实际高度优先取 offsetHeight，
+// 渲染前/测试环境用项数估算兜底，避免写死常量在贴底行翻转时截断。
+const MORE_MENU_ITEM_COUNT = 7
+const MORE_MENU_ITEM_HEIGHT = 32
+const MORE_MENU_PADDING = 8
 const moreMenuRow = computed<OnlineItem | null>(
   () => rows.value.find(row => row.id === showMoreMenu.value) || null,
 )
-function toggleMore(row: OnlineItem, ev: MouseEvent) {
-  if (showMoreMenu.value === row.id) { showMoreMenu.value = null; return }
-  const el = ev.currentTarget as HTMLElement | null
-  const rect = el?.getBoundingClientRect()
+function positionMoreMenu(rect: DOMRect | null, height: number) {
   const width = 128
-  const height = 118
   let x = rect ? rect.right - width : 0
   let y = rect ? rect.bottom + 4 : 0
   if (x < 8) x = 8
@@ -1500,7 +1620,17 @@ function toggleMore(row: OnlineItem, ev: MouseEvent) {
   }
   moreMenuPos.x = x
   moreMenuPos.y = y
+}
+function toggleMore(row: OnlineItem, ev: MouseEvent) {
+  if (showMoreMenu.value === row.id) { showMoreMenu.value = null; return }
+  const el = ev.currentTarget as HTMLElement | null
+  const rect = el ? el.getBoundingClientRect() : null
   showMoreMenu.value = row.id
+  void nextTick(() => {
+    const measured = moreMenuRef.value?.offsetHeight || 0
+    const height = measured || MORE_MENU_ITEM_COUNT * MORE_MENU_ITEM_HEIGHT + MORE_MENU_PADDING
+    positionMoreMenu(rect, height)
+  })
 }
 function closeMoreMenu() { showMoreMenu.value = null; batchMenuOpen.value = false; moreStatusOpen.value = false; showColumnSettings.value = false; taskPanelOpen.value = false }
 /** Esc 关闭「更多」菜单并把焦点回落到触发钮（v2 无障碍最低要求）；同一 handler 亦关闭批量操作/更多状态菜单。 */
@@ -1552,6 +1682,7 @@ onMounted(() => {
   void loadOptions()
   void loadStoreOptions()
   void loadOverview()
+  void restoreSyncJobs()
   document.addEventListener('click', onDocClickForMore, true)
   document.addEventListener('keydown', onMoreKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1562,6 +1693,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearSyncPollTimer()
   tableResizeObserver?.disconnect()
+  clearSyncTimer('products')
+  clearSyncTimer('ratings')
   document.removeEventListener('click', onDocClickForMore, true)
   document.removeEventListener('keydown', onMoreKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -1579,9 +1712,12 @@ onBeforeUnmount(() => {
 
     <div class="toolbar">
       <div class="toolbar-left">
-        <button class="btn primary" :disabled="syncing" title="全量同步店铺商品，耗时数十秒" @click="syncAll">
-          <Loader2 v-if="syncing" :size="13" class="spin" /> 同步产品
+        <button class="btn primary sync-btn" :disabled="syncBusy('products')" :title="syncButtonTitle('products')" @click="syncAll">
+          <Loader2 v-if="syncBusy('products')" :size="13" class="spin" />
+          <span class="sync-btn-label">{{ syncButtonLabel('products') }}</span>
+          <span v-if="syncBusy('products')" class="sync-bar" aria-hidden="true"><span :style="{ width: syncPercent('products') + '%' }"></span></span>
         </button>
+        <span v-if="syncResultText('products')" class="sync-result" :class="`is-${syncStates.products.job?.status || ''}`" :title="syncResultText('products')">{{ syncResultText('products') }}</span>
         <button class="btn optimize" title="勾选本页商品后原地打开评分优化弹窗（不跳页、不调用评分）"
           @click="openBatchOptimize">
           评分优化（{{ selected.size }}）<span v-if="selected.size" class="sel-badge">{{ selected.size }}</span>
@@ -1606,9 +1742,12 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-        <button class="btn" :disabled="syncing" title="全量同步官方内容评级并回填列表（单行刷新只拉本行）" @click="syncContentScores">
-          <Loader2 v-if="syncing" :size="13" class="spin" /> 同步内容评级
+        <button class="btn sync-btn" :disabled="syncBusy('ratings')" :title="syncButtonTitle('ratings')" @click="syncContentScores">
+          <Loader2 v-if="syncBusy('ratings')" :size="13" class="spin" />
+          <span class="sync-btn-label">{{ syncButtonLabel('ratings') }}</span>
+          <span v-if="syncBusy('ratings')" class="sync-bar" aria-hidden="true"><span :style="{ width: syncPercent('ratings') + '%' }"></span></span>
         </button>
+        <span v-if="syncResultText('ratings')" class="sync-result" :class="`is-${syncStates.ratings.job?.status || ''}`" :title="syncResultText('ratings')">{{ syncResultText('ratings') }}</span>
         <div class="batch-wrap">
           <button class="btn batch-btn" :disabled="busy" aria-haspopup="true" :aria-expanded="batchMenuOpen" title="批量操作（下拉）" @click="batchMenuOpen = !batchMenuOpen"><MoreHorizontal :size="13" /> 批量操作 ▾</button>
           <div v-if="batchMenuOpen" class="batch-menu column-settings-anchor" @click.stop>
@@ -1881,7 +2020,7 @@ onBeforeUnmount(() => {
                   <button class="link" title="编辑商品（从 Ozon 反读全量后进编辑器）" @click="editProduct(row)">编辑</button>
                   <button class="link" title="快速修改价格与库存并推送 Ozon" @click="openPriceStock(row)">改价</button>
                   <div class="more">
-                    <button class="link more-btn" :aria-expanded="showMoreMenu === row.id" aria-label="更多操作" title="更多操作（改属性/同步/监控/复制/归档/明细/详情/删除）" @click="toggleMore(row, $event)">更多 <MoreHorizontal :size="12" /></button>
+                    <button class="link more-btn" :aria-expanded="showMoreMenu === row.id" aria-label="更多操作" title="更多操作（改属性/同步/监控/复制/归档/详情/删除）" @click="toggleMore(row, $event)">更多 <MoreHorizontal :size="12" /></button>
                   </div>
                 </div>
               </div>
@@ -1900,6 +2039,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="showMoreMenu !== null && moreMenuRow"
+        ref="moreMenuRef"
         class="more-menu"
         :style="{ left: moreMenuPos.x + 'px', top: moreMenuPos.y + 'px' }"
       >
@@ -1908,8 +2048,6 @@ onBeforeUnmount(() => {
         <a href="#" :disabled="monitoringId === moreMenuRow.id" title="加入选品监控库" @click.prevent="monitorOne(moreMenuRow); closeMoreMenu()">监控</a>
         <a href="#" :disabled="duplicatingId === moreMenuRow.id" title="生成本地采集箱草稿，不动 Ozon" @click.prevent="duplicateOne(moreMenuRow); closeMoreMenu()">复制草稿（到采集箱）</a>
         <a href="#" :disabled="archivingId === moreMenuRow.id" :title="isArchived(moreMenuRow) ? '取消归档（调 Ozon 取消归档）' : '归档到 Ozon（有二次确认）'" @click.prevent="archiveOne(moreMenuRow); closeMoreMenu()">{{ isArchived(moreMenuRow) ? '取消归档' : '归档' }}</a>
-        <a href="#" title="快速修改价格与库存并推送 Ozon" @click.prevent="openPriceStock(moreMenuRow); closeMoreMenu()">改价格库存</a>
-        <a href="#" title="查看售价明细（划线/促销/对手/佣金）" @click.prevent="openPriceDetail(moreMenuRow); closeMoreMenu()">价格明细</a>
         <a href="#" title="查看只读详情（本地镜像字段）" @click.prevent="viewDetail(moreMenuRow); closeMoreMenu()">查看详情</a>
         <a href="#" class="danger" title="仅删除 ERP 本地行（Ozon 商品仍在，同步后复活），有二次确认" @click.prevent="deleteOne(moreMenuRow); closeMoreMenu()">删除商品（仅本地）</a>
       </div>
@@ -1973,7 +2111,7 @@ onBeforeUnmount(() => {
             <div class="field"><label>分组</label><select v-model="editForm.group"><option v-for="g in GROUP_OPTIONS" :key="g" :value="g">{{ g }}</option></select></div>
           </div>
           <div class="field full"><label>备注</label><textarea v-model="editForm.note" rows="2"></textarea></div>
-          <p class="hint">价格与库存变更会推送到 Ozon 并回读确认；价格按人民币提交。</p>
+          <p class="hint">仅价格/库存实际变化时推送 Ozon 并回读确认；只改分组/备注不请求 Ozon。价格按人民币提交。</p>
         </div>
         <footer class="dialog-foot">
           <button class="btn" @click="showPriceStock = false">取消</button>
@@ -1989,10 +2127,10 @@ onBeforeUnmount(() => {
         <div class="dialog-body">
           <div class="grid2">
             <div class="field"><label>设置分组</label><select v-model="batchForm.group"><option value="">不修改</option><option v-for="g in GROUP_OPTIONS" :key="g" :value="g">{{ g }}</option></select></div>
-            <div class="field"><label>设置状态</label><select v-model="batchForm.status"><option value="">不修改</option><option value="onsale">在售中</option><option value="offline">已下架</option></select></div>
+            <div class="field"><label>设置状态（仅本地状态，不推 Ozon）</label><select v-model="batchForm.status"><option value="">不修改</option><option value="onsale">在售中</option><option value="offline">已下架</option></select></div>
           </div>
-          <div class="field full"><label>批量备注</label><textarea v-model="batchForm.note" rows="2" placeholder="追加备注内容…"></textarea></div>
-          <p class="hint">统一售价调整已下线：请单条在「改价格库存」里修改并推送到 Ozon。</p>
+          <div class="field full"><label>批量备注（覆盖）</label><textarea v-model="batchForm.note" rows="2" placeholder="覆盖备注内容（将替换原有备注）…"></textarea></div>
+          <p class="hint">状态与备注仅更新本地状态（不推 Ozon）；备注为覆盖写入。统一售价调整已下线：请单条点行内「改价」修改并推送到 Ozon。</p>
         </div>
         <footer class="dialog-foot">
           <button class="btn" @click="showBatch = false">取消</button>
@@ -2179,9 +2317,16 @@ h1{font-size:22px;font-weight:700}
 .btn.primary:hover:not(:disabled){background:#1667d1;color:white}
 .btn.optimize{border-color:#1a73e8;color:#1a73e8}
 .btn.optimize:hover:not(:disabled){background:#eaf2fe}
-.new-tag{display:inline-block;font-size:10px;line-height:1;padding:2px 4px;border-radius:4px;background:#f56c6c;color:white;vertical-align:2px;margin-left:2px}
-.btn.sm{padding:5px 10px;font-size:12px}
-.btn.danger{color:#e64545;border-color:#f3b7b7}
+.sync-btn{position:relative;overflow:hidden}
+.sync-bar{position:absolute;left:0;right:0;bottom:0;height:2px;background:#ffffff59;pointer-events:none}
+.sync-bar>span{display:block;height:100%;background:#fff;transition:width .3s ease}
+.btn:not(.primary) .sync-bar{background:#1a73e826}
+.btn:not(.primary) .sync-bar>span{background:#1a73e8}
+.sync-result{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#5a6f92}
+.sync-result.is-succeeded{color:#16803c}
+.sync-result.is-partial{color:#b26a00}
+.sync-result.is-failed,.sync-result.is-interrupted{color:#c73535}
+
 .search{display:flex;align-items:center;gap:6px;background:white;border:1px solid #dcdfe6;border-radius:4px;padding:0 10px;color:#a3aebd}
 .search input{border:0;width:190px;padding:7px 0;font-size:13px}
 .toolbar select{border:1px solid #dcdfe6;border-radius:4px;padding:7px 8px;font-size:13px;color:#1f2d3d;background:white}
@@ -2235,34 +2380,10 @@ th.actions-col{background:#fafbfc;z-index:3}
 .cell-btn{display:inline-block;border:0;background:transparent;padding:2px 4px;margin:0;border-radius:4px;font:inherit;color:inherit;cursor:pointer;text-align:left;transition:background .15s}
 .cell-btn:hover{background:#eef4fe}
 .cell-btn:focus-visible{outline:2px solid #1a73e8;outline-offset:1px}
-.price-btn{display:inline-flex;align-items:center;justify-content:flex-end;gap:3px;width:100%;font-weight:600}
-.price-btn .caret{font-style:normal;font-size:15px;color:#9aa7b8;line-height:1}
-.price-btn:hover .caret{color:#1a73e8}
-/* ===== 售价四行（售 / 原 / 低 / 促）===== */
 .price-col{padding-top:8px;padding-bottom:8px}
-.price-lines{display:flex;flex-direction:column;gap:2px}
-.price-line{display:flex;align-items:baseline;gap:6px;font-size:12px;line-height:1.5;font-variant-numeric:tabular-nums}
-.price-line .price-tag{flex-shrink:0;font-style:normal;width:18px;height:18px;line-height:18px;text-align:center;font-size:11px;border-radius:3px;background:#e6f7f7;color:#24bdbc;border:1px solid #b8e8e8;font-weight:400}
-.price-line .price-val{color:#1f2d3d;font-weight:600;display:inline-flex;align-items:baseline;gap:3px}
-.price-cur{font-style:normal;font-weight:400;font-size:11px;color:#9aa7b8;letter-spacing:.2px}
-.price-line.is-empty .price-val{color:#c3ccd8;font-weight:400}
-.price-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px}
 .detail-entry{font-size:12px;color:#1a73e8;padding:0}
-.price-index{font-size:12px;line-height:1.4}
-.price-index.good{color:#4caf50}
-.price-index.mid{color:#e6a23c}
-.price-index.bad{color:#e64545}
-/* ===== 库存行内编辑 ===== */
+/* ===== 库存列 ===== */
 .stock-col{white-space:nowrap}
-.stock-value{display:inline-flex;align-items:center;gap:4px;border:1px solid transparent;background:transparent;border-radius:4px;padding:2px 4px;font:inherit;color:#1f2d3d;font-variant-numeric:tabular-nums;cursor:pointer}
-.stock-value:hover{border-color:#c9dcf8;background:#f5f9ff}
-.stock-value:disabled{opacity:.6;cursor:default}
-.stock-value .stock-pen{color:#a3aebd}
-.stock-value:hover .stock-pen{color:#1a73e8}
-.stock-editor{display:inline-flex;align-items:center;gap:4px}
-.stock-input{width:78px;border:1px solid #1a73e8;border-radius:4px;padding:3px 6px;font-size:13px;font-variant-numeric:tabular-nums;color:#1f2d3d;background:white}
-.stock-input::-webkit-outer-spin-button,.stock-input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-.stock-input{-moz-appearance:textfield;appearance:textfield}
 /* 环形内容评分 + 旁侧刷新 */
 .rating-wrap{display:flex;flex-direction:column;align-items:center;gap:2px}
 .rating-cell{display:flex;align-items:center;gap:2px}

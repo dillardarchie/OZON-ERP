@@ -317,6 +317,12 @@ export type OptimizeTaskStatus =
   | 'pending_confirmation'
   | 'cancelled'
   | 'failed'
+  | 'interrupted'
+
+const KNOWN_TASK_STATUSES: OptimizeTaskStatus[] = [
+  'starting', 'running', 'partial_failed', 'unknown',
+  'finished', 'pending_confirmation', 'cancelled', 'failed', 'interrupted',
+]
 
 export interface OptimizeTaskGroup {
   groupId: string
@@ -382,9 +388,12 @@ function sanitizeTask(raw: unknown): OptimizeTask | null {
       total: num(g.total),
     }))
     : []
-  const status = isActiveTaskStatus(row.status as OptimizeTaskStatus)
-    ? 'interrupted' as OptimizeTaskStatus
-    : ((row.status as OptimizeTaskStatus) || 'finished')
+  // reload 后保留活跃任务原状态，由 resume 先查后端 group 进度再决定续轮询/落终态；
+  // 只有后端明确返回中断后才显示 interrupted。
+  const rawStatus = row.status as OptimizeTaskStatus
+  const status: OptimizeTaskStatus = rawStatus && KNOWN_TASK_STATUSES.includes(rawStatus)
+    ? rawStatus
+    : 'finished'
   return {
     taskId: row.taskId,
     createdAt: typeof row.createdAt === 'string' ? row.createdAt : new Date(num(row.startedAt, Date.now())).toISOString(),

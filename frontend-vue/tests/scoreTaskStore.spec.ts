@@ -7,6 +7,7 @@ import {
   createOptimizeTask,
   extractSharedFlags,
   getTask,
+  loadTaskRegistry,
   readSelectionHandoff,
   resetTaskRegistryForTests,
   SELECTION_HANDOFF_KEY,
@@ -147,5 +148,21 @@ describe('范围快照与逐件 flags 隔离', () => {
     })
     expect(getTask(task.taskId)?.ids).toEqual([1, 2])
     expect(JSON.parse(sessionStorage.getItem(TASK_REGISTRY_KEY) || '{}').tasks[task.taskId]).toBeTruthy()
+  })
+
+  it('reload 读取注册表保留活跃任务原状态，不直接降级为 interrupted', () => {
+    resetTaskRegistryForTests()
+    sessionStorage.setItem(TASK_REGISTRY_KEY, JSON.stringify({
+      version: 1,
+      tasks: {
+        active: { taskId: 'active', status: 'running', startedAt: 1000, ids: [1], total: 1, groups: [{ groupId: 'g1', ids: [1], total: 1 }] },
+        broken: { taskId: 'broken', status: 'unknown', startedAt: 900, ids: [2], total: 1, groups: [] },
+        legit: { taskId: 'legit', status: 'interrupted', startedAt: 800, ids: [3], total: 1, groups: [] },
+      },
+    }))
+    loadTaskRegistry(true)
+    expect(getTask('active')?.status).toBe('running')
+    expect(getTask('broken')?.status).toBe('unknown')
+    expect(getTask('legit')?.status).toBe('interrupted')
   })
 })
