@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from ...core.database import get_session
 from ...shared.ozon_client import OzonAPIError
 from ..online_products import attribute_edits, service as op_service
-from . import attribute_review, autofill, batch, media_plan, service
+from . import attribute_review, autofill, batch, listing_status, media_plan, service
 
 router = APIRouter(tags=["content-optimizer"])
 
@@ -521,6 +521,61 @@ def batch_cancel(group_id: str, session: Session = Depends(get_session)) -> dict
 def history(skus: str = "", limit: int = 200, session: Session = Depends(get_session)) -> dict[str, Any]:
     sku_list = [s.strip() for s in skus.split(",") if s.strip()] if skus else None
     return {"items": service.list_history(session, sku_list, limit)}
+
+
+def _parse_int_ids(raw: str, limit: int = 500) -> list[int]:
+    values: list[int] = []
+    for part in str(raw or "").split(","):
+        text = part.strip()
+        if not text:
+            continue
+        try:
+            value = int(text)
+        except ValueError:
+            continue
+        if value > 0 and value not in values:
+            values.append(value)
+        if len(values) >= limit:
+            break
+    return values
+
+
+@router.get("/api/content-optimizer/score-sync/status", summary="预计分同步状态（轻量轮询）")
+def score_sync_status(ids: str = "", recordIds: str = "",
+                      session: Session = Depends(get_session)) -> dict[str, Any]:
+    """Return only the optimizationStatus / official contentScore for requested page rows."""
+    from ..online_products.models import OnlineProduct
+    from .models import ContentOptimizeRecord
+
+    product_ids = _parse_int_ids(ids)
+    rows: list[dict[str, Any]] = []
+    content_scores: dict[int, Any] = {}
+    if product_ids:
+        for product in session.query(OnlineProduct).filter(OnlineProduct.id.in_(product_ids)).all():
+            rows.append({
+                "id": product.id,
+                "storeId": product.store_id,
+                "ozonProductId": product.ozon_product_id,
+                "ozonOfferId": product.ozon_offer_id,
+            })
+            content_scores[product.id] = product.content_score
+    statuses = listing_status.list_statuses(session, rows) if rows else {}
+    items = [{
+        "id": product_id,
+        "contentScore": content_scores.get(product_id),
+        "optimizationStatus": statuses.get(product_id),
+    } for product_id in product_ids]
+
+    record_ids = _parse_int_ids(recordIds)
+    records: list[dict[str, Any]] = []
+    if record_ids:
+        found = session.query(ContentOptimizeRecord).filter(ContentOptimizeRecord.id.in_(record_ids)).all()
+        by_id = {record.id: record for record in found}
+        for record_id in record_ids:
+            record = by_id.get(record_id)
+            if record is not None:
+                records.append({"id": record_id, "optimizationStatus": listing_status.record_status(record)})
+    return {"items": items, "records": records}
 
 
 @router.post("/api/content-optimizer/history/{record_id}/refresh", summary="查询 Ozon 任务与内容评级（不重提商品）")

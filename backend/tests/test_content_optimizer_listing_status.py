@@ -89,11 +89,63 @@ def test_status_carries_projected_score_until_ozon_resyncs(api_client, db_sessio
     db_session.commit()
 
     rows = _listing(api_client)
-    assert rows[projected['id']] == {"status": 'done', "at": '2026-12-07 15:48:22', "recordId": projected_id,
-                                     "scoreBefore": 87.0, "scoreExpected": 100.0, "scoreSynced": False}
-    assert rows[synced['id']] == {"status": 'done', "at": '2026-12-07 15:48:22', "recordId": synced_id,
-                                  "scoreBefore": 62.5, "scoreExpected": 87.5, "scoreSynced": True}
+    assert rows[projected['id']] == {
+        "status": 'done', "at": '2026-12-07 15:48:22', "recordId": projected_id,
+        "scoreBefore": 87.0, "scoreExpected": 100.0, "scoreSynced": False,
+        "scoreSyncState": 'pending', "scoreSyncDueAt": None, "scoreSyncLastAt": None, "scoreSyncError": '',
+    }
+    assert rows[synced['id']] == {
+        "status": 'done', "at": '2026-12-07 15:48:22', "recordId": synced_id,
+        "scoreBefore": 62.5, "scoreExpected": None, "scoreSynced": True,
+        "scoreActual": 87.5, "scoreSyncState": 'synced',
+    }
     assert rows[plain['id']] == {"status": 'done', "at": '2026-12-07 15:48:22', "recordId": plain_id}
+
+
+def test_status_projects_pending_failed_unchanged_and_synced_contract(api_client, db_session):
+    from datetime import datetime, timedelta
+
+    due = datetime(2026, 12, 7, 16, 0, 0)
+    last = due + timedelta(seconds=45)
+    pending = _product(db_session, '2101', 'offer-pending')
+    failed = _product(db_session, '2102', 'offer-failed')
+    unchanged = _product(db_session, '2103', 'offer-unchanged')
+    synced = _product(db_session, '2104', 'offer-synced')
+    pending_id = _record(db_session, pending, 'done', rating_before=59.5, score_sync_state='pending',
+                         score_expected=77.5, score_sync_due_at=due)
+    failed_id = _record(db_session, failed, 'done', rating_before=59.5, score_sync_state='failed',
+                        score_expected=77.5, score_sync_due_at=due, score_sync_last_at=last,
+                        score_sync_attempts=3, score_sync_error='Ozon 查询暂未成功，稍后自动重试。')
+    unchanged_id = _record(db_session, unchanged, 'done', rating_before=59.5, score_sync_state='unchanged',
+                           score_expected=77.5, score_sync_last_at=last, score_sync_settled_at=last)
+    synced_id = _record(db_session, synced, 'done', rating_before=59.5, rating_after=70.0,
+                        score_sync_state='synced', score_expected=77.5, score_sync_last_at=last,
+                        score_sync_settled_at=last)
+    db_session.commit()
+
+    rows = _listing(api_client)
+    assert rows[pending['id']] == {
+        "status": 'done', "at": '2026-12-07 15:48:22', "recordId": pending_id,
+        "scoreBefore": 59.5, "scoreExpected": 77.5, "scoreSynced": False,
+        "scoreSyncState": 'pending', "scoreSyncDueAt": '2026-12-07 16:00:00',
+        "scoreSyncLastAt": None, "scoreSyncError": '',
+    }
+    assert rows[failed['id']] == {
+        "status": 'done', "at": '2026-12-07 15:48:22', "recordId": failed_id,
+        "scoreBefore": 59.5, "scoreExpected": 77.5, "scoreSynced": False,
+        "scoreSyncState": 'failed', "scoreSyncDueAt": '2026-12-07 16:00:00',
+        "scoreSyncLastAt": '2026-12-07 16:00:45', "scoreSyncError": 'Ozon 查询暂未成功，稍后自动重试。',
+    }
+    assert rows[unchanged['id']] == {
+        "status": 'done', "at": '2026-12-07 15:48:22', "recordId": unchanged_id,
+        "scoreBefore": 59.5, "scoreExpected": None, "scoreSynced": True,
+        "scoreActual": 59.5, "scoreSyncState": 'unchanged',
+    }
+    assert rows[synced['id']] == {
+        "status": 'done', "at": '2026-12-07 15:48:22', "recordId": synced_id,
+        "scoreBefore": 59.5, "scoreExpected": None, "scoreSynced": True,
+        "scoreActual": 70.0, "scoreSyncState": 'synced',
+    }
 
 
 def test_optional_optimizer_schema_keeps_online_listing_available():

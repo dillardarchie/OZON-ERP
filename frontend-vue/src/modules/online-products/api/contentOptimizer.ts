@@ -16,11 +16,13 @@ import type {
   BatchOptimizeFlags,
   BatchProgress,
   GapActionType,
+  ListingOptimizationStatus,
   RecheckResponse,
   ScoreItem,
   ScoreModuleKey,
   ScorePlanResponse,
   ScoreResponse,
+  ScoreSyncStatusResponse,
 } from '../types'
 
 /** 后端单次评分/计划/复评上限（scoring/router.py MAX_SCORING_ITEMS=500）。 */
@@ -185,9 +187,25 @@ export async function cancelBatch(groupId: string) {
   await http.post(`/api/content-optimizer/batch/cancel/${groupId}`)
 }
 
+export interface HistoryRefreshResult {
+  id?: number
+  optimizationStatus?: ListingOptimizationStatus | null
+  contentScore?: number | null
+  [key: string]: unknown
+}
+
 /** 刷新单条优化历史的 Ozon 回读结果（不重提，只回读）。路径 A 历史行为，收敛到 api 层（v2 M5）。 */
-export async function refreshHistoryOzonResult(historyId: number) {
-  await http.post(`/api/content-optimizer/history/${historyId}/refresh`)
+export async function refreshHistoryOzonResult(historyId: number): Promise<HistoryRefreshResult> {
+  const { data } = await http.post<HistoryRefreshResult>(`/api/content-optimizer/history/${historyId}/refresh`)
+  return data ?? {}
+}
+
+/** 轻量轮询：按当前页商品 ID 读取最新 optimizationStatus / 官方 contentScore，不触发 Ozon 查询。 */
+export async function fetchScoreSyncStatus(ids: number[], recordIds: number[] = []): Promise<ScoreSyncStatusResponse> {
+  const params: Record<string, string> = { ids: ids.join(',') }
+  if (recordIds.length) params.recordIds = recordIds.join(',')
+  const { data } = await http.get<ScoreSyncStatusResponse>('/api/content-optimizer/score-sync/status', { params })
+  return data ?? { items: [] }
 }
 
 /** 既有接口：全量同步 Ozon 内容评分（未评级商品走这里或 recheck）。 */

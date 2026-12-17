@@ -260,6 +260,8 @@ def _progress_item(row: ContentOptimizeItem, record: ContentOptimizeRecord | Non
                 result[key] = report[key]
         if row.status in _SETTLED and record.finished_at:
             result.update({key: report[key] for key in ("ratingAfter", "scoreBefore", "scoreExpected", "scoreSynced",
+                                                        "scoreActual", "scoreSyncState", "scoreSyncDueAt",
+                                                        "scoreSyncLastAt", "scoreSyncError", "scoreSyncSettledAt",
                                                         "platformRating", "attributes", "attributeCompletion", "canRefresh")})
             if row.status in {"pending_submission", "pending_review", "done", "partial", "failed"} and report["status"] in _SETTLED:
                 result.update(status=report["status"], note=report["resultNote"] or result["note"], warning=report["error"])

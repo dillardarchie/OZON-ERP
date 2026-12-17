@@ -5,18 +5,24 @@ export interface ListingOptimizationStatus {
   recordId: number | null
   /** Official Ozon content total when this attempt started. */
   scoreBefore?: number | null
-  /** Projected total shown as 预计 until Ozon resyncs the official rating (~5 min). */
+  /** Projected total shown as 预计 only while pending/failed; cleared once settled. */
   scoreExpected?: number | null
-  /** True once the official readback has moved; the projection is then replaced by the real score. */
+  /** True once the official readback settled (synced or confirmed unchanged). */
   scoreSynced?: boolean
+  scoreActual?: number | null
+  scoreSyncState?: string | null
+  scoreSyncDueAt?: string | null
+  scoreSyncLastAt?: string | null
+  scoreSyncError?: string
 }
 </script>
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { formatSyncClock, scoreSyncStateOf } from '../utils/scoreFormat'
 
 const props = defineProps<{ result?: ListingOptimizationStatus; retryDisabled?: boolean }>()
-const emit = defineEmits<{ retry: [] }>()
+const emit = defineEmits<{ retry: []; refresh: [] }>()
 const states: Record<string, { label: string; tone: string; retry?: boolean; hint?: string }> = {
   not_run: { label: '未优化', tone: 'muted', hint: 'ERP 暂无此商品的优化记录' },
   queued: { label: '等待优化', tone: 'active' },
@@ -39,7 +45,15 @@ function score(value?: number | null): string {
   if (value == null) return '—'
   return Number(value).toFixed(Number(value) % 1 ? 1 : 0)
 }
-const hasScores = computed(() => props.result?.scoreBefore != null || props.result?.scoreExpected != null)
+const syncState = computed(() => scoreSyncStateOf(props.result))
+const settled = computed(() => props.result?.scoreSynced === true || syncState.value === 'synced' || syncState.value === 'unchanged')
+const syncFailed = computed(() => syncState.value === 'failed')
+const projected = computed<number | null>(() => {
+  if (settled.value || !props.result || props.result.scoreExpected == null) return null
+  return props.result.scoreExpected
+})
+const lastQuery = computed(() => formatSyncClock(props.result?.scoreSyncLastAt))
+const hasScores = computed(() => props.result?.scoreBefore != null || props.result?.scoreExpected != null || props.result?.scoreActual != null)
 // 老记录可能没存到评分（rating_before/report_after 为空），但只要有回写时间或可重提，仍应给出悬浮说明。
 const hasPop = computed(() => hasScores.value || (state.value.retry === true && !!fullTime.value))
 // 表格 td 有 overflow:hidden，卡片必须 Teleport 到 body 才能不被裁切。
@@ -57,6 +71,8 @@ function closePop() { anchor.value = null }
     @mouseenter="openPop" @mouseleave="closePop" @focusin="openPop" @focusout="closePop">
     <span class="opt-status-badge" :class="state.tone">{{ state.label }}</span>
     <time v-if="time" class="opt-status-time" :datetime="result?.at?.replace(' ', 'T')">{{ time }}</time>
+    <button v-if="syncFailed" class="opt-status-refresh" type="button"
+      title="重新查询 Ozon 官方评分" @click.stop="emit('refresh')">刷新</button>
     <button v-if="state.retry" class="opt-status-retry" type="button" :disabled="retryDisabled"
       :title="retryDisabled ? '请等待本页操作完成' : '优化本商品（打开评分优化选项，确认后提交）'" @click.stop="emit('retry')">优化本商品</button>
 
@@ -64,8 +80,9 @@ function closePop() { anchor.value = null }
       <div v-if="anchor" class="opt-status-pop" role="tooltip"
         :style="{ left: `${anchor.x}px`, top: `${anchor.y - 10}px` }">
         <div v-if="result?.scoreBefore != null">优化前评分：{{ score(result.scoreBefore) }}</div>
-        <div v-if="result?.scoreExpected != null">{{ result.scoreSynced ? '优化后' : '预计优化后' }}：{{ score(result.scoreExpected) }}<template v-if="!result.scoreSynced">（约 5 分钟同步官方）</template></div>
-        <div v-if="fullTime">时间：{{ fullTime }}</div>
+        <div v-if="!settled && projected != null">预计优化后：{{ score(projected) }}（约 5 分钟同步官方）<template v-if="syncFailed">，同步失败，可点击刷新重试</template></div>
+        <div v-if="syncFailed && result?.scoreSyncError" class="opt-status-error">同步失败：{{ result.scoreSyncError }}</div>
+        <div v-if="fullTime">时间：{{ fullTime }}<template v-if="!settled && lastQuery">（上次查询 {{ lastQuery }}）</template></div>
         <div v-if="state.retry">可再次优化本商品（以当前缺口重新生成选项）</div>
       </div>
     </Teleport>
@@ -81,13 +98,15 @@ function closePop() { anchor.value = null }
 .opt-status-badge.error{--badge-border:#efc0c0;--badge-bg:#fff1f1;--badge-color:#a82b2b}
 .opt-status-badge.muted{--badge-border:#e2e6ec;--badge-bg:#f5f7fa;--badge-color:#626b78}
 .opt-status-time{color:#525b66;font-size:12px;font-variant-numeric:tabular-nums}
-.opt-status-retry{border:0;background:transparent;color:#1766c1;font:inherit;font-size:12px;cursor:pointer;padding:0 2px}
-.opt-status-retry:hover:not(:disabled){text-decoration:underline}
+.opt-status-retry,.opt-status-refresh{border:0;background:transparent;color:#1766c1;font:inherit;font-size:12px;cursor:pointer;padding:0 2px}
+.opt-status-refresh{color:#a82b2b}
+.opt-status-retry:hover:not(:disabled),.opt-status-refresh:hover{text-decoration:underline}
 .opt-status-retry:disabled{color:#858c97;cursor:not-allowed}
 </style>
 
 <style>
 /* Teleport 到 body 的卡片不在组件作用域内，需要全局样式。 */
 .opt-status-pop{position:fixed;transform:translate(-50%,-100%);z-index:3000;padding:7px 10px;border-radius:5px;background:#3d3d3d;color:#fff;box-shadow:0 6px 18px rgba(0,0,0,.24);text-align:left;white-space:nowrap;pointer-events:none;font-size:12px;line-height:20px}
+.opt-status-pop .opt-status-error{color:#ffd2d2}
 .opt-status-pop::after{content:"";position:absolute;left:50%;top:100%;margin-left:-5px;border:5px solid transparent;border-top-color:#3d3d3d}
 </style>

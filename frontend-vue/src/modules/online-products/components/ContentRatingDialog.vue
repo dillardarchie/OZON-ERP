@@ -14,6 +14,7 @@ import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
 
 import { formatCachedAt, formatPoints } from '../utils/scoreFormat'
+import type { ListingOptimizationStatus } from '../types'
 
 interface Condition { key: string; description: string; fulfilled: boolean; cost: number }
 interface ImproveAttr { id: number | null; name: string }
@@ -28,7 +29,7 @@ interface Group {
   improveAttributes: ImproveAttr[]
   improveAtLeast: number | null
 }
-interface Rating { sku: number | string; rating: number; groups: Group[]; syncedAt: string }
+interface Rating { sku: number | string; rating: number; groups: Group[]; syncedAt: string; optimizationStatus?: ListingOptimizationStatus | null }
 
 const props = withDefaults(defineProps<{
   item: { id: number; sku: string; title: string; image?: string; contentScore?: number | null; contentGroups?: unknown }
@@ -146,20 +147,38 @@ async function load(refresh = false) {
   }
 }
 
-watch(() => props.item.id, () => {
-  loadSequence++
-  error.value = ''
-  loading.value = false
-  refreshing.value = false
-  const cached = props.item.contentGroups as Rating | null | undefined
-  if (cached && typeof cached.rating === 'number' && Array.isArray(cached.groups) && cached.groups.length
-    && cached.groups.every(g => Array.isArray(g.conditions) && Array.isArray(g.improveAttributes))) {
-    data.value = { ...cached, sku: cached.sku ?? props.item.sku }
-  } else {
-    data.value = null
-    void load()
-  }
-}, { immediate: true })
+function validCachedRating(cached: unknown): cached is Rating {
+  const value = cached as Rating | null | undefined
+  return !!value && typeof value.rating === 'number' && Array.isArray(value.groups) && value.groups.length > 0
+    && value.groups.every(g => Array.isArray(g.conditions) && Array.isArray(g.improveAttributes))
+}
+
+watch(
+  () => [props.item.id, props.item.contentScore, props.item.contentGroups] as const,
+  (current, previous) => {
+    const [id, contentScore, contentGroups] = current
+    if (!previous || id !== previous[0]) {
+      loadSequence++
+      error.value = ''
+      loading.value = false
+      refreshing.value = false
+      if (validCachedRating(contentGroups)) {
+        data.value = { ...contentGroups, sku: contentGroups.sku ?? props.item.sku }
+      } else {
+        data.value = null
+        void load()
+      }
+      return
+    }
+    // Row polling / inline refresh updated the official cache: keep the dialog in lockstep.
+    if (validCachedRating(contentGroups)) {
+      data.value = { ...contentGroups, sku: contentGroups.sku ?? props.item.sku }
+    } else if (data.value && typeof contentScore === 'number' && Number.isFinite(contentScore)) {
+      data.value = { ...data.value, rating: contentScore }
+    }
+  },
+  { immediate: true },
+)
 </script>
 
 <template>

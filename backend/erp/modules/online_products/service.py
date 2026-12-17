@@ -485,6 +485,63 @@ def upsert(session: Session, data: dict[str, Any]) -> dict[str, Any]:
     return row_dict(obj)
 
 
+def apply_official_rating(
+    session: Session,
+    *,
+    store_id: Any,
+    ozon_product_id: Any,
+    offer_id: Any,
+    sku: Any = None,
+    rating_payload: dict[str, Any],
+) -> int:
+    """按 store_id + ozon_product_id + offer_id 精确更新在线商品官方分缓存。
+
+    查不到或不唯一时不猜测、不串店：只返回 0，由调用方保留优化记录落定结果。
+    返回实际更新的在线商品行数（0 或 1）。
+    """
+    product_id = str(ozon_product_id or "").strip()
+    offer = str(offer_id or "").strip()
+    try:
+        store_pk = int(store_id)
+    except (TypeError, ValueError):
+        return 0
+    if not product_id:
+        return 0
+    rows = list(session.scalars(
+        select(OnlineProduct).where(
+            OnlineProduct.store_id == store_pk,
+            OnlineProduct.ozon_product_id == product_id,
+            OnlineProduct.ozon_offer_id == offer,
+        )
+    ).all())
+    if len(rows) != 1:
+        if len(rows) > 1:
+            print(f"[内容评分同步] 在线商品身份不唯一，跳过缓存更新: store={store_pk} product={product_id} offer={offer}")
+        return 0
+    row = rows[0]
+    payload = dict(rating_payload or {})
+    rating_raw = payload.get("rating")
+    try:
+        rating_value = float(rating_raw)
+    except (TypeError, ValueError):
+        return 0
+    payload["rating"] = round(rating_value, 1)
+    payload["syncedAt"] = payload.get("syncedAt") or _now()
+    if sku is not None and payload.get("sku") in (None, ""):
+        payload["sku"] = sku
+    row.content_score = float(payload["rating"])
+    row.content_groups = payload
+    row.last_synced_at = payload["syncedAt"]
+    row.updated_at = datetime.now()
+    session.flush()
+    try:
+        from ..content_optimizer.scoring import service as scoring_service
+        scoring_service.invalidate_item_cache(row.id)
+    except Exception:  # noqa: BLE001 - cache invalidation is best-effort
+        pass
+    return 1
+
+
 def update_local(session: Session, item_id: int, update_data: dict[str, Any]) -> dict[str, Any] | None:
     """更新本地字段（仅 EDITABLE_FIELDS 白名单），不推 Ozon。"""
     row = _find_row(session, item_id)

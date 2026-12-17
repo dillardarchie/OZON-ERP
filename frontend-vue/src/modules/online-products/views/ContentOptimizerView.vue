@@ -70,6 +70,7 @@ import {
   rate,
   rateColor,
   scoreDisplayKind,
+  scoreSyncStateOf,
 } from '../utils/scoreFormat'
 
 interface ProductBrief {
@@ -84,6 +85,14 @@ interface HistoryRow {
   resultNote?: string
   ratingBefore?: number | null
   ratingAfter?: number | null
+  scoreBefore?: number | null
+  scoreExpected?: number | null
+  scoreSynced?: boolean
+  scoreActual?: number | null
+  scoreSyncState?: string | null
+  scoreSyncDueAt?: string | null
+  scoreSyncLastAt?: string | null
+  scoreSyncError?: string | null
   createdAt?: string
   draftId?: number | string
   draft_id?: number | string
@@ -872,6 +881,22 @@ function historyStatusLabel(row: HistoryRow): string {
   if (draftStatus === 'platform_normalized') return '平台已改写，待核对'
   return STATUS_LABELS[row.status] || row.status
 }
+function historySyncState(row: HistoryRow) {
+  return scoreSyncStateOf({
+    scoreSynced: row.scoreSynced,
+    scoreSyncState: row.scoreSyncState,
+    scoreExpected: row.scoreExpected,
+    scoreActual: row.scoreActual,
+  })
+}
+function historyScoreBefore(row: HistoryRow): number | string {
+  const value = row.ratingBefore ?? row.scoreBefore
+  return value == null ? '—' : value
+}
+function historyScoreAfter(row: HistoryRow): number | string {
+  const value = row.ratingAfter ?? row.scoreActual
+  return value == null ? '—' : value
+}
 function openHistoryDraft(row: HistoryRow) {
   const id = historyDraftId(row)
   if (id != null) draftDialogId.value = id
@@ -1300,10 +1325,24 @@ watch(
               </el-table-column>
               <el-table-column label="SKU" width="130" prop="sku" />
               <el-table-column label="商品" min-width="220" prop="title" />
-              <el-table-column label="评分" width="130">
+              <el-table-column label="评分" width="190">
                 <template #default="{ row }">
-                  <span class="history-rating">
-                    {{ row.ratingBefore ?? '—' }} → {{ row.ratingAfter ?? '—' }}
+                  <span class="history-rating" :data-sync-state="historySyncState(row)">
+                    <template v-if="historySyncState(row) === 'unchanged'">
+                      {{ historyScoreBefore(row) }} <em class="history-sync unchanged">官方未变化</em>
+                    </template>
+                    <template v-else-if="historySyncState(row) === 'pending' || historySyncState(row) === 'failed'">
+                      {{ historyScoreBefore(row) }} → 预计 {{ formatPoints(row.scoreExpected) }}
+                      <em v-if="historySyncState(row) === 'failed'" class="history-sync failed" :title="row.scoreSyncError || '官方评分同步失败'">同步失败</em>
+                      <em v-else class="history-sync pending">待同步</em>
+                    </template>
+                    <template v-else-if="historySyncState(row) === 'synced'">
+                      {{ historyScoreBefore(row) }} → {{ historyScoreAfter(row) }}
+                      <em class="history-sync synced">已同步</em>
+                    </template>
+                    <template v-else>
+                      {{ row.ratingBefore ?? '—' }} → {{ row.ratingAfter ?? '—' }}
+                    </template>
                   </span>
                 </template>
               </el-table-column>
@@ -1351,6 +1390,7 @@ watch(
       :source="dialogSession.source"
       @close="closeOptimize"
       @finished="onOptimizeDialogFinished"
+      @refreshed="loadHistory"
       @draft-confirmed="onHistoryDraftConfirmed"
     />
     <RichContentDraftDialog
@@ -1516,6 +1556,9 @@ watch(
 .collapse-title { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
 .history-table :deep(.el-table__inner-wrapper::before) { display: none; }
 .history-rating { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.history-sync { font-style: normal; font-size: 11px; font-weight: 600; color: #8a5308; margin-left: 3px; }
+.history-sync.unchanged, .history-sync.synced { color: #257b46; }
+.history-sync.failed { color: #a82b2b; }
 .history-draft-btn { margin-top: 4px; border: 1px solid #b9d0ff; border-radius: 6px; background: #f2f7ff; color: #1c56d6; padding: 2px 8px; font-size: 11px; font-weight: 650; cursor: pointer; }
 .history-draft-missing { display: block; margin-top: 4px; color: #a56810; font-size: 11px; }
 

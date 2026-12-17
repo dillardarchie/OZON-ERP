@@ -222,6 +222,39 @@ export interface OptimizeScopeSnapshot {
   retry?: boolean
 }
 
+/** Expected-score sync state projected onto online-product rows / history / progress. */
+export type ScoreSyncState = 'pending' | 'synced' | 'unchanged' | 'failed' | 'superseded' | ''
+
+export interface ListingOptimizationStatus {
+  status: string
+  at: string | null
+  recordId: number | null
+  /** Official Ozon content total when this attempt started. */
+  scoreBefore?: number | null
+  /** Projected total shown as 预计 only while pending/failed; null once settled. */
+  scoreExpected?: number | null
+  /** True once the official readback settled (synced or confirmed unchanged). */
+  scoreSynced?: boolean
+  /** Official score after settlement (synced = new score, unchanged = current score). */
+  scoreActual?: number | null
+  scoreSyncState?: ScoreSyncState | 'checking' | null
+  scoreSyncDueAt?: string | null
+  scoreSyncLastAt?: string | null
+  scoreSyncError?: string
+  scoreSyncSettledAt?: string | null
+}
+
+export interface ScoreSyncStatusItem {
+  id: number
+  contentScore?: number | null
+  optimizationStatus?: ListingOptimizationStatus | null
+}
+
+export interface ScoreSyncStatusResponse {
+  items: ScoreSyncStatusItem[]
+  records?: Array<{ id: number; optimizationStatus?: ListingOptimizationStatus | null }>
+}
+
 /** 批量任务进度行（既有 /api/content-optimizer/batch/progress/{groupId} 的 items[]，字段与 BatchOptimizeDialog 历史实现对齐）。 */
 export interface BatchProgressItem {
   id: number
@@ -234,6 +267,11 @@ export interface BatchProgressItem {
   scoreBefore?: number | null
   scoreExpected?: number | null
   scoreSynced?: boolean
+  scoreActual?: number | null
+  scoreSyncState?: ScoreSyncState | 'checking' | null
+  scoreSyncDueAt?: string | null
+  scoreSyncLastAt?: string | null
+  scoreSyncError?: string | null
   stage?: string
   status: string
   note?: string

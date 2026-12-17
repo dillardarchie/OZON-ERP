@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
 from ..online_products import reverse, service as op_service
-from . import attribute_review, attributes as attribute_plan, media_plan, product_context, rating, rich_content_ai, rule_engine
+from . import attribute_review, attributes as attribute_plan, listing_status, media_plan, product_context, rating, rich_content_ai, rule_engine, score_sync
 from .models import ContentOptimizeDraft, ContentOptimizeRecord
 from .scoring import adapter as scoring_adapter, contract as scoring_contract, engine as scoring_engine
 
@@ -1114,6 +1114,7 @@ def create_rich_draft(session: Session, item_id: int, actions: Any = None, *,
         record.started_at = datetime.now()
         session.add(record)
         session.flush()
+        score_sync.supersede_older(session, record)
     generated = _generate_rich_draft_material(
         session, item, flags_raw=flags_raw, record=record, image_filters=image_ids,
         layout=layout, overwrite_existing=overwrite_existing,
@@ -1348,6 +1349,7 @@ def confirm_draft(session: Session, draft_id: int, *, version: int, content_hash
         record.flags = json.dumps({"optimizeRichContent": True}, ensure_ascii=False)
         session.add(record)
         session.flush()
+        score_sync.supersede_older(session, record)
         draft.record_id = record.id
     try:
         platform = _platform_state(record)
@@ -1392,6 +1394,7 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     record.status = "checking"
     session.add(record)
     session.flush()
+    score_sync.supersede_older(session, record)
 
     try:
         data = fetch_product_data(session, item)
@@ -1993,9 +1996,12 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
 
     platform["localWarnings"] = local_warnings
     projection = _score_projection(card, platform, done)
-    if projection:
-        platform["scorePlan"] = projection
     outcome = _job_outcome(platform, bool(warnings))
+    # Only a confirmed online write entering a finished state creates an expected-score task.
+    # Rich-content pending_review / pending_submission or unconfirmed writes never show 预计.
+    sync_eligible = bool(projection) and _confirmed_write(platform) and outcome in {"done", "partial"}
+    if projection and sync_eligible:
+        platform["scorePlan"] = projection
     record.status = outcome
     note = _result_note(report, {"optimizeAttributes": True} if history_skip else flags, done)
     card_state = platform.get("card")
@@ -2016,6 +2022,8 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     if _confirmed_write(platform):
         stage("rating")
     _observe_rating(record, platform, credentials)
+    if sync_eligible and projection and record.rating_after is None:
+        score_sync.schedule_new_sync(record, projection, now=record.finished_at)
     _checkpoint(record, platform)
     result = {"status": record.status, "note": note, "warning": record.error,
               "report": report, "taskId": record.session_id or platform.get("attributes", {}).get("taskId", ""),
@@ -2245,7 +2253,8 @@ def _job_outcome(platform: dict[str, Any], warnings: bool) -> str:
     return "failed" if warnings or card == "failed" or attrs == "failed" else "skipped"
 
 
-def _observe_rating(record: ContentOptimizeRecord, platform: dict[str, Any], credentials: dict[str, str]) -> None:
+def _observe_rating(record: ContentOptimizeRecord, platform: dict[str, Any],
+                    credentials: dict[str, str]) -> dict[str, Any]:
     state = platform.setdefault("rating", {})
     group = platform.get("attributeGroup")
     attrs = platform.get("attributes") or {}
@@ -2262,14 +2271,16 @@ def _observe_rating(record: ContentOptimizeRecord, platform: dict[str, Any], cre
             group.update(status="not_written", message="本次尚无已确认新增的属性。")
     if record.status == "pending_submission":
         state.update(status="waiting_write", message="等待 Ozon 确认写入，之后再读回平台分。")
-        return
+        return {}
+    sync_active = str(getattr(record, "score_sync_state", "") or "") in score_sync.ACTIVE_STATES
     read_total = _confirmed_write(platform) and (
-        state.get("status") != "observed"
+        sync_active
+        or state.get("status") != "observed"
         or (platform.get("scorePlan") and record.rating_after is None))
     read_group = group is not None and group_confirmed and group.get("status") != "observed"
     groups = _score_groups_to_read(platform)
     if not (read_total or read_group or groups):
-        return
+        return {}
     sku = attribute_plan.positive_id(platform.get("sku"))
     try:
         latest = rating.fetch(sku, credentials)
@@ -2281,6 +2292,7 @@ def _observe_rating(record: ContentOptimizeRecord, platform: dict[str, Any], cre
         rating.apply_attribute_observation(latest, group)
     for key in groups:
         rating.apply_group_observation(latest, platform["scoreGroups"][key], key)
+    return latest
 
 
 def _score_groups_to_read(platform: dict[str, Any]) -> list[str]:
@@ -2296,12 +2308,20 @@ def _score_groups_to_read(platform: dict[str, Any]) -> list[str]:
 
 
 def _refreshable(record: ContentOptimizeRecord, platform: dict[str, Any]) -> bool:
+    sync_state = str(getattr(record, "score_sync_state", "") or "")
+    sync_pending = sync_state in score_sync.ACTIVE_STATES
+    sync_settled = sync_state in {score_sync.SYNCED, score_sync.UNCHANGED, score_sync.SUPERSEDED}
+    legacy_projection_pending = (
+        not sync_settled and record.rating_after is None
+        and bool(isinstance(platform.get("scorePlan"), dict) or getattr(record, "score_expected", None) is not None)
+    )
     return bool(platform and record.finished_at and record.store_id and record.ozon_product_id and record.offer_id and (
-        record.status == "pending_submission"
+        sync_pending
+        or record.status == "pending_submission"
         or any(row.get("status") in media_plan.READBACK_STATES for row in (platform.get("media") or {}).values())
         or platform.get("attributes", {}).get("status") == "not_applied"
         # 预计分还在等官方同步：允许刷新把真实评级读回来。
-        or (platform.get("scorePlan") and record.rating_after is None)
+        or legacy_projection_pending
         or (_confirmed_write(platform) and attribute_plan.positive_id(platform.get("sku"))
             and (_score_groups_to_read(platform) or platform.get("rating", {}).get("status") != "observed"
                  or (platform.get("attributes", {}).get("verifiedCount") and "attributeGroup" in platform
@@ -2315,7 +2335,9 @@ def refresh_history_record(session: Session, record_id: int) -> dict[str, Any] |
         return None
     platform = _platform_state(record)
     if not _refreshable(record, platform):
-        return history_row(record)
+        row = history_row(record)
+        row["optimizationStatus"] = listing_status.record_status(record)
+        return row
     client_id, api_key, _, store_id = op_service.get_store_info(session, record.store_id)
     if not client_id or not api_key or store_id != record.store_id:
         raise ValueError("原店铺凭证不可用，未查询 Ozon。")
@@ -2355,10 +2377,13 @@ def refresh_history_record(session: Session, record_id: int) -> dict[str, Any] |
         if attrs.get("status") == "not_applied":
             record.result_note += " 属性回读确认 0 项新增。"
         record.error = "；".join(platform.get("localWarnings") or [])
-    _observe_rating(record, platform, credentials)
+    latest = _observe_rating(record, platform, credentials)
+    score_sync.apply_observation(session, record, latest, manual=True, conditional_state=None, commit=False)
     _checkpoint(record, platform)
     session.commit()
-    return history_row(record)
+    row = history_row(record)
+    row["optimizationStatus"] = listing_status.record_status(record)
+    return row
 
 
 def has_successful_history(session: Session, sku: str, store_id: int | None = None) -> bool:
@@ -2417,7 +2442,16 @@ def history_row(row: ContentOptimizeRecord) -> dict[str, Any]:
         status = "partial"  # Historical records used the card result alone.
     plan = platform.get("scorePlan") if isinstance(platform.get("scorePlan"), dict) else {}
     score_before = row.rating_before if row.rating_before is not None else plan.get("before")
-    score_expected = row.rating_after if row.rating_after is not None else plan.get("expected")
+    scores = listing_status._score_fields(
+        row.rating_before, row.rating_after, row.report_after,
+        getattr(row, "score_expected", None), getattr(row, "score_sync_state", ""),
+        getattr(row, "score_sync_due_at", None), getattr(row, "score_sync_last_at", None),
+        getattr(row, "score_sync_error", ""),
+    )
+    score_expected = scores.get("scoreExpected")
+    score_synced = bool(scores.get("scoreSynced", row.rating_after is not None))
+    score_actual = scores.get("scoreActual")
+    score_sync_state = scores.get("scoreSyncState", "")
     draft = platform.get("draft") if isinstance(platform.get("draft"), dict) else {}
     rich_content = (platform.get("media") or {}).get("richContent") or {}
     draft_id = draft.get("id") or rich_content.get("draftId")
@@ -2433,7 +2467,13 @@ def history_row(row: ContentOptimizeRecord) -> dict[str, Any]:
         "ratingBefore": row.rating_before, "ratingAfter": row.rating_after,
         "scoreBefore": round(float(score_before), 1) if score_before is not None else None,
         "scoreExpected": round(float(score_expected), 1) if score_expected is not None else None,
-        "scoreSynced": row.rating_after is not None,
+        "scoreSynced": score_synced,
+        "scoreActual": score_actual,
+        "scoreSyncState": score_sync_state or None,
+        "scoreSyncDueAt": scores.get("scoreSyncDueAt"),
+        "scoreSyncLastAt": scores.get("scoreSyncLastAt"),
+        "scoreSyncError": scores.get("scoreSyncError"),
+        "scoreSyncSettledAt": row.score_sync_settled_at.strftime("%Y-%m-%d %H:%M:%S") if getattr(row, "score_sync_settled_at", None) else None,
         "platformRating": platform.get("rating") or None, "canRefresh": _refreshable(row, platform),
         "attributes": {key: attrs[key] for key in ("status", "taskId", "message", "verifiedCount", "preservedCount", "verifiedIds", "preservedIds", "readAt")
                        if key in attrs} if attrs else None,
