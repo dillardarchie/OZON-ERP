@@ -253,10 +253,15 @@ def test_per_warehouse_stock_and_price_detail_sync(api_client, monkeypatch):
     monkeypatch.setattr(ozon_client, "list_warehouses", lambda **kw: {"warehouses": [{"warehouse_id": 11, "name": "OGL", "status": "created", "warehouse_type": "ogl"}, {"warehouse_id": 22, "name": "ural", "status": "created", "warehouse_type": "rfbs", "is_rfbs": True}]})
     monkeypatch.setattr(ozon_client, "get_product_prices", lambda **kw: [{
         "offer_id": "offer-1", "product_id": 1001,
-        "price": {"price": "1200", "old_price": "1500", "marketing_seller_price": "1180", "min_price": "1100", "currency_code": "CNY", "auto_action_enabled": True},
+        "price": {"price": "1200", "old_price": "1500", "marketing_seller_price": "1180", "min_price": "1100", "currency_code": "CNY", "auto_action_enabled": True, "auto_add_to_ozon_actions_list_enabled": True},
         "commissions": {},
         "price_indexes": {"color_index": "COLOR_INDEX_RED", "external_index_data": {"min_price": 900}},
-        "marketing_actions": {"current_period_to": "2026-12-18 12:59"},
+        "marketing_actions": {
+            "actions": [{"title": "冬季大促", "value": 10, "date_from": "2026-12-10T00:00:00Z", "date_to": "2026-12-20T23:59:59Z"}],
+            "current_period_from": "2026-12-10 00:00",
+            "current_period_to": "2026-12-18 12:59",
+            "ozon_actions_exist": True,
+        },
     }])
     api_client.post("/api/online-products/sync", json={"storeId": str(store["id"])})
     item = api_client.get("/api/online-products").json()["list"][0]
@@ -269,6 +274,14 @@ def test_per_warehouse_stock_and_price_detail_sync(api_client, monkeypatch):
     detail = item["priceDetail"]
     assert detail["promoPrice"] == 1180 and detail["competitorPrice"] == 900
     assert detail["minPrice"] == 1100 and detail["priceIndexColor"] == "COLOR_INDEX_RED"
+    assert detail["priceIndexKey"] == "RED" and detail["priceIndexLabel"] == "不利"
+    assert detail["marketingActions"][0]["title"] == "冬季大促"
+    assert detail["marketingActions"][0]["value"] == 10
+    assert detail["marketingPeriodFrom"] == "2026-12-10 00:00"
+    assert detail["marketingPeriodTo"] == "2026-12-18 12:59"
+    assert detail["ozonActionsExist"] is True
+    assert detail["autoAddToOzonActionsListEnabled"] is True
+    assert detail["autoActionEnabled"] is True
 
     monkeypatch.setattr(ozon_client, "list_warehouses", lambda **kw: {"warehouses": [
         {"warehouse_id": 11, "name": "OGL", "status": "created", "warehouse_type": "ogl"},

@@ -681,12 +681,49 @@ def content_rating_payload(sku: Any, rating: Any, raw_groups: Any, synced_at: st
     }
 
 
+_PRICE_INDEX_LABELS = {
+    "RED": "不利",
+    "YELLOW": "一般",
+    "GREEN": "有利",
+    "SUPER": "超有利",
+    "WITHOUT_INDEX": "暂无指数",
+}
+
+
+def normalize_price_index(value: Any) -> str:
+    """Ozon 价格指数枚举归一：兼容 COLOR_INDEX_ 前缀与 SUPER，空/WITHOUT_INDEX 原样归一。"""
+    raw = str(value or "").strip().upper()
+    if raw.startswith("COLOR_INDEX_"):
+        raw = raw[len("COLOR_INDEX_"):]
+    if raw in ("", "NONE", "NO_INDEX"):
+        return "WITHOUT_INDEX" if raw in ("NONE", "NO_INDEX") else ""
+    return raw
+
+
+def price_index_label(value: Any) -> str:
+    return _PRICE_INDEX_LABELS.get(normalize_price_index(value), "")
+
+
 def price_detail_payload(item: dict[str, Any], sale_schema: str = "") -> dict[str, Any]:
-    """v5/product/info/prices 的 item → 卖家后台式价格明细。"""
+    """v5/product/info/prices 的 item → 卖家后台式价格明细。
+
+    口径说明：
+    - ``promoPrice`` 来自 ``marketing_seller_price``，是卖家活动后的**上限价**，
+      不是最终结算价；保留旧字段名以兼容历史前端/缓存。
+    - ``autoActionEnabled`` 来自 ``auto_action_enabled``（自动应用活动），
+      **不等于**已参与 Ozon 促销活动；是否参与以 ``marketingActions`` 非空
+      或活动接口解析结果为准。
+    - ``priceIndexColor`` 保留 Ozon 原值；另给 ``priceIndexKey``/``priceIndexLabel``
+      兼容 COLOR_INDEX_ 前缀与 SUPER。
+    """
     price = item.get("price") or {}
     commissions = item.get("commissions") or {}
     marketing = item.get("marketing_actions") or {}
+    if not isinstance(marketing, dict):
+        marketing = {}
     indexes = item.get("price_indexes") or {}
+    if not isinstance(indexes, dict):
+        indexes = {}
 
     sale_price = _num(price.get("price")) or 0.0
     schema_key = (sale_schema or "").strip().lower()
@@ -707,22 +744,69 @@ def price_detail_payload(item: dict[str, Any], sale_schema: str = "") -> dict[st
     if price.get("auto_action_enabled") or marketing.get("actions"):
         valid_until = marketing.get("current_period_to")
 
+    marketing_actions: list[dict[str, Any]] = []
+    raw_actions = marketing.get("actions")
+    if isinstance(raw_actions, list):
+        for action in raw_actions:
+            if not isinstance(action, dict):
+                continue
+            marketing_actions.append(
+                {
+                    "title": str(action.get("title") or ""),
+                    "value": action.get("value"),
+                    "dateFrom": action.get("date_from") or "",
+                    "dateTo": action.get("date_to") or "",
+                }
+            )
+
+    raw_color = indexes.get("color_index") or ""
+    normalized_color = normalize_price_index(raw_color)
+
     return {
         "offerId": item.get("offer_id") or "",
         "productId": item.get("product_id"),
-        "currency": price.get("currency_code") or "CNY",
+        "currency": price.get("currency_code") or "",
         "salePrice": sale_price,
         "oldPrice": _num(price.get("old_price")) or 0.0,
         "promoPrice": _num(price.get("marketing_seller_price")) or 0.0,
         "minPrice": _num(price.get("min_price")) or 0.0,
         "minPriceValidUntil": valid_until,
+        "marketingPeriodFrom": marketing.get("current_period_from") or None,
+        "marketingPeriodTo": marketing.get("current_period_to") or None,
+        "marketingActions": marketing_actions,
+        "ozonActionsExist": bool(marketing.get("ozon_actions_exist")),
+        "autoAddToOzonActionsListEnabled": bool(price.get("auto_add_to_ozon_actions_list_enabled")),
         "commissionPercent": percent,
         "commissionAmount": round(sale_price * percent / 100, 2),
         "saleSchema": schema_key.upper() if schema_key else "",
         "competitorPrice": competitor_price or None,
-        "priceIndexColor": indexes.get("color_index") or "",
+        "priceIndexColor": raw_color,
+        "priceIndexKey": normalized_color,
+        "priceIndexLabel": _PRICE_INDEX_LABELS.get(normalized_color, ""),
         "ozonIndexPrice": _num(ozon_index.get("min_price")),
         "ozonIndexCurrency": ozon_index.get("min_price_currency") or "",
         "autoActionEnabled": bool(price.get("auto_action_enabled")),
         "syncedAt": _now(),
+    }
+
+
+def promotion_summary_from_price_detail(detail: Any) -> dict[str, Any]:
+    """从 priceDetail 缓存派生列表促销摘要（仅 marketingActions 非空才算已参与活动）。"""
+    if not isinstance(detail, dict):
+        return {"hasPromotion": False, "promotionCount": 0, "promotionTitles": []}
+    actions = detail.get("marketingActions")
+    titles: list[str] = []
+    count = 0
+    if isinstance(actions, list):
+        for action in actions:
+            if not isinstance(action, dict):
+                continue
+            count += 1
+            title = str(action.get("title") or "").strip()
+            if title:
+                titles.append(title)
+    return {
+        "hasPromotion": count > 0,
+        "promotionCount": count,
+        "promotionTitles": titles,
     }

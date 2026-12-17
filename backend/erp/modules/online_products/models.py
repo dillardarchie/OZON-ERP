@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, Integer, JSON, String, Text, func
+from sqlalchemy import DateTime, Float, Index, Integer, JSON, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -69,3 +69,38 @@ class OnlineAttributeEdit(Base):
     message: Mapped[str] = mapped_column(Text, default="")
     items: Mapped[list] = mapped_column(JSONField)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+
+
+class OnlinePromotionExit(Base):
+    """促销退出请求/审计记录（幂等主键 = 前端生成的 requestId）。"""
+
+    __tablename__ = "online_promotion_exits"
+    __table_args__ = (
+        Index("ux_online_promotion_exits_request_id", "id", unique=True),
+        Index(
+            "ix_online_promotion_exits_store_product_created",
+            "store_id",
+            "ozon_product_id",
+            "created_at",
+        ),
+        Index("ix_online_promotion_exits_status", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    store_id: Mapped[int] = mapped_column(Integer, default=0)
+    online_product_id: Mapped[int] = mapped_column(Integer, default=0)
+    ozon_product_id: Mapped[str] = mapped_column(String(64), default="")
+    offer_id: Mapped[str] = mapped_column(String(128), default="")
+    action_id: Mapped[str] = mapped_column(String(32), default="")
+    action_title: Mapped[str] = mapped_column(String(255), default="")
+    action_type: Mapped[str] = mapped_column(String(64), default="")
+    exit_mode: Mapped[str] = mapped_column(String(24), default="")
+    status: Mapped[str] = mapped_column(String(24), default="submitting")
+    request_hash: Mapped[str] = mapped_column(String(64), default="")
+    request_payload: Mapped[dict | None] = mapped_column(JSONField, nullable=True)
+    response_payload: Mapped[dict | None] = mapped_column(JSONField, nullable=True)
+    error_code: Mapped[str] = mapped_column(String(64), default="")
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    operator: Mapped[str] = mapped_column(String(64), default="system")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

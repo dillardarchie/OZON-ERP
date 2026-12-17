@@ -21,6 +21,7 @@ import BatchOptimizeDialog from '../components/BatchOptimizeDialog.vue'
 import MaterialsAutofillDialog from '../components/MaterialsAutofillDialog.vue'
 import ContentRatingDialog from '../components/ContentRatingDialog.vue'
 import PriceDetailDialog from '../components/PriceDetailDialog.vue'
+import PromotionDetailDialog from '../components/PromotionDetailDialog.vue'
 import ProductOptimizationStatus, { type ListingOptimizationStatus } from '../components/ProductOptimizationStatus.vue'
 import { writeSelectionHandoff } from '../composables/useScoreOptimizeFlow'
 import {
@@ -31,7 +32,7 @@ import {
   loadTaskRegistry,
   removeTask,
 } from '../composables/scoreTaskStore'
-import type { OptimizeScopeItem } from '../types'
+import type { ExitPromotionResponse, OnlinePriceDetail, OptimizeScopeItem } from '../types'
 
 interface WarehouseItem {
   warehouseId: string
@@ -52,20 +53,7 @@ interface OnlineItem {
   contentScore: number | null
   optimizationStatus?: ListingOptimizationStatus
   contentGroups?: { groups?: unknown[]; rating?: number; syncedAt?: string } | null
-  priceDetail?: {
-    salePrice?: number | null
-    oldPrice?: number | null
-    promoPrice?: number | null
-    minPrice?: number | null
-    minPriceValidUntil?: string | null
-    commissionPercent?: number | null
-    commissionAmount?: number | null
-    saleSchema?: string
-    competitorPrice?: number | null
-    priceIndexColor?: string
-    currency?: string
-    syncedAt?: string
-  } | null
+  priceDetail?: OnlinePriceDetail | null
   status: string
   price: number
   originalPrice: number
@@ -87,6 +75,7 @@ interface OnlineItem {
   sourceLink: string
   sourceName: string
   ozonStatus: string
+  ozonProductId?: string
 }
 
 const STATUS_TABS = [
@@ -150,7 +139,7 @@ const COLUMN_DEFS = [
   { key: 'group', label: '分组', width: 84, defaultHidden: true },
   { key: 'score', label: '内容评分', width: 86 },
   { key: 'optimization', label: '优化状态', width: 96 },
-  { key: 'status', label: '产品状态', width: 88 },
+  { key: 'status', label: '产品状态', width: 104 },
   { key: 'price', label: '价格', width: 112 },
   { key: 'sales', label: '销量', width: 64, defaultHidden: true },
   { key: 'stock', label: '库存', width: 142 },
@@ -667,9 +656,15 @@ function saleOf(row: OnlineItem): number {
 function oldOf(row: OnlineItem): number {
   return Number(row.priceDetail?.oldPrice ?? row.originalPrice ?? 0)
 }
-function promoOf(row: OnlineItem): number {
+/** 促销上限价（marketing_seller_price）：缺失返回 null，不再回落售价冒充促销价。 */
+function promoOf(row: OnlineItem): number | null {
   const promo = Number(row.priceDetail?.promoPrice ?? 0)
-  return promo > 0 ? promo : saleOf(row)
+  return promo > 0 ? promo : null
+}
+function priceWithCurrency(value: number | null | undefined, row: OnlineItem): string {
+  if (value == null || Number(value) <= 0) return '--'
+  const cur = currencyOf(row)
+  return `${money(value)}${cur ? ' ' + cur : ''}`
 }
 function competitorOf(row: OnlineItem): number | null {
   const value = row.priceDetail?.competitorPrice
@@ -680,7 +675,11 @@ function minOf(row: OnlineItem): number | null {
   return value == null || Number(value) <= 0 ? null : Number(value)
 }
 function minValidOf(row: OnlineItem): string {
-  const raw = String(row.priceDetail?.minPriceValidUntil || '').trim()
+  const detail = row.priceDetail
+  if (!detail) return ''
+  const hasMarketing = detail.autoActionEnabled || (Array.isArray(detail.marketingActions) && detail.marketingActions.length > 0)
+  if (!hasMarketing) return ''
+  const raw = String(detail.minPriceValidUntil || '').trim()
   if (!raw) return ''
   return raw.replace('T', ' ').slice(0, 16)
 }
@@ -689,26 +688,76 @@ function optionalMoney(value: number | null | undefined) {
   return value == null || Number(value) <= 0 ? '--' : money(value)
 }
 
-/** 币种：取价格明细里的真实 currency_code，缺省按本 ERP 的人民币口径显示 CNY。 */
+/** 币种：取价格明细里的真实 currency_code；缺失不默认回落 CNY。 */
 function currencyOf(row: OnlineItem) {
-  const code = String(row.priceDetail?.currency || '').trim().toUpperCase()
-  return code || 'CNY'
+  return String(row.priceDetail?.currency || '').trim().toUpperCase()
 }
 
 /**
- * Ozon 官方价格指数颜色 → 有利 / 一般 / 不利。
- * Ozon 实际返回的是带前缀的枚举（COLOR_INDEX_RED / COLOR_INDEX_GREEN / COLOR_INDEX_YELLOW），
- * WITHOUT_INDEX 表示 Ozon 尚未给出指数，此时不显示标签（不臆测）。
+ * Ozon 官方价格指数颜色 → 超有利 / 有利 / 一般 / 不利。
+ * 兼容 COLOR_INDEX_ 前缀与 SUPER；WITHOUT_INDEX/空表示暂无指数（不显示标签，不臆测）。
  */
-function priceIndexTag(row: OnlineItem): { text: string; kind: 'good' | 'mid' | 'bad' } | null {
-  const raw = String((row.priceDetail as Record<string, unknown> | null | undefined)?.priceIndexColor ?? '')
-    .trim()
-    .toUpperCase()
+function priceIndexTag(row: OnlineItem): { text: string; kind: 'super' | 'good' | 'mid' | 'bad' } | null {
+  const detail = row.priceDetail as Record<string, unknown> | null | undefined
+  const raw = String(detail?.priceIndexKey || detail?.priceIndexColor || '').trim().toUpperCase()
   const color = raw.startsWith('COLOR_INDEX_') ? raw.slice('COLOR_INDEX_'.length) : raw
+  if (color === 'SUPER') return { text: '超有利', kind: 'super' }
   if (color === 'GREEN') return { text: '有利', kind: 'good' }
   if (color === 'YELLOW') return { text: '一般', kind: 'mid' }
   if (color === 'RED') return { text: '不利', kind: 'bad' }
   return null
+}
+
+// ===== 促销活动详情与退出 =====
+const promotionItem = ref<OnlineItem | null>(null)
+function promotionInfo(row: OnlineItem): { count: number; titles: string[] } {
+  const actions = row.priceDetail?.marketingActions
+  if (!Array.isArray(actions) || !actions.length) return { count: 0, titles: [] }
+  const titles = actions
+    .map((action) => String(action?.title || '').trim())
+    .filter(Boolean)
+  return { count: actions.length, titles }
+}
+function openPromotions(row: OnlineItem) {
+  promotionItem.value = row
+}
+function onPromotionExited(resp: ExitPromotionResponse) {
+  const id = promotionItem.value?.id ?? resp?.promotions?.itemId
+  const row = rows.value.find((item) => String(item.id) === String(id))
+  if (row) {
+    let nextDetail: OnlinePriceDetail = { ...(row.priceDetail || {}) }
+    if (resp?.priceDetail) nextDetail = { ...nextDetail, ...resp.priceDetail }
+    if (resp?.promotions?.priceBreakdown) {
+      const pb = resp.promotions.priceBreakdown
+      nextDetail = {
+        ...nextDetail,
+        salePrice: pb.sale,
+        oldPrice: pb.old ?? 0,
+        promoPrice: pb.promo ?? 0,
+        minPrice: pb.min ?? 0,
+        minPriceValidUntil: pb.minValidUntil,
+        priceIndexColor: pb.priceIndexColor,
+        priceIndexKey: pb.priceIndexKey,
+        priceIndexLabel: pb.priceIndexLabel,
+        currency: pb.currency,
+      }
+    }
+    if (resp?.promotions) {
+      const promos = resp.promotions.promotions || []
+      nextDetail = {
+        ...nextDetail,
+        marketingActions: promos.map((promo) => ({
+          title: promo.title,
+          value: promo.discountValue,
+          dateFrom: promo.dateFrom,
+          dateTo: promo.dateTo,
+        })),
+      }
+    }
+    row.priceDetail = nextDetail
+    if (promotionItem.value?.id === row.id) promotionItem.value = row
+  }
+  void load(true)
 }
 
 // ===== BCS 库存列：总量 + 铅笔直改弹窗（按仓）+ 查看更多明细 =====
@@ -1484,13 +1533,24 @@ onBeforeUnmount(() => {
               <ProductOptimizationStatus :result="row.optimizationStatus" :retry-disabled="busy"
                 @retry="retryOptimization(row)" />
             </td>
-            <td v-if="visibleColumns.status"><span class="status-badge" :class="`s-${row.status}`">{{ STATUS_LABELS[row.status] || row.status }}</span></td>
+            <td v-if="visibleColumns.status" class="status-col">
+              <span class="status-badge" :class="`s-${row.status}`">{{ STATUS_LABELS[row.status] || row.status }}</span>
+              <button
+                v-if="promotionInfo(row).count > 0"
+                class="promo-entry"
+                type="button"
+                :title="promotionInfo(row).titles.join('、') || '查看已参与促销活动'"
+                @click="openPromotions(row)"
+              >
+                已参与促销活动<span v-if="promotionInfo(row).count > 1">（{{ promotionInfo(row).count }}）</span> · <span class="promo-link">详情</span>
+              </button>
+            </td>
             <td v-if="visibleColumns.price" class="price-col bcs-price">
               <div class="bcs-price-lines">
                 <div class="bcs-price-row"><span class="bcs-price-label">销售价格</span><span class="bcs-price-value">{{ money(saleOf(row)) }} {{ currencyOf(row) }}</span></div>
                 <div class="bcs-price-row"><span class="bcs-price-label">划线价格</span><span class="bcs-old-value">{{ money(oldOf(row)) }} {{ currencyOf(row) }}</span></div>
                 <template v-if="expandedPrice.has(row.id)">
-                  <div class="bcs-price-row"><span class="bcs-price-label">促销价格</span><span class="bcs-price-value">{{ money(promoOf(row)) }} {{ currencyOf(row) }}</span></div>
+                  <div class="bcs-price-row"><span class="bcs-price-label" title="卖家促销上限价（marketing_seller_price），非最终结算价">促销价格</span><span class="bcs-price-value">{{ priceWithCurrency(promoOf(row), row) }}</span></div>
                   <div class="bcs-price-row"><span class="bcs-price-label">对手价格</span><span class="bcs-price-value">{{ optionalMoney(competitorOf(row)) }}</span></div>
                   <div class="bcs-price-row"><span class="bcs-price-label">最低价格</span><span class="bcs-price-value">{{ optionalMoney(minOf(row)) }}</span></div>
                   <div class="bcs-price-row"><span class="bcs-price-label">最低价有效期</span><span class="bcs-price-value bcs-ellipsis" :title="minValidOf(row)">{{ minValidOf(row) }}</span></div>
@@ -1710,11 +1770,11 @@ onBeforeUnmount(() => {
           <div><span>SKU</span><b>{{ detailItem.sku }}</b></div>
           <div class="full"><span>标题</span><b>{{ detailItem.title }}</b></div>
           <div><span>状态</span><b>{{ STATUS_LABELS[detailItem.status] || detailItem.status }}</b></div>
-          <div><span>销售价格</span><b>{{ money(detailItem.price) }} {{ currencyOf(detailItem) }}</b></div>
-          <div><span>促销价格</span><b>{{ money(promoOf(detailItem)) }} {{ currencyOf(detailItem) }}</b></div>
+          <div><span>销售价格</span><b>{{ money(saleOf(detailItem)) }} {{ currencyOf(detailItem) }}</b></div>
+          <div><span>促销价格</span><b>{{ priceWithCurrency(promoOf(detailItem), detailItem) }}</b></div>
           <div><span>对手价格</span><b>{{ optionalMoney(competitorOf(detailItem)) }}</b></div>
           <div><span>最低价格</span><b>{{ optionalMoney(minOf(detailItem)) }}</b></div>
-          <div><span>价格指数</span><b>{{ priceIndexTag(detailItem)?.text || '无价格指数' }}</b></div>
+          <div><span>价格指数</span><b>{{ priceIndexTag(detailItem)?.text || '暂无价格指数' }}</b></div>
           <div><span>库存</span><b>{{ detailItem.stock }}</b></div>
           <div class="full"><span>分仓明细</span><b>{{ stocksText(detailItem) }}</b></div>
           <div><span>店铺</span><b>{{ detailItem.store }}</b></div>
@@ -1777,6 +1837,15 @@ onBeforeUnmount(() => {
       :item="priceItem"
       @close="priceItem = null"
       @edit="editPriceFromDetail"
+    />
+
+    <!-- 促销活动详情与退出 -->
+    <PromotionDetailDialog
+      v-if="promotionItem"
+      :key="promotionItem.id"
+      :item="promotionItem"
+      @close="promotionItem = null"
+      @exited="onPromotionExited"
     />
 
     <!-- 悬停和点击展示相同的完整内容评级，鼠标可进入面板操作 -->
@@ -2040,9 +2109,14 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#1a73e8;box-sh
 .bcs-ellipsis{display:inline-block;max-width:88px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
 .bcs-price-foot{display:flex;align-items:center;gap:8px;margin-top:2px}
 .bcs-index{display:inline-flex;align-items:center;gap:3px;font-size:12px}
+.bcs-index.super{color:#0b6b2e;font-weight:600}
 .bcs-index.good{color:#00b42a}
 .bcs-index.mid{color:#ff7d00}
 .bcs-index.bad{color:#f53c14}
+.status-col{white-space:nowrap;overflow:hidden}
+.promo-entry{display:block;max-width:100%;margin:3px 0 0;padding:0;border:0;background:none;font:inherit;font-size:11px;line-height:1.3;color:#5a6a7d;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.promo-entry:hover .promo-link{text-decoration:underline}
+.promo-link{color:#1a73e8}
 .bcs-no-index{font-size:12px;color:#c9cdd4}
 /* td 保持 table-cell，vertical-align:middle 才能在整行高度内上下居中；列内排版交给内层 flex。 */
 .bcs-stock{position:relative;vertical-align:middle;white-space:nowrap;font-size:12px;padding:10px;text-align:center}

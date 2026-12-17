@@ -19,7 +19,7 @@ from ...core.database import get_session
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
 from ..content_optimizer.listing_status import list_statuses
-from . import attribute_edits, reverse, service
+from . import attribute_edits, promotions, reverse, service
 
 router = APIRouter(prefix="/api/online-products", tags=["online-products"])
 
@@ -175,6 +175,51 @@ def refresh_attribute_edit(request_id: UUID, session: Session = Depends(get_sess
         return attribute_edits.refresh(session, str(request_id))
     except (attribute_edits.AttributeEditError, OzonAPIError) as exc:
         raise _attribute_edit_http_error(exc) from exc
+
+
+# ===== 促销活动详情与退出（Ozon Promos 有效接口） =====
+
+
+@router.get("/{item_id}/promotions", summary="商品促销活动详情")
+def get_online_product_promotions(
+    item_id: int,
+    refresh: bool = Query(default=False),
+    session: Session = Depends(get_session),
+):
+    try:
+        return promotions.get_promotion_detail(session, item_id, refresh=refresh)
+    except promotions.PromotionError as exc:
+        return promotions.error_response(exc)
+    except OzonAPIError as exc:
+        error = promotions._promotion_error_from_read(exc, "获取促销信息失败")
+        return promotions.error_response(error)
+
+
+@router.post("/{item_id}/promotions/exit", summary="退出商品促销活动")
+def exit_online_product_promotion(
+    item_id: int,
+    body: promotions.ExitPromotionRequest,
+    session: Session = Depends(get_session),
+):
+    try:
+        return promotions.exit_promotion(session, item_id, body, operator="system")
+    except promotions.PromotionError as exc:
+        return promotions.error_response(exc)
+    except OzonAPIError as exc:
+        error = promotions._promotion_error_from_read(exc, "退出促销失败")
+        return promotions.error_response(error)
+
+
+@router.get("/{item_id}/promotions/exits/{request_id}", summary="查询促销退出请求状态")
+def get_online_product_promotion_exit_status(
+    item_id: int,
+    request_id: str,
+    session: Session = Depends(get_session),
+):
+    try:
+        return promotions.get_exit_status(session, item_id, request_id)
+    except promotions.PromotionError as exc:
+        return promotions.error_response(exc)
 
 
 @router.get("/{item_id}", summary="在线商品详情")
