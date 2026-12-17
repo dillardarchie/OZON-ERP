@@ -42,6 +42,15 @@ PAGE_LIMIT = 100
 FORBIDDEN_DETAIL = "当前店铺 API 密钥无促销管理权限，请在 Ozon 卖家后台操作或更换密钥"
 RATE_LIMITED_DETAIL = "Ozon 请求过于频繁，请稍后重试"
 CREDENTIALS_MISSING_DETAIL = "未配置 Ozon API 凭证：请在店铺管理填写 Client ID 与 API Key"
+UNRESOLVED_ACTION_REASON = "活动归属暂未解析，请稍后刷新"
+INSTALLMENT_ACTION_UNSUPPORTED_REASON = (
+    "该活动为 Ozon 平台分期（Рассрочка）促销，Seller API 未提供退出入口，"
+    "不支持在 ERP 退出，请到 Ozon 卖家后台操作"
+)
+PLATFORM_ACTION_UNSUPPORTED_REASON = (
+    "该活动不在 Ozon Seller API 可管理的促销活动列表中（可能为平台分期/卡价或平台联合促销），"
+    "不支持在 ERP 退出，请到 Ozon 卖家后台操作"
+)
 
 
 class PromotionError(Exception):
@@ -325,7 +334,7 @@ def _build_promotion(
     if not action_id:
         exitable = False
         exit_mode = "unsupported"
-        disabled_reason = "活动归属暂未解析，请稍后刷新"
+        disabled_reason = UNRESOLVED_ACTION_REASON
     elif status == "ended":
         exitable = False
         exit_mode = "unsupported"
@@ -381,7 +390,22 @@ def _build_promotion(
     }
 
 
-def _fallback_promotion_from_marketing(marketing_action: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+def _fallback_disabled_reason(title: str, *, resolved: bool) -> str:
+    """区分“已确认不在可管理活动列表/不支持 API 退出”与“解析失败暂未解析”。"""
+    if not resolved:
+        return UNRESOLVED_ACTION_REASON
+    lowered = title.lower()
+    if "рассрочк" in lowered or "分期" in title or "installment" in lowered:
+        return INSTALLMENT_ACTION_UNSUPPORTED_REASON
+    return PLATFORM_ACTION_UNSUPPORTED_REASON
+
+
+def _fallback_promotion_from_marketing(
+    marketing_action: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    resolved: bool = False,
+) -> dict[str, Any]:
     title = str(marketing_action.get("title") or "")
     date_from = str(marketing_action.get("dateFrom") or "")
     date_to = str(marketing_action.get("dateTo") or "")
@@ -414,7 +438,7 @@ def _fallback_promotion_from_marketing(marketing_action: dict[str, Any], payload
         "source": "price_detail",
         "exitMode": "unsupported",
         "exitable": False,
-        "exitDisabledReason": "活动归属暂未解析，请稍后刷新",
+        "exitDisabledReason": _fallback_disabled_reason(title, resolved=resolved),
     }
 
 
@@ -449,6 +473,7 @@ def _build_promotion_detail(
     stale: bool,
     degraded: bool,
     message: str,
+    resolved: bool = False,
 ) -> dict[str, Any]:
     promotions: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -475,7 +500,7 @@ def _build_promotion_detail(
             title_key = str(raw.get("title") or "").strip().lower()
             if title_key and title_key in seen_titles:
                 continue
-            promotions.append(_fallback_promotion_from_marketing(raw, payload))
+            promotions.append(_fallback_promotion_from_marketing(raw, payload, resolved=resolved))
             if title_key:
                 seen_titles.add(title_key)
 
@@ -634,6 +659,17 @@ def _cached_matches(store_key: str, product_id: str) -> list[dict[str, Any]]:
     return list(cached.get("matches") or [])
 
 
+def _cached_resolution(store_key: str, product_id: str) -> tuple[bool, list[dict[str, Any]]]:
+    """返回 (是否已完成过活动商品解析, 匹配列表)；即使 0 匹配也代表已解析。"""
+    entry = _store_cache.get(store_key)
+    if not entry:
+        return False, []
+    cached = (entry.get("product_matches") or {}).get(str(product_id))
+    if not cached or float(cached.get("expires_at") or 0) <= time.time():
+        return False, []
+    return True, list(cached.get("matches") or [])
+
+
 def _normalize_cached_payload(cached_detail: dict[str, Any]) -> dict[str, Any]:
     payload = dict(cached_detail or {})
     if not isinstance(payload.get("marketingActions"), list):
@@ -655,7 +691,7 @@ def _detail_from_cache(
 ) -> dict[str, Any]:
     payload = _normalize_cached_payload(cached_detail)
     product_id = str(item.get("ozonProductId") or item.get("productId") or "")
-    matches = _cached_matches(store_key, product_id)
+    resolved, matches = _cached_resolution(store_key, product_id)
     return _build_promotion_detail(
         item,
         payload,
@@ -664,6 +700,7 @@ def _detail_from_cache(
         stale=stale,
         degraded=False,
         message=message,
+        resolved=resolved,
     )
 
 
@@ -735,6 +772,7 @@ def get_promotion_detail(session: Session, item_id: int, *, refresh: bool = Fals
 
     matches: list[dict[str, Any]] = []
     degraded = False
+    resolved = False
     message = ""
     try:
         matches = _resolve_product_matches(
@@ -743,6 +781,7 @@ def get_promotion_detail(session: Session, item_id: int, *, refresh: bool = Fals
             store_key,
             marketing_actions=payload.get("marketingActions") or [],
         )
+        resolved = True
     except OzonAPIError as exc:
         mapped = _promotion_error_from_read(exc, "获取促销活动信息失败")
         if mapped.status_code in (403, 429):
@@ -758,6 +797,7 @@ def get_promotion_detail(session: Session, item_id: int, *, refresh: bool = Fals
         stale=False,
         degraded=degraded,
         message=message,
+        resolved=resolved,
     )
 
 

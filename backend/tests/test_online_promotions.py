@@ -304,13 +304,13 @@ def test_promotions_detail_no_activity(api_client, db_session, monkeypatch):
     assert data["priceBreakdown"]["sale"] == 1200
 
 
-def test_promotions_detail_unresolved_action_fallback(api_client, db_session, monkeypatch):
+def test_promotions_detail_unmatched_action_marks_platform_unsupported(api_client, db_session, monkeypatch):
     store = _create_store(api_client)
     item = _create_item(db_session, store_id=store["id"])
     monkeypatch.setattr(
         ozon_client,
         "get_product_prices",
-        lambda **kw: [_price_item(actions=[_marketing_action(title="未解析活动", value=15)])],
+        lambda **kw: [_price_item(actions=[_marketing_action(title="平台联合促销", value=15)])],
     )
     monkeypatch.setattr(ozon_client, "list_promos", lambda **kw: [_action()])
     monkeypatch.setattr(
@@ -322,10 +322,177 @@ def test_promotions_detail_unresolved_action_fallback(api_client, db_session, mo
     assert resp.status_code == 200
     promo = resp.json()["promotions"][0]
     assert promo["actionId"] is None
-    assert promo["title"] == "未解析活动"
+    assert promo["title"] == "平台联合促销"
     assert promo["exitable"] is False
     assert promo["exitMode"] == "unsupported"
+    assert "暂未解析" not in promo["exitDisabledReason"]
+    assert "不支持在 ERP 退出" in promo["exitDisabledReason"]
+    assert "Ozon 卖家后台" in promo["exitDisabledReason"]
+
+    # 已解析过（0 匹配）走缓存时同样保持准确说明，不退回“暂未解析”
+    cached = api_client.get(f"/api/online-products/{item['id']}/promotions")
+    assert cached.status_code == 200
+    cached_promo = cached.json()["promotions"][0]
+    assert cached.json()["source"] == "cache"
+    assert "不支持在 ERP 退出" in cached_promo["exitDisabledReason"]
+
+
+def test_promotions_detail_resolution_failure_keeps_unresolved_reason(api_client, db_session, monkeypatch):
+    store = _create_store(api_client)
+    item = _create_item(db_session, store_id=store["id"])
+    monkeypatch.setattr(
+        ozon_client,
+        "get_product_prices",
+        lambda **kw: [_price_item(actions=[_marketing_action(title="未解析活动", value=15)])],
+    )
+    monkeypatch.setattr(
+        ozon_client,
+        "list_promos",
+        lambda **kw: (_ for _ in ()).throw(OzonAPIError("upstream 500", 500)),
+    )
+    resp = api_client.get(f"/api/online-products/{item['id']}/promotions", params={"refresh": "true"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["degraded"] is True
+    assert "活动归属解析失败" in data["message"]
+    promo = data["promotions"][0]
+    assert promo["actionId"] is None
+    assert promo["exitable"] is False
     assert "暂未解析" in promo["exitDisabledReason"]
+
+
+def test_promotions_detail_real_installment_shape_not_in_v1_actions(api_client, db_session, monkeypatch):
+    """复现真实探测：商品 1793（7180990929）3 条 РК. Рассрочка 不在 /v1/actions + /v2/actions/products 中。"""
+    store = _create_store(api_client)
+    item = _create_item(db_session, store_id=store["id"], product_id="7180990929", offer_id="AI-S-6443336156")
+    installment_titles = [
+        "РК. Рассрочка 0-0-4",
+        "РК. Рассрочка 0-0-12 до 31.12.2026",
+        "РК. Рассрочка 0-0-6 до 20.01.2027",
+    ]
+    marketing = [_marketing_action(title=title, value=value) for title, value in zip(installment_titles, (4, 12, 6))]
+    monkeypatch.setattr(ozon_client, "get_product_prices", lambda **kw: [_price_item(actions=marketing)])
+    real_actions = [
+        {
+            "id": 1977747,
+            "title": "Эластичный бустинг. Без ограничения срока действия",
+            "action_type": "ELASTIC_BOOSTING",
+            "date_start": "2025-03-19T21:00:44Z",
+            "date_end": "2027-12-31T20:59:59Z",
+            "is_participating": True,
+            "participating_products_count": 1,
+            "potential_products_count": 353,
+            "freeze_date": "",
+            "is_voucher_action": False,
+            "discount_type": "CURRENCY",
+            "discount_value": 0,
+        },
+        {
+            "id": 4572523,
+            "title": "Новогодний супербустинг",
+            "action_type": "STOCK_DISCOUNT",
+            "date_start": "2026-12-09T21:00:00Z",
+            "date_end": "2027-01-12T20:59:59Z",
+            "is_participating": True,
+            "participating_products_count": 1,
+            "potential_products_count": 2,
+            "freeze_date": "",
+            "is_voucher_action": False,
+            "discount_type": "CURRENCY",
+            "discount_value": 0,
+        },
+    ]
+    other_product = _product_row(pid="6732665803", action_price="38", max_action_price="56.21")
+    monkeypatch.setattr(ozon_client, "list_promos", lambda **kw: real_actions)
+    monkeypatch.setattr(
+        ozon_client,
+        "get_promo_products",
+        lambda action_id, **kw: {"products": [other_product], "last_id": "", "total": 1},
+    )
+    monkeypatch.setattr(
+        ozon_client,
+        "deactivate_promo_products",
+        lambda *a, **kw: pytest.fail("详情只读探测不应调用写接口"),
+    )
+    monkeypatch.setattr(
+        ozon_client,
+        "update_promo_products",
+        lambda *a, **kw: pytest.fail("详情只读探测不应调用写接口"),
+    )
+
+    resp = api_client.get(f"/api/online-products/{item['id']}/promotions", params={"refresh": "true"})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["degraded"] is False
+    assert data["participatingCount"] == 3
+    for index, title in enumerate(installment_titles):
+        promo = data["promotions"][index]
+        assert promo["title"] == title
+        assert promo["actionId"] is None
+        assert promo["exitMode"] == "unsupported"
+        assert promo["exitable"] is False
+        assert "分期" in promo["exitDisabledReason"]
+        assert "Ozon 卖家后台" in promo["exitDisabledReason"]
+        assert "暂未解析" not in promo["exitDisabledReason"]
+
+
+def test_promotions_detail_real_boost_shape_resolves_action_id(api_client, db_session, monkeypatch):
+    """真实 Boost 形态：ELASTIC_BOOSTING / STOCK_DISCOUNT 标题含 бустинг，匹配后可得 actionId 且可调价退出。"""
+    store = _create_store(api_client)
+    item = _create_item(db_session, store_id=store["id"], product_id="1001", offer_id="offer-1")
+    monkeypatch.setattr(
+        ozon_client,
+        "get_product_prices",
+        lambda **kw: [_price_item(actions=[_marketing_action(title="Новогодний супербустинг", value=0)])],
+    )
+    actions = [
+        {
+            "id": 1977747,
+            "title": "Эластичный бустинг. Без ограничения срока действия",
+            "action_type": "ELASTIC_BOOSTING",
+            "date_start": "2025-03-19T21:00:44Z",
+            "date_end": "2027-12-31T20:59:59Z",
+            "is_participating": True,
+            "freeze_date": "",
+            "is_voucher_action": False,
+            "discount_type": "CURRENCY",
+            "discount_value": 0,
+        },
+        {
+            "id": 4572523,
+            "title": "Новогодний супербустинг",
+            "action_type": "STOCK_DISCOUNT",
+            "date_start": "2026-12-09T21:00:00Z",
+            "date_end": "2027-01-12T20:59:59Z",
+            "is_participating": True,
+            "freeze_date": "",
+            "is_voucher_action": False,
+            "discount_type": "CURRENCY",
+            "discount_value": 0,
+        },
+    ]
+    product = _product_row(pid="1001", action_price="38", max_action_price="39", currency="CNY")
+    monkeypatch.setattr(ozon_client, "list_promos", lambda **kw: actions)
+    monkeypatch.setattr(
+        ozon_client,
+        "get_promo_products",
+        lambda action_id, **kw: {
+            "products": [product] if action_id == 4572523 else [{"id": 9999}],
+            "last_id": "",
+            "total": 1,
+        },
+    )
+    resp = api_client.get(f"/api/online-products/{item['id']}/promotions", params={"refresh": "true"})
+    assert resp.status_code == 200, resp.text
+    promos = resp.json()["promotions"]
+    matched = next(p for p in promos if p["title"] == "Новогодний супербустинг")
+    assert matched["actionId"] == "4572523"
+    assert matched["actionType"] == "STOCK_DISCOUNT"
+    assert matched["exitMode"] == "price_raise"
+    assert matched["exitable"] is True
+    assert matched["maxActionPrice"] == 39.0
+    assert matched["actionPrice"] == 38.0
+    assert matched["exitDisabledReason"] == ""
 
 
 def test_promotions_detail_stale_and_no_cache_502(api_client, db_session, monkeypatch):

@@ -345,4 +345,25 @@ describe('PromotionDetailDialog 促销活动详情与退出', () => {
     expect(wrapper.find('.promo-card').exists()).toBe(true)
     expect(wrapper.emitted('exited')).toBeFalsy()
   })
+
+  it('平台分期/不可管理促销展示明确中文指引且不伪装成可退出折扣', async () => {
+    const platform = makePromo({
+      actionId: null,
+      title: 'РК. Рассрочка 0-0-4',
+      actionType: '',
+      discountType: '',
+      source: 'price_detail',
+      exitMode: 'unsupported',
+      exitable: false,
+      exitDisabledReason: '该活动为 Ozon 平台分期（Рассрочка）促销，Seller API 未提供退出入口，不支持在 ERP 退出，请到 Ozon 卖家后台操作',
+    })
+    wrapper = mountDialog(makeDetail({ promotions: [platform], participatingCount: 1 }))
+    await flushPromises()
+    expect(wrapper.find('.promo-title').text()).toContain('Рассрочка')
+    expect(wrapper.find('.promo-meta').text()).toContain('促销活动')
+    expect(wrapper.find('.disabled-reason').text()).toContain('Ozon 卖家后台')
+    expect(wrapper.find('.exit-btn').attributes('disabled')).toBeDefined()
+    await wrapper.find('.exit-btn').trigger('click')
+    expect(wrapper.find('.confirm-box').exists()).toBe(false)
+  })
 })

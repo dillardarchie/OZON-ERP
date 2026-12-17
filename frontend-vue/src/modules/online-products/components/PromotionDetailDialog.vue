@@ -126,11 +126,14 @@ function statusMeta(promo: Promotion) {
 
 function actionTypeLabel(promo: Promotion): string {
   const type = String(promo.actionType || '').toUpperCase()
+  const title = String(promo.title || '').toLowerCase()
   if (promo.isVoucher || type.includes('VOUCHER') || type.includes('PROMO_CODE') || type.includes('COUPON')) return '优惠码'
   if (type.includes('ELASTIC') && type.includes('BOOST')) return '弹性加速'
   if (type.includes('MAX') && type.includes('BOOST')) return '最大加速'
   if (type.includes('BOOST')) return '加速活动'
-  if (type.includes('DISCOUNT') || type === '') return '折扣'
+  if (type.includes('STOCK_DISCOUNT') && (title.includes('бустинг') || title.includes('boost'))) return '加速活动'
+  if (type.includes('DISCOUNT')) return '折扣'
+  if (type === '') return '促销活动'
   return promo.actionType || '其他'
 }
 
