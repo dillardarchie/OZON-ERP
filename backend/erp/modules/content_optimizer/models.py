@@ -79,7 +79,10 @@ class ContentOptimizeItem(Base):
     __tablename__ = "content_optimize_items"
     __table_args__ = (
         Index("ix_content_optimize_items_group_id", "group_id"),
+        Index("ix_content_optimize_items_group_status", "group_id", "status"),
         Index("ix_content_optimize_items_product_id", "product_id"),
+        Index("ix_content_optimize_items_store_sku", "store_id", "sku"),
+        Index("ix_content_optimize_items_store_offer", "store_id", "offer_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -89,6 +92,7 @@ class ContentOptimizeItem(Base):
         nullable=True,
     )
     product_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    store_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     sku: Mapped[str] = mapped_column(String(128), default="")
     title: Mapped[str] = mapped_column(Text, default="")
     image: Mapped[str] = mapped_column(Text, default="")
@@ -102,6 +106,26 @@ class ContentOptimizeItem(Base):
     rating_before: Mapped[float | None] = mapped_column(Float, nullable=True)
     stage: Mapped[str] = mapped_column(String(24), default="queued", server_default="queued")
     previously_optimized: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    claimed_by: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ContentOptimizeProductLock(Base):
+    """Short-lived mutual-exclusion lease for one store+offer / store+SKU key.
+
+    Rows are committed before a worker starts and deleted in the worker's
+    ``finally`` block; an expired row may be taken over after a crash.
+    """
+
+    __tablename__ = "content_optimize_product_locks"
+
+    lock_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    acquired_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class ContentOptimizeDraft(Base):

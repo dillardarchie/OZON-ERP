@@ -62,6 +62,20 @@ def _cover_fit(img: Image.Image, size: tuple[int, int]) -> Image.Image:
 def build_slideshow_video(image_urls: list[str], *, preset: str = "9:16",
                           duration: int = DEFAULT_DURATION, music_path: str | None = None) -> bytes:
     """Render a gentle zoom with no batch of uncompressed frames held in RAM."""
+    from ...shared import concurrency
+
+    limits = concurrency.limits()
+    try:
+        with concurrency.named_slot("video", int(limits["video"])):
+            return _build_slideshow_video_locked(
+                image_urls, preset=preset, duration=duration, music_path=music_path
+            )
+    except concurrency.GateTimeoutError as exc:
+        raise VideoBuildError(f"视频合成并发闸门等待超时：{exc}") from exc
+
+
+def _build_slideshow_video_locked(image_urls: list[str], *, preset: str = "9:16",
+                                  duration: int = DEFAULT_DURATION, music_path: str | None = None) -> bytes:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise VideoBuildError("未找到 ffmpeg。")

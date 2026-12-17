@@ -1376,14 +1376,24 @@ def confirm_draft(session: Session, draft_id: int, *, version: int, content_hash
     return result
 
 
+class OptimizeCancelled(Exception):
+    """Cooperative cancellation at a safe point before any Ozon write."""
+
+
 def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, Any] | None,
                  record: ContentOptimizeRecord | None = None, *,
-                 on_stage: Callable[[str, float | None], None] | None = None) -> dict[str, Any]:
+                 on_stage: Callable[[str, float | None], None] | None = None,
+                 on_checkpoint: Callable[[str, float | None], None] | None = None,
+                 should_cancel: Callable[[], bool] | None = None) -> dict[str, Any]:
     """Plan and execute one optimization, recording platform confirmations separately.
 
     Default protection: rich content 11254 is generated as a reviewable draft
     (``pending_review``) and is never written to Ozon unless the explicit
     ``RICH_CONTENT_AUTO_WRITE`` switch is enabled for isolated tests/release.
+
+    ``should_cancel`` is polled only at safe points before AI generation, media
+    generation and ``write_back``; once an Ozon write has started the item must
+    finish so it never leaves an ambiguous half-submitted state.
     """
     flags = normalize_flags(flags_raw)
     raw_flags = dict(flags_raw or {})
@@ -1395,8 +1405,22 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     session.add(record)
     session.flush()
     score_sync.supersede_older(session, record)
+    # Release the write transaction before long external reads/AI calls so
+    # parallel workers (and SQLite tests) do not serialize on the record row.
+    session.commit()
+
+    def _raise_if_cancelled() -> None:
+        if should_cancel is None:
+            return
+        try:
+            requested = bool(should_cancel())
+        except Exception:  # noqa: BLE001 - a status probe failure must not abort work
+            requested = False
+        if requested:
+            raise OptimizeCancelled("任务已取消，未写入 Ozon。")
 
     try:
+        _raise_if_cancelled()
         data = fetch_product_data(session, item)
     except (OzonAPIError, PermissionError, ValueError) as exc:
         record.status = "failed"
@@ -1428,6 +1452,8 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     def stage(name: str) -> None:
         if on_stage:
             on_stage(name, record.rating_before)
+        if on_checkpoint:
+            on_checkpoint(name, record.rating_before)
 
     record.rating_before = rating.score(ozon_rating)
     platform: dict[str, Any] = {"version": 1, "sku": str(sku) if sku else ""}
@@ -1630,6 +1656,7 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     def compose(plan: dict[str, Any]) -> dict[str, Any]:
         nonlocal model_reply, model_attempted, model_error, actual_delivered, current_parts
         nonlocal model_purpose, degrade_reason, used_meta, fallback_calls
+        _raise_if_cancelled()
         model_attempted = True
         stage("ai")
         outputs = dict(copy_outputs)
@@ -1766,6 +1793,7 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         if not new_description:
             warnings.append(f"描述未通过俄语或长度校验（目标 ≥{need} 字符），保留原文。")
 
+    _raise_if_cancelled()
     if image_work or video_work or workloads["rich_content"]:
         stage("media")
     try:
@@ -1924,6 +1952,7 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
 
     _checkpoint(record, platform)
     # 7) Whole-card changes precede scoped attribute writes; never run them concurrently.
+    _raise_if_cancelled()
     stage("submitting")
     record.status = "writing"
     session.flush()

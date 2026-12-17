@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import time
 import urllib.error
 import urllib.request
 from uuid import uuid4
@@ -18,7 +19,7 @@ from PIL import Image
 from sqlalchemy.orm import Session
 
 from ...core import config as core_config
-from ...shared import ai_config
+from ...shared import ai_config, concurrency
 from . import service
 
 ALLOWED_SIZES = {"1024x1024", "1536x1024", "1024x1536"}
@@ -47,6 +48,20 @@ def _read_image_bytes(item: dict[str, Any]) -> bytes | None:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _perform_request(request: urllib.request.Request, timeout: float, *, no_redirect: bool,
+                     limit: int) -> bytes:
+    """Single HTTP attempt (module-level for tests; no retry logic here)."""
+    if no_redirect:
+        opener = urllib.request.build_opener(_NoRedirect()).open
+    else:
+        opener = urllib.request.urlopen
+    with opener(request, timeout=timeout) as response:
+        body = response.read(limit + 1)
+    if len(body) > limit:
+        raise AIImageError("图片模型响应超过大小上限")
+    return body
 
 
 def _reference_payload(fields: dict[str, Any], image_bytes: bytes) -> tuple[bytes, str]:
@@ -91,31 +106,47 @@ def generate_images(
     if reference_image is not None:
         wire, content_type = _reference_payload(payload, reference_image)
         route = "edits"
-        opener = urllib.request.build_opener(_NoRedirect()).open
     else:
         wire, content_type = json.dumps(payload).encode("utf-8"), "application/json"
         route = "generations"
-        opener = urllib.request.urlopen
-    request = urllib.request.Request(
-        f"{base_url}/images/{route}", data=wire,
-        headers={"Content-Type": content_type, "Authorization": f"Bearer {api_key}"},
-    )
+    limits = concurrency.limits()
+    no_redirect = reference_image is not None
+    limit = (core_config.MAX_IMAGE_SIZE * 2) * count + 65536
     try:
-        with opener(request, timeout=_GENERATE_TIMEOUT) as response:
-            limit = (core_config.MAX_IMAGE_SIZE * 2) * count + 65536
-            body = response.read(limit + 1)
-            if len(body) > limit:
-                raise AIImageError("图片模型响应超过大小上限")
-            result = json.loads(body)
-    except urllib.error.HTTPError as exc:
-        if reference_image is not None:
-            raise AIImageError(f"参考图生成失败 HTTP {exc.code}；请核对图片用途模型的 /images/edits 支持。") from exc
-        detail = exc.read(500).decode("utf-8", errors="replace")
-        raise AIImageError(f"图片模型调用失败 HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise AIImageError("图片模型连接失败或超时") from exc
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise AIImageError("图片模型未返回有效 JSON") from exc
+        with concurrency.named_slot("ai_image", int(limits["aiImage"])):
+            for attempt in range(2):
+                request = urllib.request.Request(
+                    f"{base_url}/images/{route}", data=wire,
+                    headers={"Content-Type": content_type, "Authorization": f"Bearer {api_key}"},
+                )
+                try:
+                    body = _perform_request(
+                        request, _GENERATE_TIMEOUT, no_redirect=no_redirect, limit=limit
+                    )
+                    result = json.loads(body)
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429 and attempt == 0:
+                        headers_obj = getattr(exc, "headers", None)
+                        retry_after_raw = (
+                            headers_obj.get("Retry-After")
+                            if headers_obj is not None and hasattr(headers_obj, "get") else None
+                        )
+                        time.sleep(concurrency.adaptive_backoff(
+                            0, concurrency.retry_after_seconds(retry_after_raw),
+                            base=1.0, cap=8.0,
+                        ))
+                        continue
+                    if reference_image is not None:
+                        raise AIImageError(f"参考图生成失败 HTTP {exc.code}；请核对图片用途模型的 /images/edits 支持。") from exc
+                    detail = exc.read(500).decode("utf-8", errors="replace")
+                    raise AIImageError(f"图片模型调用失败 HTTP {exc.code}: {detail}") from exc
+                except (urllib.error.URLError, TimeoutError) as exc:
+                    raise AIImageError("图片模型连接失败或超时") from exc
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    raise AIImageError("图片模型未返回有效 JSON") from exc
+    except concurrency.GateTimeoutError as exc:
+        raise AIImageError(f"生图并发闸门等待超时：{exc}") from exc
     rows = result.get("data") if isinstance(result, dict) else None
     if not isinstance(rows, list):
         raise AIImageError("图片模型未返回图片列表")

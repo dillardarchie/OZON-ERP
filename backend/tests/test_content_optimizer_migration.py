@@ -140,3 +140,62 @@ def test_optimizer_score_sync_columns_upgrade_downgrade_preserves_old_rows():
         assert "score_sync_state" in {
             column["name"] for column in inspect(conn).get_columns("content_optimize_records")
         }
+
+
+def test_optimizer_parallel_columns_and_lock_table_upgrade_downgrade():
+    db = create_engine("sqlite://")
+    with db.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        _revision("0028_content_optimizer").upgrade()
+        _revision("0030_optimizer_progress").upgrade()
+        _revision("0031_optimizer_batch_record").upgrade()
+        _revision("0032_optimizer_item_flags").upgrade()
+        _revision("0035_content_optimize_drafts").upgrade()
+        conn.exec_driver_sql("CREATE TABLE stores (id INTEGER PRIMARY KEY)")
+        _revision("0036_store_balance_currency").upgrade()
+        _revision("0037_content_optimize_score_sync").upgrade()
+        _revision("0038_online_promotion_exits").upgrade()
+        conn.exec_driver_sql("INSERT INTO content_optimize_groups(id) VALUES ('g-old')")
+        conn.exec_driver_sql(
+            "INSERT INTO content_optimize_items(group_id, product_id, sku, stage) VALUES ('g-old', 7, 'old-sku', 'queued')"
+        )
+
+        revision = _revision("0039_optimizer_parallel")
+        assert revision.revision == "0039_optimizer_parallel"
+        assert revision.down_revision == "0038_online_promotion_exits"
+        revision.upgrade()
+
+        columns = {column["name"]: column for column in inspect(conn).get_columns("content_optimize_items")}
+        assert {"store_id", "started_at", "finished_at", "claimed_by", "heartbeat_at"}.issubset(columns)
+        assert columns["store_id"]["nullable"] is True and columns["claimed_by"]["nullable"] is False
+        row = conn.exec_driver_sql(
+            "SELECT product_id, store_id, claimed_by, started_at FROM content_optimize_items"
+        ).one()
+        assert row == (7, None, "", None)
+
+        indexes = {index["name"] for index in inspect(conn).get_indexes("content_optimize_items")}
+        assert {
+            "ix_content_optimize_items_group_status",
+            "ix_content_optimize_items_store_sku",
+            "ix_content_optimize_items_store_offer",
+        }.issubset(indexes)
+        lock_columns = {column["name"] for column in inspect(conn).get_columns("content_optimize_product_locks")}
+        assert lock_columns == {"lock_key", "group_id", "item_id", "acquired_at", "expires_at"}
+        pk = inspect(conn).get_pk_constraint("content_optimize_product_locks")
+        assert pk["constrained_columns"] == ["lock_key"]
+        conn.exec_driver_sql(
+            "INSERT INTO content_optimize_product_locks(lock_key, group_id, item_id) VALUES ('store:1:sku:A', 'g', 1)"
+        )
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM content_optimize_product_locks").scalar_one() == 1
+
+        revision.downgrade()
+        assert "content_optimize_product_locks" not in inspect(conn).get_table_names()
+        downgraded = {column["name"] for column in inspect(conn).get_columns("content_optimize_items")}
+        assert not ({"store_id", "started_at", "finished_at", "claimed_by", "heartbeat_at"} & downgraded)
+        assert "ix_content_optimize_items_group_status" not in {
+            index["name"] for index in inspect(conn).get_indexes("content_optimize_items")
+        }
+        assert conn.exec_driver_sql("SELECT product_id, sku FROM content_optimize_items").one() == (7, "old-sku")
+
+        revision.upgrade()
+        assert "content_optimize_product_locks" in inspect(conn).get_table_names()
+        assert "store_id" in {column["name"] for column in inspect(conn).get_columns("content_optimize_items")}

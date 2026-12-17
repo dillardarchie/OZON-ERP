@@ -69,6 +69,95 @@ MEDIA_PUBLIC_BASE = os.getenv("MEDIA_PUBLIC_BASE", "").strip()
 PUBLIC_CDN_DOMAINS = ("alicdn.com", "taobaocdn.com", "tbcdn.cn", "ozoncdn.ru")
 
 
+def env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Read an integer env var and clamp it into the supported range.
+
+    Invalid values silently fall back to ``default`` so a typo never prevents the
+    API process from starting; out-of-range values are clamped, not trusted.
+    """
+    raw = os.getenv(name, "").strip()
+    try:
+        value = int(raw) if raw else int(default)
+    except (TypeError, ValueError):
+        value = int(default)
+    low, high = int(minimum), int(maximum)
+    if low > high:
+        low, high = high, low
+    return max(low, min(high, value))
+
+
+def env_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    raw = os.getenv(name, "").strip()
+    try:
+        value = float(raw) if raw else float(default)
+    except (TypeError, ValueError):
+        value = float(default)
+    return max(float(minimum), min(float(maximum), value))
+
+
+def batch_global_concurrency() -> int:
+    # 1 is allowed for the documented serial gray-test baseline; max 8 is the
+    # reviewed upper bound for the global running-product count.
+    return env_int("CONTENT_OPTIMIZER_BATCH_GLOBAL_CONCURRENCY", 6, 1, 8)
+
+
+def batch_store_concurrency() -> int:
+    return env_int("CONTENT_OPTIMIZER_BATCH_STORE_CONCURRENCY", 2, 1, 3)
+
+
+def ozon_store_read_concurrency() -> int:
+    return env_int("OZON_STORE_READ_CONCURRENCY", 6, 1, 6)
+
+
+def ozon_store_write_concurrency() -> int:
+    # Ozon writes are strictly serialized per store.
+    return env_int("OZON_STORE_WRITE_CONCURRENCY", 1, 1, 1)
+
+
+def ozon_global_concurrency() -> int:
+    return env_int("OZON_GLOBAL_CONCURRENCY", 12, 1, 64)
+
+
+def ai_text_concurrency() -> int:
+    return env_int("AI_TEXT_CONCURRENCY", 3, 1, 16)
+
+
+def ai_vision_concurrency() -> int:
+    return env_int("AI_VISION_CONCURRENCY", 2, 1, 16)
+
+
+def ai_provider_concurrency() -> int:
+    return env_int("AI_PROVIDER_CONCURRENCY", 3, 1, 16)
+
+
+def ai_image_concurrency() -> int:
+    return env_int("AI_IMAGE_CONCURRENCY", 2, 1, 8)
+
+
+def image_process_concurrency() -> int:
+    return env_int("IMAGE_PROCESS_CONCURRENCY", 2, 1, 8)
+
+
+def video_build_concurrency() -> int:
+    return env_int("VIDEO_BUILD_CONCURRENCY", 1, 1, 4)
+
+
+def gate_acquire_timeout() -> float:
+    return env_float("CONCURRENCY_GATE_TIMEOUT_SECONDS", 60.0, 0.1, 600.0)
+
+
+def product_lock_ttl_seconds() -> int:
+    return env_int("CONTENT_OPTIMIZER_LOCK_TTL_SECONDS", 600, 30, 7200)
+
+
+def db_pool_size() -> int:
+    return env_int("GEEKOZON_DB_POOL_SIZE", 10, 1, 64)
+
+
+def db_max_overflow() -> int:
+    return env_int("GEEKOZON_DB_MAX_OVERFLOW", 20, 0, 128)
+
+
 def database_url() -> str:
     """PostgreSQL 连接串。新底盘不提供 SQLite/JSON 文件回退。"""
     url = os.getenv(DATABASE_URL_ENV, "").strip()

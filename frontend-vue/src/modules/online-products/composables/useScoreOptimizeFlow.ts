@@ -497,7 +497,7 @@ export function useScoreOptimizeFlow(): ScoreOptimizeFlow {
       let partialError: string | undefined
       let unknown = false
       let failureDetail: Record<string, unknown> = {}
-      const DETAIL_KEYS = ['checks', 'missingIds', 'missingSkus', 'extraIds', 'syncOnlyIds', 'groupId', 'groupIds'] as const
+      const DETAIL_KEYS = ['checks', 'missingIds', 'missingSkus', 'extraIds', 'syncOnlyIds', 'groupId', 'groupIds', 'duplicates'] as const
       for (let index = 0; index < chunks.length; index += 1) {
         const chunk = chunks[index]
         const chunkPayload = buildBatchChunkPayload(
@@ -529,6 +529,17 @@ export function useScoreOptimizeFlow(): ScoreOptimizeFlow {
             failureDetail = {}
             for (const key of DETAIL_KEYS) {
               if (source?.[key] !== undefined) failureDetail[key] = source[key]
+            }
+            const duplicates = source?.duplicates
+            if (Array.isArray(duplicates) && duplicates.length) {
+              const labels = duplicates
+                .map((row) => {
+                  const entry = row as { id?: number; offerId?: string; sku?: string }
+                  return entry.offerId || entry.sku || (entry.id != null ? `#${entry.id}` : '')
+                })
+                .filter(Boolean)
+                .join(', ')
+              if (labels) partialError += `；正在其他任务中处理的商品：${labels}`
             }
             updateTask(taskId, {
               status: groupIds.length ? 'partial_failed' : 'failed',

@@ -53,13 +53,31 @@ def _reconcile_content_optimizer_batches() -> None:
         from sqlalchemy.orm import sessionmaker
         from .core.database import engine
         from .modules.content_optimizer import batch
+        from .shared.concurrency import format_limits
 
         factory = sessionmaker(bind=engine(), expire_on_commit=False)
         count = batch.mark_interrupted(factory)
         if count:
             print(f"[内容优化] ERP 重启核对：{count} 个商品任务标记为中断")
+        try:
+            locks = batch.cleanup_product_locks(factory)
+            if locks:
+                print(f"[内容优化] 已清理遗留商品锁 {locks} 条")
+        except Exception as exc:  # noqa: BLE001 - old DBs may not have lock table yet
+            print(f"[内容优化] 遗留商品锁清理跳过: {exc}")
+        print(f"[内容优化] 批量并行限额：{format_limits()}；部署约束：保持单 API 进程（多进程启动核对会互相中断任务）")
     except Exception as exc:  # noqa: BLE001 - old DBs may not have migration yet
         print(f"[内容优化] 启动核对跳过: {exc}")
+
+
+@app.on_event("shutdown")
+def _shutdown_content_optimizer_runner() -> None:
+    try:
+        from .modules.content_optimizer.batch_runner import shutdown_batch_runner
+
+        shutdown_batch_runner(wait=True)
+    except Exception as exc:  # noqa: BLE001 - shutdown best effort
+        print(f"[内容优化] 并行调度器关闭跳过: {exc}")
 
 
 @app.on_event("startup")

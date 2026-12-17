@@ -94,17 +94,26 @@ class ImageProcessPort:
     ) -> bytes:
         """按模板配置处理一张图片，返回处理后的字节。"""
         from ...modules.media import image_engine
+        from ...shared import concurrency
 
         if not data:
             raise CapabilityError("图片数据为空", kind="invalid_request", retryable=False)
+        limits = concurrency.limits()
         try:
-            return image_engine.process_image_bytes(
-                data, config, border_asset=border_asset, logo_asset=logo_asset
-            )
+            with concurrency.named_slot("image_process", int(limits["imageProcess"])):
+                return image_engine.process_image_bytes(
+                    data, config, border_asset=border_asset, logo_asset=logo_asset
+                )
+        except concurrency.GateTimeoutError as exc:
+            raise CapabilityError(
+                f"图片处理并发闸门等待超时：{exc}", kind="image_process_error", retryable=False
+            ) from exc
         except image_engine.ImageEngineError as exc:
             raise CapabilityError(
                 str(exc), kind="image_process_error", retryable=False
             ) from exc
+        except CapabilityError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise CapabilityError(
                 f"图片处理失败: {exc}", kind="image_process_error", retryable=False

@@ -295,6 +295,21 @@ export interface BatchProgressItem {
   platformRating?: { value?: number; status?: string; message?: string } | null
 }
 
+/** 后端可选下发的只读并发限额信息（实际并发由服务端环境变量控制）。 */
+export interface BatchConcurrencyInfo {
+  global?: number
+  perStore?: number
+  running?: number
+  aiText?: number
+  aiVision?: number
+  aiImage?: number
+  imageProcess?: number
+  video?: number
+  ozonStoreRead?: number
+  ozonStoreWrite?: number
+  [key: string]: number | undefined
+}
+
 /** 批量任务进度（既有 /api/content-optimizer/batch/progress/{groupId}）。 */
 export interface BatchProgress {
   groupId?: string
@@ -309,10 +324,14 @@ export interface BatchProgress {
   pending_submission?: number
   /** 富内容草稿待人工确认数量（不计入完成百分比）。 */
   pending_review?: number
+  interrupted?: number
   previouslyOptimized?: number
   percent?: number
   createdAt?: string
   finishedAt?: string
+  /** 可选只读并发信息（旧后端可能不下发）。 */
+  concurrency?: BatchConcurrencyInfo
+  limits?: Record<string, number | string>
   items: BatchProgressItem[]
 }
 

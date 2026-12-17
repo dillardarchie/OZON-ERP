@@ -10,6 +10,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import concurrency as _concurrency
 from .ai_config import ai_request_headers, normalize_catalog_base, normalize_text_protocol
 
 _ENDPOINTS = {"chat_completions": "/chat/completions", "responses": "/responses"}
@@ -114,7 +115,8 @@ def _requests_responses(status: int, body: str) -> bool:
 
 def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_tokens: int = 2000,
              temperature: float = 0.7, timeout: float = 30, json_object: bool = False,
-             retries: int | None = None, retry_timeout: bool = False) -> TextResult:
+             retries: int | None = None, retry_timeout: bool = False,
+             on_rate_limit=None) -> TextResult:
     """Call an OpenAI-compatible endpoint with bounded, configurable retries.
 
     Paid calls default to at most one transient retry (``AI_PROTOCOL_MAX_RETRIES``);
@@ -167,9 +169,19 @@ def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_toke
                 raise RuntimeError(f"AI API HTTP {exc.code} ({endpoint}): 请填写最终 API 地址，未跟随重定向") from exc
             if configured == "chat_completions" and _requests_responses(exc.code, body):
                 raise RuntimeError(f"AI API HTTP {exc.code} ({endpoint}): 网关要求使用 Responses API，请在模型配置中切换协议") from exc
+            headers_obj = getattr(exc, "headers", None)
+            retry_after_raw = headers_obj.get("Retry-After") if headers_obj is not None and hasattr(headers_obj, "get") else None
+            retry_after = _concurrency.retry_after_seconds(retry_after_raw)
+            if exc.code in (429, 503) and on_rate_limit is not None:
+                try:
+                    on_rate_limit(exc.code, retry_after)
+                except Exception:  # noqa: BLE001 - observer callbacks must not break transport
+                    pass
             if exc.code in _RETRY_STATUS and attempt < retries:
                 attempt += 1
-                time.sleep(min(2.0 * attempt, 8.0))
+                time.sleep(_concurrency.adaptive_backoff(
+                    attempt - 1, retry_after, base=1.0, cap=8.0
+                ))
                 deadline = time.monotonic() + timeout
                 continue
             detail = (body or str(exc.reason)).replace(api_key, "[REDACTED]")[:300]
@@ -177,7 +189,7 @@ def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_toke
         except TimeoutError:
             if retry_timeout and attempt < retries:
                 attempt += 1
-                time.sleep(min(2.0 * attempt, 8.0))
+                time.sleep(_concurrency.adaptive_backoff(attempt - 1, None, base=1.0, cap=8.0))
                 deadline = time.monotonic() + timeout
                 continue
             raise RuntimeError(f"AI API 请求超时 ({endpoint})，未自动重试；请核查用量后人工重试") from None
@@ -186,7 +198,7 @@ def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_toke
                 raise RuntimeError(f"AI API 请求超时 ({endpoint})，未自动重试；请核查用量后人工重试") from None
             if attempt < retries:
                 attempt += 1
-                time.sleep(min(2.0 * attempt, 8.0))
+                time.sleep(_concurrency.adaptive_backoff(attempt - 1, None, base=1.0, cap=8.0))
                 deadline = time.monotonic() + timeout
                 continue
             raise RuntimeError(f"AI API 连接失败 ({endpoint}): {getattr(exc, 'reason', exc)}") from exc
