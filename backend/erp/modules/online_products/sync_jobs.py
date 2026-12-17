@@ -23,7 +23,7 @@ from ...shared.ozon_client import OzonAPIError
 from ..store import service as store_service
 from ..store.models import Store
 from . import service
-from .models import OnlineProduct, OnlineSyncJob
+from .models import OnlineProduct, OnlineStatusSyncRun, OnlineSyncJob
 
 KINDS = ("products", "ratings")
 ACTIVE_STATUSES = ("queued", "running")
@@ -359,15 +359,36 @@ def _sync_store_products(
     client_id: str,
     api_key: str,
     status_filter: str | None = None,
+    visibility_filter: str | None = None,
+    merge_archived: bool = False,
     limit: int | None = None,
     job: OnlineSyncJob | None = None,
     result: dict[str, Any] | None = None,
     store_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     result = result if result is not None else _new_result()
-    all_items = ozon_client.list_all_products(
-        client_id=client_id, api_key=api_key, status_filter=status_filter
-    )
+    list_kwargs: dict[str, Any] = {
+        "client_id": client_id,
+        "api_key": api_key,
+        "status_filter": status_filter,
+    }
+    if visibility_filter:
+        list_kwargs["visibility"] = visibility_filter
+    all_items = ozon_client.list_all_products(**list_kwargs)
+    # 全量 ALL 不返回归档商品：兼容旧 /sync 路径额外拉取 ARCHIVED 合并，避免本地已有归档行被当成孤儿。
+    if merge_archived and not status_filter and not visibility_filter:
+        try:
+            archived_items = ozon_client.list_all_products(
+                client_id=client_id, api_key=api_key, visibility="ARCHIVED"
+            )
+            seen_pids = {str(i.get("product_id")) for i in all_items if i.get("product_id")}
+            for archived_item in archived_items or []:
+                pid = str(archived_item.get("product_id") or "")
+                if pid and pid not in seen_pids:
+                    all_items.append(archived_item)
+                    seen_pids.add(pid)
+        except (OzonAPIError, TypeError):
+            pass  # 归档补充拉取失败或旧测试桩不支持 visibility 参数时不阻断主同步
     if limit:
         all_items = all_items[:limit]
     product_ids = [item.get("product_id") for item in all_items if item.get("product_id")]
@@ -382,7 +403,7 @@ def _sync_store_products(
 
     if total == 0:
         orphan_deleted = 0
-        if not status_filter:
+        if not status_filter and not visibility_filter:
             try:
                 orphan_deleted = service.cleanup_orphans(session, [], store_id=store_pk)
             except Exception as exc:
@@ -525,7 +546,7 @@ def _sync_store_products(
             _persist_job(session, job, result)
 
     orphan_deleted = 0
-    if not cancelled and not status_filter:
+    if not cancelled and not status_filter and not visibility_filter:
         try:
             valid_ozon_ids = [str(pid) for pid in product_ids if pid]
             orphan_deleted = service.cleanup_orphans(session, valid_ozon_ids, store_id=store_pk)
@@ -1023,11 +1044,49 @@ def mark_interrupted(factory: sessionmaker) -> int:
 # ===== 旧同步接口兼容实现 =====
 
 
+def _record_status_run(
+    session: Session,
+    *,
+    store_pk: int | None,
+    trigger: str,
+    total: int,
+    synced: int,
+    failed: int,
+    started_at: datetime,
+) -> None:
+    """记录在线商品同步运行审计（p28 OnlineStatusSyncRun）。"""
+    if failed == 0:
+        run_status = "ok"
+    elif synced:
+        run_status = "partial"
+    else:
+        run_status = "failed"
+    try:
+        session.add(
+            OnlineStatusSyncRun(
+                store_id=store_pk,
+                trigger=trigger,
+                status=run_status,
+                requested=int(total or 0),
+                succeeded=int(synced or 0),
+                failed=int(failed or 0),
+                skipped=0,
+                error_message="" if failed == 0 else f"{failed} 件商品同步失败",
+                started_at=started_at,
+                finished_at=_now(),
+            )
+        )
+        session.flush()
+    except Exception:
+        pass
+
+
 def sync_products_legacy(
     session: Session,
     store_id: Any = None,
     status_filter: str | None = None,
     limit: int | None = None,
+    visibility_filter: str | None = None,
 ) -> dict[str, Any]:
     """兼容旧同步接口：传入 storeId 单店同步；否则遍历全部可同步店铺并逐店隔离。
 
@@ -1040,6 +1099,7 @@ def sync_products_legacy(
             raise LookupError(
                 "未找到可用店铺凭证：请确认已在店铺管理添加店铺并填写 Client ID 与 API Key"
             )
+        started_at = _now()
         result = _new_result()
         outcome = _sync_store_products(
             session,
@@ -1048,9 +1108,15 @@ def sync_products_legacy(
             client_id=client_id,
             api_key=api_key,
             status_filter=status_filter,
+            visibility_filter=visibility_filter,
+            merge_archived=True,
             limit=limit,
             job=None,
             result=result,
+        )
+        _record_status_run(
+            session, store_pk=store_pk, trigger="full", total=outcome["total"],
+            synced=outcome["synced"], failed=outcome["failed"], started_at=started_at,
         )
         return {
             "total": outcome["total"],
@@ -1091,6 +1157,7 @@ def sync_products_legacy(
         client_id = str(store.client_id or store.store_id or "").strip()
         api_key = service._decrypt(store.api_key)
         try:
+            store_started_at = _now()
             result = _sync_store_products(
                 session,
                 store_pk=store_pk,
@@ -1098,9 +1165,15 @@ def sync_products_legacy(
                 client_id=client_id,
                 api_key=api_key or "",
                 status_filter=status_filter,
+                visibility_filter=visibility_filter,
+                merge_archived=True,
                 limit=limit,
                 job=None,
                 result=_new_result(),
+            )
+            _record_status_run(
+                session, store_pk=store_pk, trigger="full", total=result["total"],
+                synced=result["synced"], failed=result["failed"], started_at=store_started_at,
             )
             # 逐店提交：保证已成功店铺落库，同时让下一店失败回滚不影响前面结果。
             session.commit()

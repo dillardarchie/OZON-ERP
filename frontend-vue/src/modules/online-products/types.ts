@@ -537,3 +537,103 @@ export interface PromotionExitStatus {
   createdAt?: string | null
   finishedAt?: string | null
 }
+
+/** ===== 在线商品状态与问题（P28）===== */
+
+export interface IssueParam {
+  name?: string
+  value?: string
+}
+
+export interface IssueOriginal {
+  message?: string
+  description?: string
+  shortDescription?: string
+  attributeName?: string
+  params?: IssueParam[]
+}
+
+export interface IssueItem {
+  level: 'error' | 'warning' | 'info' | string
+  levelLabel?: string
+  code?: string
+  hintCode?: string
+  field?: string
+  attributeId?: number | null
+  attributeName?: string
+  state?: string
+  titleZh?: string
+  descriptionZh?: string | null
+  suggestionZh?: string
+  localized?: boolean
+  original?: IssueOriginal | null
+  originalRaw?: Record<string, unknown> | null
+}
+
+export interface AvailabilityReason {
+  id?: number | string | null
+  text?: string
+}
+
+export interface AvailabilityItem {
+  sku?: string | number | null
+  source?: string
+  availability?: string
+  availabilityLabel?: string
+  reasons?: AvailabilityReason[]
+}
+
+export interface StatusDetail {
+  rawStatus?: string
+  statusName?: string
+  statusDescription?: string
+  statusTooltip?: string
+  statusFailed?: string
+  moderateStatus?: string
+  validationStatus?: string
+  statusUpdatedAt?: string
+  isCreated?: boolean | null
+  archived?: boolean
+  autoArchived?: boolean
+  visibility?: { hasPrice?: boolean | null; hasStock?: boolean | null }
+  availabilities?: AvailabilityItem[]
+  availabilityHints?: string[]
+  checkedAt?: string | null
+  stale?: boolean
+  staleReason?: string
+  syncError?: string
+  statusesRaw?: Record<string, unknown> | null
+}
+
+export interface OnlineProductStatusFields {
+  statusLabel?: string
+  ozonStatus?: string
+  statusCheckedAt?: string | null
+  statusDetail?: StatusDetail | null
+  issues?: IssueItem[]
+  issueLevel?: string
+  issueCount?: number
+  statusSyncError?: string
+  statusStale?: boolean
+  staleReason?: string
+}
+
+export interface SyncStatusStoreSummary {
+  storeId: string
+  storeName: string
+  status: 'ok' | 'partial' | 'failed' | 'skipped' | string
+  checked: number
+  updated: number
+  failed: number
+  skipped: number
+  message: string
+}
+
+export interface SyncStatusResponse {
+  checked: number
+  updated: number
+  failed: number
+  skipped: number
+  finishedAt: string
+  storeSummary: SyncStatusStoreSummary[]
+}

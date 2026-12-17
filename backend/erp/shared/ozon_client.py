@@ -23,6 +23,27 @@ from . import concurrency as _concurrency
 
 OZON_API_BASE = "https://api-seller.ozon.ru"
 
+# 只读接口前缀：仅这些请求在 429 时按 Retry-After 有限重试（最多 2 次）；
+# 写调用（改价/库存/导入/归档等）不在列表内，永不自动重试 429。
+_READ_ONLY_ENDPOINTS = (
+    "/v3/product/info/list",
+    "/v3/product/list",
+    "/v4/product/info/stocks",
+    "/v5/product/info/prices",
+    "/v1/product/rating-by-sku",
+    "/v1/product/info/description",
+    "/v1/product/info/attributes",
+    "/v1/roles",
+    "/v2/warehouse/list",
+    "/v2/category/",
+    "/v1/description-category/",
+)
+
+# 最近一次响应头 Ratelimit-Remaining（仅观测，不用于业务判断）。
+LAST_RATE_LIMIT_REMAINING: str | None = None
+MAX_429_RETRIES = 2
+MAX_429_WAIT_SECONDS = 10.0
+
 CACHE_DIR = BACKEND_DIR / "data" / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -117,6 +138,29 @@ def _get_store_credentials(store_id: str | None = None) -> tuple[str | None, str
     return None, None
 
 
+def _is_read_only_endpoint(endpoint: str, readonly: bool | None = None) -> bool:
+    if readonly is not None:
+        return bool(readonly)
+    path = str(endpoint or "").split("?", 1)[0]
+    return any(path == prefix or path.startswith(prefix) for prefix in _READ_ONLY_ENDPOINTS)
+
+
+def _retry_after_seconds(resp: Any) -> float:
+    headers = getattr(resp, "headers", None) or {}
+    raw = None
+    try:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:
+        raw = None
+    try:
+        value = float(str(raw).strip()) if raw not in (None, "") else 1.0
+    except (TypeError, ValueError):
+        value = 1.0
+    if value < 0:
+        value = 0.0
+    return min(value, MAX_429_WAIT_SECONDS)
+
+
 def _call_ozon_api(
     endpoint: str,
     body: dict[str, Any] | None = None,
@@ -126,7 +170,10 @@ def _call_ozon_api(
     timeout: float = 45,
     max_attempts: int = 3,
     method: str = "POST",
+    readonly: bool | None = None,
 ) -> dict[str, Any]:
+    global LAST_RATE_LIMIT_REMAINING
+
     if not client_id or not api_key:
         client_id, api_key = _get_store_credentials()
 
@@ -142,10 +189,12 @@ def _call_ozon_api(
     url = f"{OZON_API_BASE}{endpoint}"
     http_method = str(method or "POST").upper()
     mode = endpoint_mode(endpoint)
+    # 显式只读标记（p28 状态回读）纳入只读重试语义；已判定为写接口的绝不重试。
+    can_retry = mode == "read" or (readonly is True and mode != "write")
     last_error: str | None = None
-    # Writes and unknown endpoints are sent exactly once; only explicit READ
-    # endpoints use the caller's retry budget for 429/5xx backoff.
-    attempts = max(1, int(max_attempts)) if mode == "read" else 1
+    # Writes and unknown endpoints are sent exactly once; only read endpoints
+    # use the caller's retry budget for 429/5xx backoff.
+    attempts = max(1, int(max_attempts)) if can_retry else 1
     limits = _concurrency.limits()
     store_key = str(client_id or "default")
     slots: list[tuple[str, Any | None, int]] = [
@@ -176,30 +225,41 @@ def _call_ozon_api(
             proxies={"http": None, "https": None},
         )
 
-    def _retry_delay(attempt_index: int, resp=None) -> float:
-        if resp is not None:
-            headers_obj = getattr(resp, "headers", None) or {}
-            raw_retry = headers_obj.get("Retry-After") if hasattr(headers_obj, "get") else None
-            return _concurrency.adaptive_backoff(
-                attempt_index, raw_retry, base=1.0, cap=8.0
-            )
-        return _concurrency.adaptive_backoff(attempt_index, None, base=1.0, cap=8.0)
-
     try:
         with _concurrency.multi_slots(slots):
-            for attempt in range(attempts):
+            attempt = 0
+            rate_limit_retries = 0
+            while attempt < attempts:
                 try:
                     resp = _send()
+                    try:
+                        LAST_RATE_LIMIT_REMAINING = (
+                            resp.headers.get("Ratelimit-Remaining") if getattr(resp, "headers", None) else None
+                        )
+                    except Exception:
+                        LAST_RATE_LIMIT_REMAINING = None
                     if resp.status_code != 200:
-                        retryable_status = resp.status_code in _READ_RETRY_STATUSES
-                        if mode == "read" and retryable_status and attempt < attempts - 1:
-                            time.sleep(_retry_delay(attempt, resp))
+                        # 只读请求遇到 429：按 Retry-After 有限重试（最多 2 次，单次等待上限 10s）。
+                        if can_retry and resp.status_code == 429 and rate_limit_retries < MAX_429_RETRIES:
+                            rate_limit_retries += 1
+                            time.sleep(_retry_after_seconds(resp))
+                            continue
+                        if (
+                            can_retry
+                            and resp.status_code != 429
+                            and resp.status_code in _READ_RETRY_STATUSES
+                            and attempt < attempts - 1
+                        ):
+                            time.sleep(_concurrency.adaptive_backoff(attempt, None, base=1.0, cap=8.0))
+                            attempt += 1
                             continue
                         try:
                             data = resp.json()
                         except ValueError:
                             data = {}
                         message = data.get("message", resp.text) if isinstance(data, dict) else resp.text
+                        if resp.status_code == 429:
+                            raise OzonAPIError(f"Ozon API 请求过于频繁（HTTP 429）：{message}", 429)
                         raise OzonAPIError(f"Ozon API 错误: {message}", resp.status_code)
                     try:
                         data = resp.json()
@@ -220,7 +280,10 @@ def _call_ozon_api(
                 except requests.exceptions.RequestException as exc:
                     raise OzonAPIError(f"请求异常: {exc}") from None
                 if attempt < attempts - 1:
-                    time.sleep(_retry_delay(attempt))
+                    time.sleep(_concurrency.adaptive_backoff(attempt, None, base=1.0, cap=8.0))
+                    attempt += 1
+                    continue
+                break
             if attempts == 1:
                 raise OzonAPIError(f"{last_error}（未自动重试）") from None
             raise OzonAPIError(f"{last_error}（已重试 {attempts} 次）") from None
@@ -604,25 +667,68 @@ def _first_warehouse_id(client_id=None, api_key=None):
     return ""
 
 
-def list_products(status_filter=None, last_id: str = "", limit: int = 100, client_id=None, api_key=None):
+VISIBILITY_FILTERS = {
+    "ALL", "VISIBLE", "INVISIBLE", "EMPTY_STOCK", "NOT_MODERATED", "MODERATED",
+    "DISABLED", "STATE_FAILED", "READY_TO_SUPPLY", "VALIDATION_STATE_PENDING",
+    "VALIDATION_STATE_FAIL", "VALIDATION_STATE_SUCCESS", "TO_SUPPLY", "IN_SALE",
+    "REMOVED_FROM_SALE", "OVERPRICED", "CRITICALLY_OVERPRICED", "EMPTY_BARCODE",
+    "BARCODE_EXISTS", "QUARANTINE", "ARCHIVED", "OVERPRICED_WITH_STOCK",
+    "PARTIAL_APPROVED", "AUTO_ARCHIVED", "MANUAL_ARCHIVED",
+    "SEASONAL_AUTO_ARCHIVED", "VISIBLE_WITH_FBO_STOCK", "SHOWCASE_SELECT_ACTIVE",
+}
+
+# 旧 statusFilter 参数兼容映射：不再发送 Ozon 已不接受的 filter.status。
+LEGACY_STATUS_FILTER_VISIBILITY = {
+    "active": "VISIBLE",
+    "onsale": "VISIBLE",
+    "visible": "VISIBLE",
+    "in_sale": "IN_SALE",
+    "invisible": "INVISIBLE",
+    "offline": "INVISIBLE",
+    "disabled": "DISABLED",
+    "failed": "STATE_FAILED",
+    "rejected": "STATE_FAILED",
+    "pending": "NOT_MODERATED",
+    "reviewing": "NOT_MODERATED",
+    "moderation": "MODERATED",
+    "moderated": "MODERATED",
+    "archived": "ARCHIVED",
+    "not_moderated": "NOT_MODERATED",
+    "empty_stock": "EMPTY_STOCK",
+    "quarantine": "QUARANTINE",
+    "ready": "READY_TO_SUPPLY",
+}
+
+
+def resolve_visibility_filter(status_filter=None, visibility=None) -> str:
+    if visibility not in (None, ""):
+        value = str(visibility).strip().upper()
+        return value if value in VISIBILITY_FILTERS else "ALL"
+    if status_filter not in (None, ""):
+        raw = str(status_filter).strip()
+        upper = raw.upper()
+        if upper in VISIBILITY_FILTERS:
+            return upper
+        return LEGACY_STATUS_FILTER_VISIBILITY.get(raw.lower(), "ALL")
+    return "ALL"
+
+
+def list_products(status_filter=None, last_id: str = "", limit: int = 100, client_id=None, api_key=None, visibility=None):
     body: dict[str, Any] = {
         "limit": min(max(int(limit), 1), 1000),
         "last_id": last_id or "",
+        "filter": {"visibility": resolve_visibility_filter(status_filter, visibility)},
     }
-    if status_filter:
-        body["filter"] = {"status": status_filter}
-    else:
-        body["filter"] = {"visibility": "ALL"}
     return _call_ozon_api("/v3/product/list", body, client_id, api_key)
 
 
-def list_all_products(client_id=None, api_key=None, status_filter=None, page_size: int = 500):
+def list_all_products(client_id=None, api_key=None, status_filter=None, page_size: int = 500, visibility=None):
     all_items: list[dict[str, Any]] = []
     last_id = ""
     while True:
         result = list_products(
             status_filter=status_filter, last_id=last_id, limit=page_size,
-            client_id=client_id, api_key=api_key,
+            client_id=client_id, api_key=api_key, visibility=visibility,
         )
         payload = result.get("result", {}) or {}
         items = payload.get("items", []) or []
@@ -633,10 +739,25 @@ def list_all_products(client_id=None, api_key=None, status_filter=None, page_siz
     return all_items
 
 
-def get_product_info_list(product_ids, client_id=None, api_key=None, *, timeout: float = 45, max_attempts: int = 3):
+def get_product_info_list(
+    product_ids,
+    client_id=None,
+    api_key=None,
+    *,
+    timeout: float = 45,
+    max_attempts: int = 3,
+    max_ids: int = 100,
+    offer_ids=None,
+):
+    """POST /v3/product/info/list。
+
+    ``max_ids`` 默认 100 保持旧调用兼容；批量状态同步传 500/1000。
+    当 ``product_ids`` 为空且传入 ``offer_ids`` 时按 offer_id 查询（同一请求只传一种 id）。
+    """
+    limit_ids = max(1, int(max_ids or 100))
     ids: list[int] = []
     seen: set[int] = set()
-    for pid in product_ids:
+    for pid in product_ids or []:
         try:
             pid_int = int(pid)
         except (TypeError, ValueError):
@@ -644,19 +765,34 @@ def get_product_info_list(product_ids, client_id=None, api_key=None, *, timeout:
         if pid_int not in seen:
             seen.add(pid_int)
             ids.append(pid_int)
-        if len(ids) >= 100:
+        if len(ids) >= limit_ids:
             break
 
-    if not ids:
-        return []
+    if ids:
+        body: dict[str, Any] = {"product_id": ids}
+    else:
+        offers: list[str] = []
+        seen_offers: set[str] = set()
+        for offer in offer_ids or []:
+            text = str(offer or "").strip()
+            if not text or text in seen_offers:
+                continue
+            seen_offers.add(text)
+            offers.append(text)
+            if len(offers) >= limit_ids:
+                break
+        if not offers:
+            return []
+        body = {"offer_id": offers}
 
     result = _call_ozon_api(
         "/v3/product/info/list",
-        {"product_id": ids},
+        body,
         client_id,
         api_key,
         timeout=timeout,
         max_attempts=max_attempts,
+        readonly=True,
     )
     return result.get("items") or result.get("result") or []
 

@@ -199,3 +199,37 @@ def test_optimizer_parallel_columns_and_lock_table_upgrade_downgrade():
         revision.upgrade()
         assert "content_optimize_product_locks" in inspect(conn).get_table_names()
         assert "store_id" in {column["name"] for column in inspect(conn).get_columns("content_optimize_items")}
+
+
+def test_online_products_integration_migration_chain_is_linear_single_head():
+    """0035 → 0036 → 0037 → 0038 → 0039 → 0040 → 0041，单一 head。"""
+    names = [
+        "0035_content_optimize_drafts",
+        "0036_store_balance_currency",
+        "0037_content_optimize_score_sync",
+        "0038_online_promotion_exits",
+        "0039_optimizer_parallel",
+        "0040_online_sync_jobs",
+        "0041_online_product_status_issues",
+    ]
+    revisions = [_revision(name) for name in names]
+    for index, module in enumerate(revisions):
+        assert module.revision == names[index]
+        if index == 0:
+            continue
+        assert module.down_revision == names[index - 1]
+
+    # 仓库中所有 alembic revision 只有一个 head（未被任何 down_revision 引用）。
+    versions_dir = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+    all_revs = {}
+    for path in versions_dir.glob("*.py"):
+        if not path.name[:4].isdigit():
+            continue
+        spec = spec_from_file_location(path.stem, path)
+        assert spec is not None and spec.loader is not None
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        all_revs[module.revision] = getattr(module, "down_revision", None)
+    referenced = {down for down in all_revs.values() if down}
+    heads = sorted(rev for rev in all_revs if rev not in referenced)
+    assert heads == ["0041_online_product_status_issues"]

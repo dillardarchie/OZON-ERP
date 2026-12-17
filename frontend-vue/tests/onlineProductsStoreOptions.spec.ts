@@ -255,36 +255,36 @@ describe('OnlineProductsView 店铺选项与多店同步', () => {
     expect(wrapper.find('.store-notice').text()).toContain('为 Cookie 授权，未配置 API 凭证')
   })
 
-  it('同步产品发送空 body，解析多店结果汇总（成功/失败/跳过+原因）并刷新列表和店铺选项', async () => {
+  it('同步产品创建后台同步任务，终态按多店汇总刷新列表、计数和店铺选项', async () => {
     wrapper = mountView()
     await flushPromises()
     const optionCallsBefore = getCalls('/api/online-products/store-options').length
     const listCallsBefore = getCalls('/api/online-products').length
     mocks.http.post.mockResolvedValueOnce({
       data: {
-        total: 5, synced: 5, inserted: 5, updated: 0, failed: 0, orphanDeleted: 0,
-        storeResults: [
-          { storeId: 28, alias: 'AI-18', ok: true, total: 2, inserted: 0, updated: 2, failed: 0, orphanDeleted: 0, error: '' },
-          { storeId: 32, alias: 'AI-13', ok: false, total: 0, inserted: 0, updated: 0, failed: 0, orphanDeleted: 0, error: '同步失败：Ozon 返回 401 Unauthorized' },
-          { storeId: 33, alias: 'AI-14', ok: true, total: 3, inserted: 3, updated: 0, failed: 0, orphanDeleted: 0, error: '' },
-        ],
-        skippedStores: [
-          { storeId: 40, alias: 'AI-19', reason: '未授权：缺少 API 凭证或店铺未激活' },
-        ],
+        jobId: 'job-multi', kind: 'products', storeId: null, status: 'succeeded',
+        total: 5, processed: 5, percent: 100, inserted: 5, updated: 0, failed: 0, orphanDeleted: 0,
+        cancelRequested: false, error: '',
+        result: {
+          stores: [
+            { storeId: 28, store: 'AI-18', total: 2, inserted: 0, updated: 2, failed: 0, orphanDeleted: 0 },
+            { storeId: 33, store: 'AI-14', total: 3, inserted: 3, updated: 0, failed: 0, orphanDeleted: 0 },
+          ],
+          skippedStores: [
+            { storeId: 40, alias: 'AI-19', reason: '未授权：缺少 API 凭证或店铺未激活' },
+          ],
+        },
+        createdAt: '2026-12-17 10:00:00', startedAt: '2026-12-17 10:00:00',
+        finishedAt: '2026-12-17 10:00:05', updatedAt: '2026-12-17 10:00:05',
       },
     })
     const syncAllBtn = wrapper.findAll('button').find(b => b.text().includes('同步产品'))
     await syncAllBtn!.trigger('click')
     await flushPromises()
 
-    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync', {})
-    expect(mocks.toast.mock.calls.some(([text]) => String(text).includes('同步完成：成功 2 家，失败 1 家，跳过 1 家'))).toBe(true)
-    const report = wrapper.find('.sync-report')
-    expect(report.exists()).toBe(true)
-    expect(report.text()).toContain('成功 2 家，失败 1 家，跳过 1 家')
-    expect(report.text()).toContain('AI-13：失败（同步失败：Ozon 返回 401 Unauthorized）')
-    expect(report.text()).toContain('AI-19：跳过（未授权：缺少 API 凭证或店铺未激活）')
-    expect(report.text()).toContain('AI-14：成功（拉取 3，新增 3，更新 0，失败 0）')
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync-jobs', { kind: 'products' })
+    expect(mocks.toast.mock.calls.some(([text, level]) =>
+      String(text).includes('同步产品完成') && String(text).includes('新增 5') && level === 'success')).toBe(true)
     expect(getCalls('/api/online-products/store-options').length).toBeGreaterThan(optionCallsBefore)
     expect(getCalls('/api/online-products').length).toBeGreaterThan(listCallsBefore)
   })

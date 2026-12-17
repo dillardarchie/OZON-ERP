@@ -43,6 +43,9 @@ API_PORT = int(os.getenv("GEEKOZON_API_PORT", "5001"))
 APP_NAME = "GeekOzon ERP"
 APP_VERSION = "1.0.0-api"
 
+# 在线商品状态快照有效期（秒）：超过后列表标记“未更新/已过期”，但不删除旧快照。
+ONLINE_STATUS_TTL_SECONDS = int(os.getenv("ONLINE_STATUS_TTL_SECONDS", "3600") or 3600)
+
 # 图片托管：发布时商品图必须能被 Ozon 服务器访问，公网 CDN 图可直接引用，
 # 其余（base64/内网图）转存到本地 uploads；配置 IMAGE_BASE_URL 或七牛云后
 # 所有图片都转存到自有托管。

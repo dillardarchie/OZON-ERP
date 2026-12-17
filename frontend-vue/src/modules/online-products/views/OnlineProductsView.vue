@@ -23,6 +23,7 @@ import ContentRatingDialog from '../components/ContentRatingDialog.vue'
 import PriceDetailDialog from '../components/PriceDetailDialog.vue'
 import PromotionDetailDialog from '../components/PromotionDetailDialog.vue'
 import ProductOptimizationStatus, { type ListingOptimizationStatus } from '../components/ProductOptimizationStatus.vue'
+import ProductStatusCell from '../components/ProductStatusCell.vue'
 import { writeSelectionHandoff } from '../composables/useScoreOptimizeFlow'
 import {
   buildScopeSnapshot,
@@ -34,16 +35,17 @@ import {
 } from '../composables/scoreTaskStore'
 import type {
   ExitPromotionResponse,
+  IssueItem,
   OnlinePriceDetail,
   OptimizeScopeItem,
+  StatusDetail,
   StoreOption,
   StoreOptionsResponse,
-  StoreSyncResult,
-  SkippedStore,
-  SyncAllResponse,
+  SyncStatusResponse,
 } from '../types'
 import { fetchScoreSyncStatus } from '../api/contentOptimizer'
 import { formatSyncClock, parseSyncTime, scoreSyncStateOf } from '../utils/scoreFormat'
+import { issueSummary, statusLabel } from '../utils/statusIssues'
 import {
   createSyncJob,
   getLatestSyncJob,
@@ -97,21 +99,27 @@ interface OnlineItem {
   sourceName: string
   ozonStatus: string
   ozonProductId?: string
+  statusLabel?: string
+  statusCheckedAt?: string | null
+  statusDetail?: StatusDetail | null
+  issues?: IssueItem[]
+  issueLevel?: string
+  issueCount?: number
+  statusSyncError?: string
+  statusStale?: boolean
+  staleReason?: string
 }
 
 const STATUS_TABS = [
   { value: '', label: '全部' },
   { value: 'onsale', label: '在售中' },
-  { value: 'ready', label: '准备销售' },
   { value: 'reviewing', label: '审核中' },
-  { value: 'rejected', label: '审核不通过' },
+  { value: 'error', label: '错误' },
+  { value: 'needs_fix', label: '待修改' },
   { value: 'offline', label: '已下架' },
   { value: 'archived', label: '已归档' },
+  { value: 'not_updated', label: '未更新' },
 ]
-const STATUS_LABELS: Record<string, string> = {
-  onsale: '在售中', ready: '准备销售', reviewing: '审核中',
-  rejected: '审核不通过', offline: '已下架', archived: '已归档',
-}
 const GROUP_OPTIONS = ['3C数码', '家居家纺', '穿戴设备', '美妆工具', '运动户外', '未分组']
 
 const rows = ref<OnlineItem[]>([])
@@ -122,6 +130,8 @@ const pageSize = ref(50)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const loading = ref(false)
 const busy = ref(false)
+const syncing = ref(false)
+const syncingStatus = ref(false)
 const exporting = ref(false)
 const error = ref('')
 const selected = ref<Set<number>>(new Set())
@@ -148,7 +158,7 @@ const tabCounts = computed<Record<string, number>>(() => {
 })
 const statsTotal = ref(0)
 /** 恒 0 页签默认隐藏，收进「更多状态」菜单（v2 M10 P1）。 */
-const ZERO_TAB_VALUES = ['ready', 'reviewing', 'offline', 'archived']
+const ZERO_TAB_VALUES = ['reviewing', 'error', 'needs_fix', 'offline', 'archived', 'not_updated']
 function isZeroTab(tabValue: string) {
   return ZERO_TAB_VALUES.includes(tabValue) && (tabCounts.value[tabValue] ?? 0) === 0
 }
@@ -162,7 +172,7 @@ const COLUMN_DEFS = [
   { key: 'group', label: '分组', width: 84, defaultHidden: true },
   { key: 'score', label: '内容评分', width: 86 },
   { key: 'optimization', label: '优化状态', width: 96 },
-  { key: 'status', label: '产品状态', width: 104 },
+  { key: 'status', label: '产品状态', width: 118 },
   { key: 'price', label: '价格', width: 112 },
   { key: 'sales', label: '销量', width: 64, defaultHidden: true },
   { key: 'stock', label: '库存', width: 142 },
@@ -717,6 +727,10 @@ async function editProduct(item: OnlineItem) {
 // ===== 单项：查看详情 =====
 const detailItem = ref<OnlineItem | null>(null)
 function viewDetail(item: OnlineItem) { detailItem.value = item }
+function viewDetailById(item: { id: number }) {
+  const row = rows.value.find((r) => r.id === item.id)
+  if (row) viewDetail(row)
+}
 
 // ===== 单项：资料自动填写（粘贴资料 → 按类目字典校验 → 直接写属性）=====
 const autofillItem = ref<OnlineItem | null>(null)
@@ -1377,6 +1391,14 @@ const overviewLowScore = computed(() =>
 )
 const overviewPending = computed(() => (overview.value?.pendingOptimize ?? (optimizing.value ? 1 : 0)))
 
+// ===== 同步内容评分 / 全量同步 / 同步状态 耗时提示 =====
+// 防重复点击：syncing 期间按钮禁用；调用期间记录开始时间，完成后给耗时提示（v2 M10 P1）。
+let syncStartedAt = 0
+function syncElapsed() {
+  const s = Math.round((Date.now() - syncStartedAt) / 1000)
+  return s >= 2 ? `（耗时约 ${s} 秒）` : ''
+}
+
 // ===== 后台同步任务（products / ratings 各自独立状态、轮询、恢复） =====
 interface SyncButtonState {
   job: SyncJob | null
@@ -1399,7 +1421,7 @@ function clearSyncTimer(kind: SyncJobKind) {
   if (timer) clearTimeout(timer)
   syncTimers[kind] = null
 }
-function scheduleSyncPoll(kind: SyncJobKind, jobId: string, delay = SYNC_JOB_POLL_MS) {
+function scheduleSyncJobPoll(kind: SyncJobKind, jobId: string, delay = SYNC_JOB_POLL_MS) {
   clearSyncTimer(kind)
   syncTimers[kind] = setTimeout(() => {
     syncTimers[kind] = null
@@ -1466,7 +1488,7 @@ async function handleSyncTerminal(kind: SyncJobKind, job: SyncJob, showToast: bo
   }
   try {
     await load()
-    await Promise.all([loadCounts(), loadOverview()])
+    await Promise.all([loadCounts(), loadOverview(), loadStoreOptions()])
   } catch { /* 刷新失败不覆盖任务终态提示 */ }
 }
 async function syncStore(store: StoreOption) {
@@ -1498,7 +1520,7 @@ async function pollSyncJob(kind: SyncJobKind, jobId: string) {
     state.error = ''
     if (isActiveSyncJob(job)) {
       state.loading = true
-      scheduleSyncPoll(kind, jobId, SYNC_JOB_POLL_MS)
+      scheduleSyncJobPoll(kind, jobId, SYNC_JOB_POLL_MS)
       return
     }
     await handleSyncTerminal(kind, job, true)
@@ -1507,13 +1529,12 @@ async function pollSyncJob(kind: SyncJobKind, jobId: string) {
     state.error = (e as Error)?.message || String(e)
     if (state.job && isActiveSyncJob(state.job)) {
       // 轮询瞬时失败继续退避轮询，不伪造终态。
-      scheduleSyncPoll(kind, jobId, SYNC_JOB_POLL_MS * 2)
+      scheduleSyncJobPoll(kind, jobId, SYNC_JOB_POLL_MS * 2)
     } else {
       state.loading = false
       toast(`读取同步任务进度失败：${state.error}`, 'error')
     }
   }
-}
 }
 async function startSyncJob(kind: SyncJobKind) {
   if (syncBusy(kind)) return
@@ -1558,6 +1579,43 @@ async function restoreSyncJobs() {
 function syncAll() { void startSyncJob('products') }
 function syncContentScores() { void startSyncJob('ratings') }
 
+/** 轻量批量同步商品状态与问题（只拉 info/list，不拉价格库存评级）。 */
+async function syncStatus() {
+  if (syncingStatus.value) return
+  syncingStatus.value = true
+  syncStartedAt = Date.now()
+  toast('正在同步商品状态与问题，请稍候…', 'info')
+  try {
+    const response = await http.post<SyncStatusResponse>('/api/online-products/sync-status', {})
+    const d = response.data || ({} as SyncStatusResponse)
+    const failedStores = (d.storeSummary || []).filter(
+      (s) => s.status === 'failed' || s.status === 'partial' || (s.status === 'skipped' && !!s.message),
+    )
+    const reasons = failedStores
+      .map((s) => `${s.storeName || s.storeId || '未知店铺'}：${s.message || s.status}`)
+      .filter(Boolean)
+    const base = `商品状态同步完成：检查 ${d.checked || 0} 件，更新 ${d.updated || 0}，失败 ${d.failed || 0}，跳过 ${d.skipped || 0}${syncElapsed()}`
+    const summary = reasons.length ? `${base}；店铺异常：${reasons.join('；')}` : base
+    toast(summary, (d.failed || 0) > 0 ? 'warning' : 'success')
+    await load()
+    await loadCounts()
+    await loadOverview()
+  } catch (e) { toast('同步商品状态失败：' + (e as Error).message, 'error') }
+  finally { syncingStatus.value = false }
+}
+
+/** 单商品状态同步/行内更新后：就地刷新行与计数，不发整页重载。 */
+function onStatusUpdated(updated: Partial<OnlineItem> & { id?: number }) {
+  if (!updated || updated.id == null) return
+  const idx = rows.value.findIndex((row) => row.id === updated.id)
+  if (idx >= 0) rows.value[idx] = { ...rows.value[idx], ...updated }
+  if (detailItem.value && detailItem.value.id === updated.id) {
+    detailItem.value = { ...detailItem.value, ...updated }
+  }
+  void loadCounts()
+  void loadOverview()
+}
+
 // ===== 导出 CSV =====
 // 分页后 rows 只有当前页，导出必须按当前筛选条件重新拉全量，否则只能导出 50 条。
 async function exportCsv() {
@@ -1579,10 +1637,10 @@ async function exportCsv() {
       const s = v == null ? '' : String(v)
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
     }
-    const header = ['ID', 'SKU', '标题', '分组', '内容评分', '状态', '销售价格', '划线价格', '促销价格', '对手价格', '最低价格', '最低价有效期', '价格指数', '销量', '库存', '分仓明细', '店铺', '人员', '时间']
+    const header = ['ID', 'SKU', '标题', '分组', '内容评分', '状态', '问题摘要', '销售价格', '划线价格', '促销价格', '对手价格', '最低价格', '最低价有效期', '价格指数', '销量', '库存', '分仓明细', '店铺', '人员', '时间']
     const lines = [header.join(',')]
     for (const p of all) {
-      lines.push([p.id, p.sku, p.title, p.group, p.contentScore, p.status,
+      lines.push([p.id, p.sku, p.title, p.group, p.contentScore, statusLabel(p.status, p.statusLabel), issueSummary(p),
         saleOf(p), oldOf(p), promoOf(p), competitorOf(p) ?? '', minOf(p) ?? '', minValidOf(p), priceIndexTag(p)?.text || '', p.sales, p.stock, stocksText(p), p.store, p.publisher, p.time].map(esc).join(','))
     }
     const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })
@@ -1718,6 +1776,9 @@ onBeforeUnmount(() => {
           <span v-if="syncBusy('products')" class="sync-bar" aria-hidden="true"><span :style="{ width: syncPercent('products') + '%' }"></span></span>
         </button>
         <span v-if="syncResultText('products')" class="sync-result" :class="`is-${syncStates.products.job?.status || ''}`" :title="syncResultText('products')">{{ syncResultText('products') }}</span>
+        <button class="btn" :disabled="syncingStatus" title="批量同步各店铺商品状态与问题（只拉取状态，不拉价格库存评级）" @click="syncStatus">
+          <Loader2 v-if="syncingStatus" :size="13" class="spin" /> 同步商品状态
+        </button>
         <button class="btn optimize" title="勾选本页商品后原地打开评分优化弹窗（不跳页、不调用评分）"
           @click="openBatchOptimize">
           评分优化（{{ selected.size }}）<span v-if="selected.size" class="sel-badge">{{ selected.size }}</span>
@@ -1813,6 +1874,10 @@ onBeforeUnmount(() => {
       <span class="overview-sep">·</span>
       <span class="overview-item">在售 <strong>{{ overviewOnsale }}</strong></span>
       <span class="overview-sep">·</span>
+      <template v-if="(tabCounts.stale ?? 0) > 0">
+        <span class="overview-item">状态未更新 <strong>{{ tabCounts.stale }}</strong></span>
+        <span class="overview-sep">·</span>
+      </template>
       <span class="overview-item">待优化 <strong>{{ overviewPending }}</strong></span>
       <span class="overview-sep">·</span>
       <span class="overview-item">本页低分（&lt;60） <strong>{{ overviewLowScore }}</strong></span>
@@ -1963,7 +2028,7 @@ onBeforeUnmount(() => {
                 @retry="retryOptimization(row)" @refresh="refreshRating(row)" />
             </td>
             <td v-if="visibleColumns.status" class="status-col">
-              <span class="status-badge" :class="`s-${row.status}`">{{ STATUS_LABELS[row.status] || row.status }}</span>
+              <ProductStatusCell :item="row" @updated="onStatusUpdated" @view-detail="viewDetailById" />
               <button
                 v-if="promotionInfo(row).count > 0"
                 class="promo-entry"
@@ -2197,7 +2262,11 @@ onBeforeUnmount(() => {
           <div><span>ID</span><b>{{ detailItem.id }}</b></div>
           <div><span>SKU</span><b>{{ detailItem.sku }}</b></div>
           <div class="full"><span>标题</span><b>{{ detailItem.title }}</b></div>
-          <div><span>状态</span><b>{{ STATUS_LABELS[detailItem.status] || detailItem.status }}</b></div>
+          <div><span>状态</span><b>{{ statusLabel(detailItem.status, detailItem.statusLabel) }}</b></div>
+          <div class="full detail-status-block">
+            <span>状态与问题</span>
+            <ProductStatusCell :item="detailItem" presentation="inline" @updated="onStatusUpdated" />
+          </div>
           <div><span>销售价格</span><b>{{ money(saleOf(detailItem)) }} {{ currencyOf(detailItem) }}</b></div>
           <div><span>促销价格</span><b>{{ priceWithCurrency(promoOf(detailItem), detailItem) }}</b></div>
           <div><span>对手价格</span><b>{{ optionalMoney(competitorOf(detailItem)) }}</b></div>
@@ -2510,6 +2579,7 @@ td.cat-cell{text-overflow:ellipsis}
 .detail-grid .full{grid-column:1 / -1}
 .detail-grid>div{display:flex;flex-direction:column;gap:4px}
 .detail-grid span{color:#8492a6;font-size:12px}
+.detail-status-block{border:1px solid #e4e8ee;border-radius:6px;padding:10px 12px;background:#fbfcfe}
 .spin{animation:spin .9s linear infinite}
 @keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
 input:focus,select:focus,textarea:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px #1a73e81f}
