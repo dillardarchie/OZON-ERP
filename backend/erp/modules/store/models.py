@@ -51,6 +51,7 @@ class Store(Base):
     total_listing_remain: Mapped[int | None] = mapped_column(Integer, nullable=True)
     warehouse_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     balance_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    balance_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
     balance_period: Mapped[str | None] = mapped_column(String(64), nullable=True)
     metrics_fetched_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
     metrics_error: Mapped[str | None] = mapped_column(Text, nullable=True)

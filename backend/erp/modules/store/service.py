@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
@@ -135,11 +137,209 @@ def list_syncable_stores(session: Session) -> list[Store]:
     ]
 
 
+_BALANCE_CURRENCY_PREFIX = "balance_currency_missing"
+
+
+def _to_decimal(value: Any) -> Decimal | None:
+    """Convert int/float/Decimal/numeric-string to a finite Decimal (bool excluded)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = Decimal(text)
+        except InvalidOperation:
+            return None
+        return parsed if parsed.is_finite() else None
+    return None
+
+
+def _normalize_currency(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    code = value.strip().upper()
+    if not code:
+        return None
+    return code[:8]
+
+
+def _valid_rate(value: Any) -> Decimal | None:
+    rate = _to_decimal(value)
+    if rate is None or rate <= 0:
+        return None
+    return rate
+
+
+def parse_finance_balance_response(body: Any) -> dict[str, Any]:
+    """Parse Ozon cash-flow-statement response into balance amount + currency.
+
+    Returns ``{"ok", "amount", "currency", "error", "warning"}``.
+    - ``result.details`` may be a list or a single object (official schema differs);
+    - ``end_balance_amount`` accepts int/float/Decimal/numeric string, excluding bool;
+    - currency prefers ``result.cash_flows[0].currency_code``, then a single
+      currency in ``details.payments[].currency_code``; otherwise ``None`` with a
+      ``balance_currency_missing`` warning (never guessed as RUB/CNY).
+    """
+    result = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(result, dict):
+        return {"ok": False, "amount": None, "currency": None,
+                "error": "财务响应缺少 result", "warning": None}
+
+    details = result.get("details")
+    if isinstance(details, dict):
+        candidates = [details]
+    elif isinstance(details, list):
+        candidates = [item for item in details if isinstance(item, dict)]
+    else:
+        candidates = []
+    if not candidates:
+        return {"ok": False, "amount": None, "currency": None,
+                "error": "财务响应 details 为空", "warning": None}
+
+    detail: dict[str, Any] | None = None
+    raw_amount: Any = None
+    for item in candidates:
+        if "end_balance_amount" in item and item.get("end_balance_amount") is not None:
+            detail = item
+            raw_amount = item.get("end_balance_amount")
+            break
+    if detail is None:
+        return {"ok": False, "amount": None, "currency": None,
+                "error": "财务响应缺少 end_balance_amount", "warning": None}
+
+    amount = _to_decimal(raw_amount)
+    if amount is None:
+        return {"ok": False, "amount": None, "currency": None,
+                "error": f"end_balance_amount 非法: {str(raw_amount)[:40]}", "warning": None}
+
+    currency: str | None = None
+    cash_flows = result.get("cash_flows")
+    if isinstance(cash_flows, list) and cash_flows and isinstance(cash_flows[0], dict):
+        currency = _normalize_currency(cash_flows[0].get("currency_code"))
+
+    warning: str | None = None
+    if currency is None:
+        payments = detail.get("payments")
+        codes: list[str] = []
+        if isinstance(payments, list):
+            for payment in payments:
+                if isinstance(payment, dict):
+                    code = _normalize_currency(payment.get("currency_code"))
+                    if code:
+                        codes.append(code)
+        distinct = sorted(set(codes))
+        if len(distinct) == 1:
+            currency = distinct[0]
+        elif len(distinct) > 1:
+            warning = f"{_BALANCE_CURRENCY_PREFIX}: payments 存在多币种 {','.join(distinct)}"
+        else:
+            warning = _BALANCE_CURRENCY_PREFIX
+
+    return {"ok": True, "amount": amount, "currency": currency,
+            "error": None, "warning": warning}
+
+
+def convert_balance_to_cny(amount: Any, currency: Any, rate: Any) -> Decimal | None:
+    """Convert original balance to CNY using Decimal ROUND_HALF_UP.
+
+    RUB -> amount / rate; CNY -> unchanged (rounded to 2dp); other currencies
+    or missing/invalid/non-positive rates return ``None`` (never fallback).
+    Zero always normalizes to ``Decimal("0.00")`` (no negative zero).
+    """
+    amount_dec = _to_decimal(amount)
+    if amount_dec is None:
+        return None
+    code = _normalize_currency(currency)
+    if code == "CNY":
+        converted = amount_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    elif code == "RUB":
+        rate_dec = _valid_rate(rate)
+        if rate_dec is None:
+            return None
+        converted = (amount_dec / rate_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    else:
+        return None
+    if converted == 0:
+        return Decimal("0.00")
+    return converted
+
+
+def get_balance_rate_context(session: Session) -> dict[str, Any]:
+    """Read CNY->RUB rate context from pricing service; degrade on any error."""
+    try:
+        from ..pricing import service as pricing_service
+
+        ctx = pricing_service.get_exchange_rate_context(session)
+        raw_rate = ctx.get("rate") if isinstance(ctx, dict) else None
+        rate_dec = _valid_rate(raw_rate)
+        if rate_dec is None:
+            return {"rate": None, "updatedAt": None, "source": "unavailable"}
+        return {
+            "rate": float(rate_dec),
+            "updatedAt": ctx.get("updatedAt"),
+            "source": "pricing_config",
+        }
+    except Exception:  # noqa: BLE001 - degraded to original currency display
+        return {"rate": None, "updatedAt": None, "source": "unavailable"}
+
+
+def _balance_fields(store: Store, balance_ctx: dict[str, Any] | None) -> dict[str, Any]:
+    """Derive converted-CNY fields from cached original balance + rate context."""
+    amount_raw = store.balance_amount
+    currency = _normalize_currency(store.balance_currency)
+    ctx = balance_ctx if isinstance(balance_ctx, dict) else {}
+    ctx_rate = _valid_rate(ctx.get("rate"))
+    ctx_updated = ctx.get("updatedAt") if ctx_rate is not None else None
+
+    cny_amount: float | None = None
+    rate: float | None = None
+    rate_updated_at: str | None = None
+    source = "unavailable"
+    convertible = False
+
+    if amount_raw is not None and currency:
+        if currency == "CNY":
+            converted = convert_balance_to_cny(amount_raw, currency, None)
+            if converted is not None:
+                cny_amount = float(converted)
+                source = "same_currency"
+                rate = 1.0
+                convertible = True
+        elif currency == "RUB" and ctx_rate is not None:
+            converted = convert_balance_to_cny(amount_raw, currency, ctx_rate)
+            if converted is not None:
+                cny_amount = float(converted)
+                source = "pricing_config"
+                rate = float(ctx_rate)
+                rate_updated_at = ctx_updated
+                convertible = True
+
+    return {
+        "balanceCurrency": currency,
+        "balanceCnyAmount": cny_amount,
+        "balanceExchangeRate": rate,
+        "balanceRateUpdatedAt": rate_updated_at,
+        "balanceRateSource": source,
+        "balanceConvertible": convertible,
+    }
+
+
 def store_dict(
     store: Store,
     mask_key: bool = True,
     ck_status: str | None = None,
     credential_status: str | None = None,
+    balance_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """行转前端字典：布尔/驼峰转换 + api_key 掩码（与旧响应结构一致）。"""
     if credential_status is None:
@@ -170,6 +370,7 @@ def store_dict(
         "sellerCookies": store.seller_cookies,
         "createdAt": store.created_at.isoformat(sep=" ", timespec="seconds") if store.created_at else None,
         "updatedAt": store.updated_at.isoformat(sep=" ", timespec="seconds") if store.updated_at else None,
+        **_balance_fields(store, balance_ctx),
     }
     if mask_key:
         data["hasApiKey"] = bool(store.api_key)
@@ -640,7 +841,11 @@ def _parse_expires_at(body: dict[str, Any]) -> str | None:
         return value[:10] or None
 
 
-def fetch_store_metrics(session: Session, store_pk: int) -> dict[str, Any]:
+def fetch_store_metrics(
+    session: Session,
+    store_pk: int,
+    balance_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """用店铺自己的 api_key 直连 Ozon 官方接口，取密钥过期/上品额度/仓库数/余额。
 
     与 BCS 店铺管理的指标口径一致，但不依赖 BCS 云端。各项独立容错，
@@ -693,13 +898,16 @@ def fetch_store_metrics(session: Session, store_pk: int) -> dict[str, Any]:
         body = ozon_client.list_cash_flow(f"{period_from.isoformat()}T00:00:00.000Z",
                                           f"{period_to.isoformat()}T23:59:59.000Z",
                                           client_id=client_id, api_key=api_key)
-        result = body.get("result") if isinstance(body, dict) else None
-        details = result.get("details") if isinstance(result, dict) else None
-        if isinstance(details, list) and details and isinstance(details[0], dict):
-            end = details[0].get("end_balance_amount")
-            if isinstance(end, (int, float)):
-                store.balance_amount = float(end)
+        parsed = parse_finance_balance_response(body)
+        if not parsed["ok"]:
+            # 失败不清空旧余额/旧币种/旧账期，交由 metricsError 明示。
+            errors["balance"] = str(parsed["error"])[:200]
+        else:
+            store.balance_amount = float(parsed["amount"])
+            store.balance_currency = parsed["currency"]
             store.balance_period = f"{period_from.isoformat()}~{period_to.isoformat()}"
+            if parsed["warning"]:
+                errors["balance"] = str(parsed["warning"])[:200]
     except Exception as exc:  # noqa: BLE001
         errors["balance"] = str(exc)[:200]
 
@@ -707,7 +915,9 @@ def fetch_store_metrics(session: Session, store_pk: int) -> dict[str, Any]:
     store.metrics_error = "; ".join(f"{key}: {value}" for key, value in errors.items()) or None
     session.flush()
     cred_status = store_credential_status(session, store)[0]
-    return store_dict(store, credential_status=cred_status)
+    if balance_ctx is None:
+        balance_ctx = get_balance_rate_context(session)
+    return store_dict(store, credential_status=cred_status, balance_ctx=balance_ctx)
 
 
 # ============================================================================
