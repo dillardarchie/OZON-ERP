@@ -22,6 +22,17 @@ def _get_session_store(session: Session, store_pk: int):
     return store
 
 
+def _balance_error_from_metrics(metrics_error: str | None) -> str:
+    """Extract the ``balance: ...`` segment from combined metrics_error text."""
+    if not metrics_error:
+        return ""
+    for part in str(metrics_error).split(";"):
+        segment = part.strip()
+        if segment.startswith("balance:"):
+            return segment[len("balance:"):].strip()
+    return ""
+
+
 class StoreCreate(BaseModel):
     storeId: str
     alias: str
@@ -95,8 +106,16 @@ def list_stores(
     ck_statuses = service.ck_status_by_client_ids(session, [s.client_id for s in stores if s.client_id])
     if ckStatus:
         stores = [s for s in stores if ck_statuses.get(s.client_id or "", "已失效") == ckStatus]
+    balance_ctx = service.get_balance_rate_context(session)
     return {
-        "list": [service.store_dict(s, ck_status=ck_statuses.get(s.client_id or "", "已失效")) for s in stores],
+        "list": [
+            service.store_dict(
+                s,
+                ck_status=ck_statuses.get(s.client_id or "", "已失效"),
+                balance_ctx=balance_ctx,
+            )
+            for s in stores
+        ],
         "total": len(stores),
     }
 
@@ -120,7 +139,7 @@ def create_store(body: StoreCreate, session: Session = Depends(get_session)) -> 
         )
     except service.StoreError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return service.store_dict(store)
+    return service.store_dict(store, balance_ctx=service.get_balance_rate_context(session))
 
 
 @router.put("/api/stores/batch/group", summary="批量设置分组")
@@ -208,7 +227,11 @@ def set_cookies(body: SetCookies, session: Session = Depends(get_session)) -> di
 @router.get("/api/stores/{store_pk}", summary="店铺详情")
 def get_store(store_pk: int, session: Session = Depends(get_session)) -> dict[str, Any]:
     store = _get_session_store(session, store_pk)
-    return service.store_dict(store, ck_status=service.ck_status_for_store(session, store))
+    return service.store_dict(
+        store,
+        ck_status=service.ck_status_for_store(session, store),
+        balance_ctx=service.get_balance_rate_context(session),
+    )
 
 
 @router.put("/api/stores/{store_pk}", summary="更新店铺")
@@ -232,7 +255,7 @@ def update_store(store_pk: int, body: StoreUpdate, session: Session = Depends(ge
         store = service.update_store(session, store_pk, updates)
     except service.StoreError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return service.store_dict(store)
+    return service.store_dict(store, balance_ctx=service.get_balance_rate_context(session))
 
 
 @router.delete("/api/stores/{store_pk}", summary="删除店铺")
@@ -255,16 +278,46 @@ def refresh_all_metrics(session: Session = Depends(get_session)) -> dict[str, An
     stores = service.find_all(session)
     results: list[dict[str, Any]] = []
     for store in stores:
+        base = {"storeId": store.store_id, "alias": store.alias}
         if not (store.client_id or store.store_id) or not store.api_key:
-            results.append({"storeId": store.store_id, "alias": store.alias, "ok": False, "error": "缺少 API 凭证"})
+            results.append({
+                **base,
+                "ok": False,
+                "error": "缺少 API 凭证",
+                "balanceOk": False,
+                "balanceError": "缺少 API 凭证",
+            })
             continue
         try:
             data = service.fetch_store_metrics(session, store.id)
-            results.append({"storeId": store.store_id, "alias": store.alias, "ok": not bool(data.get("metricsError")),
-                            "error": data.get("metricsError") or ""})
-        except service.StoreError as exc:
-            results.append({"storeId": store.store_id, "alias": store.alias, "ok": False, "error": str(exc)})
-    return {"total": len(results), "succeeded": sum(1 for item in results if item["ok"]), "results": results}
+            metrics_error = data.get("metricsError") or ""
+            balance_error = _balance_error_from_metrics(metrics_error)
+            results.append({
+                **base,
+                "ok": not bool(metrics_error),
+                "error": metrics_error,
+                "balanceOk": not bool(balance_error),
+                "balanceError": balance_error,
+                "balanceCurrency": data.get("balanceCurrency"),
+                "balanceCnyAmount": data.get("balanceCnyAmount"),
+                "balanceRateSource": data.get("balanceRateSource"),
+            })
+        except Exception as exc:  # noqa: BLE001 - one store failure must not abort the batch
+            message = str(exc)[:200]
+            results.append({
+                **base,
+                "ok": False,
+                "error": message,
+                "balanceOk": False,
+                "balanceError": message,
+            })
+    succeeded = sum(1 for item in results if item["ok"])
+    return {
+        "total": len(results),
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "results": results,
+    }
 
 
 @router.post("/api/stores/import", summary="批量导入店铺（CSV/XLSX：店铺名称/Client ID/API Key/货币类型/Cookie）")

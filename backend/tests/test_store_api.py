@@ -23,6 +23,12 @@ def test_store_crud_and_masking(api_client, db_session):
     assert store["hasApiKey"] is True
     assert store["apiKey"] == "******"
     assert "api_key" not in store
+    # 余额币种/折算新字段兼容输出（存量无余额时降级不猜币种）
+    assert store["balanceCurrency"] is None
+    assert store["balanceCnyAmount"] is None
+    assert store["balanceExchangeRate"] is None
+    assert store["balanceRateSource"] == "unavailable"
+    assert store["balanceConvertible"] is False
     pk = store["id"]
 
     duplicate = api_client.post(
@@ -123,7 +129,10 @@ def test_batch_refresh_store_metrics(api_client, monkeypatch):
     assert result.status_code == 200
     assert result.json()["total"] == 2
     assert result.json()["succeeded"] == 1
+    assert result.json()["failed"] == 1
     assert [row["ok"] for row in result.json()["results"]] == [True, False]
+    assert "balanceOk" in result.json()["results"][0]
+    assert "balanceError" in result.json()["results"][1]
 
 
 def test_set_seller_cookies_creates_store(api_client):
