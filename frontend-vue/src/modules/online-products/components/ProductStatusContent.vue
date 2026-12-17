@@ -128,7 +128,7 @@ function viewDetail() {
     <div class="sic-head">
       <div class="sic-title-row">
         <span class="sic-title">{{ headerSummary }}</span>
-        <span v-if="stale" class="sic-stale-tag">未更新</span>
+        <span v-if="stale && label !== '未更新'" class="sic-stale-tag">未更新</span>
       </div>
       <div class="sic-time">
         平台状态更新 {{ formatSyncTime(detail.statusUpdatedAt) || '未知' }} · ERP 同步 {{ formatSyncTime(checkedAt) || '未同步' }}

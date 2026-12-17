@@ -2,7 +2,8 @@
  * 在线商品后台同步任务 API（DB 持久化任务 + 按钮内进度轮询）。
  *
  * 契约：
- * - POST /api/online-products/sync-jobs { kind: 'products'|'ratings', storeId? } -> 202 Job
+ * - POST /api/online-products/sync-jobs { kind: 'products'|'ratings', storeId?, ids? } -> 202 Job
+ *   ids 为本地 online_products.id 列表：有值时只同步所选商品；未传时全量/单店全量。
  * - GET  /api/online-products/sync-jobs/{jobId} -> Job
  * - GET  /api/online-products/sync-jobs/latest?kind=... -> Job | null
  * - POST /api/online-products/sync-jobs/{jobId}/cancel -> Job
@@ -35,6 +36,7 @@ export interface SyncJob {
   cancelRequested?: boolean
   error: string
   result?: {
+    request?: { ids?: number[] }
     stores?: Record<string, unknown>[]
     skippedStores?: { storeId?: number; alias?: string; reason?: string }[]
     storeErrors?: { storeId?: unknown; store?: string; reason?: string; count?: number }[]
@@ -60,9 +62,14 @@ export function isTerminalSyncJob(job: SyncJob | null | undefined): boolean {
   return !isActiveSyncJob(job)
 }
 
-export async function createSyncJob(kind: SyncJobKind, storeId?: string | number | null): Promise<SyncJob> {
-  const payload: { kind: SyncJobKind; storeId?: string | number } = { kind }
+export async function createSyncJob(
+  kind: SyncJobKind,
+  storeId?: string | number | null,
+  ids?: number[] | null,
+): Promise<SyncJob> {
+  const payload: { kind: SyncJobKind; storeId?: string | number; ids?: number[] } = { kind }
   if (storeId !== undefined && storeId !== null && storeId !== '') payload.storeId = storeId
+  if (Array.isArray(ids) && ids.length > 0) payload.ids = [...ids]
   const { data } = await http.post<SyncJob>('/api/online-products/sync-jobs', payload)
   return data
 }

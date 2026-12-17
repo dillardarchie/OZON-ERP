@@ -87,6 +87,9 @@ class SyncRequest(BaseModel):
 class SyncJobRequest(BaseModel):
     kind: Literal["products", "ratings"]
     storeId: str | int | None = None
+    # 本地 online_products.id 列表：有值时只同步所选商品（按店铺分组，不做孤儿清理）；
+    # 未传/null 维持全量/单店语义。
+    ids: list[int] | None = None
 
 
 class SyncStatusRequest(BaseModel):
@@ -227,9 +230,17 @@ def store_options(response: Response, session: Session = Depends(get_session)) -
 
 @router.post("/sync-jobs", status_code=202, summary="创建后台同步任务")
 def create_sync_job(body: SyncJobRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
-    """创建持久化后台同步任务；同 kind 已有 queued/running 任务时幂等返回现有任务。"""
+    """创建持久化后台同步任务；同 kind 已有 queued/running 任务时幂等返回现有任务。
+
+    传 ``ids`` 时仅同步选中商品（校验非空/存在/店铺归属，跨店拒绝）；不传时
+    按 ``storeId`` 单店全量或全部可同步店铺全量。
+    """
     try:
-        job, _reused = sync_jobs.create_job(session, body.kind, body.storeId)
+        job, _reused = sync_jobs.create_job(
+            session, body.kind, body.storeId, ids=body.ids
+        )
+    except sync_jobs.SyncJobValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

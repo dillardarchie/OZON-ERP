@@ -722,7 +722,7 @@ def list_products(status_filter=None, last_id: str = "", limit: int = 100, clien
     return _call_ozon_api("/v3/product/list", body, client_id, api_key)
 
 
-def list_all_products(client_id=None, api_key=None, status_filter=None, page_size: int = 500, visibility=None):
+def list_all_products(client_id=None, api_key=None, status_filter=None, page_size: int = 1000, visibility=None):
     all_items: list[dict[str, Any]] = []
     last_id = ""
     while True:
@@ -894,11 +894,17 @@ def get_product_description(
 
 def get_product_content_ratings(skus, client_id=None, api_key=None):
     normalized = []
+    seen: set[int] = set()
     for sku in skus or []:
         try:
-            normalized.append(int(sku))
+            value = int(sku)
         except (TypeError, ValueError):
             continue
+        # Ozon 校验 Skus[i] 必须 > 0：过滤空 SKU/0/负数并去重，避免整批 400。
+        if value <= 0 or value in seen:
+            continue
+        seen.add(value)
+        normalized.append(value)
     if not normalized:
         return []
     data = _call_ozon_api("/v1/product/rating-by-sku", {"skus": normalized[:100]}, client_id, api_key)

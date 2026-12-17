@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Callable
 
@@ -33,6 +34,14 @@ _MAX_STORED_ERRORS = 100
 
 _create_lock = threading.Lock()
 
+# 批内价格/库存/评级是彼此独立的只读调用：单店仍按店顺序、批大小 100，
+# 仅批内并行最多 3 个只读子请求（远低于每店读并发上限 6），显著降低等待时长。
+_SUBCALL_WORKERS = 3
+
+
+class SyncJobValidationError(ValueError):
+    """同步任务入参校验失败（router 映射为 422 中文错误）。"""
+
 
 # ===== 小工具 =====
 
@@ -51,8 +60,8 @@ def _exc_msg(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _new_result() -> dict[str, Any]:
-    return {
+def _new_result(request: dict[str, Any] | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {
         "stores": [],
         "skippedStores": [],
         "storeErrors": [],
@@ -60,6 +69,50 @@ def _new_result() -> dict[str, Any]:
         "errors": [],
         "errorCount": 0,
     }
+    if request:
+        result["request"] = copy.deepcopy(request)
+    return result
+
+
+def _job_request(job: OnlineSyncJob) -> dict[str, Any]:
+    raw = job.result_json if isinstance(job.result_json, dict) else {}
+    request = raw.get("request") if isinstance(raw, dict) else None
+    return copy.deepcopy(request) if isinstance(request, dict) else {}
+
+
+def _selected_ids_from_request(request: dict[str, Any]) -> list[int] | None:
+    raw_ids = request.get("ids") if isinstance(request, dict) else None
+    if not isinstance(raw_ids, list):
+        return None
+    ids: list[int] = []
+    for value in raw_ids:
+        try:
+            ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+def _positive_skus(infos: list[dict[str, Any]]) -> list[Any]:
+    """仅保留可提交 Ozon 的正整数 SKU（去重）；避免 0/空 SKU 导致整批 400。"""
+    skus: list[Any] = []
+    seen: set[str] = set()
+    for info in infos:
+        sku = info.get("sku")
+        if sku in (None, ""):
+            continue
+        try:
+            value = int(sku)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        key = str(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        skus.append(sku)
+    return skus
 
 
 def _record_error(result: dict[str, Any], message: str) -> None:
@@ -318,34 +371,45 @@ def _stocks_by_type(rows: Any, warehouses: list[dict[str, Any]]) -> dict[str, li
     return result
 
 
-def _sync_price_details(
-    session: Session,
-    client_id: str,
-    api_key: str,
-    infos: list[dict[str, Any]],
-    result: dict[str, Any],
-    store_name: str,
-) -> None:
-    offer_ids = [str(i.get("offer_id")) for i in infos if i.get("offer_id")]
+def _fetch_price_rows(
+    client_id: str, api_key: str, offer_ids: list[str]
+) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """仅发 HTTP 拉取价格明细，不在工作线程内碰 DB。"""
     if not offer_ids:
-        return
+        return {}, None
     try:
         rows = ozon_client.get_product_prices(offer_ids=offer_ids, client_id=client_id, api_key=api_key)
     except Exception as exc:
-        result["subErrors"]["prices"] += 1
-        _record_error(result, f"店铺「{store_name}」价格明细获取失败：{_exc_msg(exc)}")
-        return
-    by_offer = {str(r.get("offer_id") or ""): r for r in (rows or []) if isinstance(r, dict)}
-    for info in infos:
-        row = by_offer.get(str(info.get("offer_id") or ""))
-        if not row:
-            continue
-        try:
-            payload = service.price_detail_payload(row, "")
-            service.upsert(session, {"ozon_product_id": str(info.get("id") or ""), "price_detail": payload})
-        except Exception as exc:
-            result["subErrors"]["prices"] += 1
-            _record_error(result, f"店铺「{store_name}」价格明细写入失败（{info.get('offer_id')}）：{_exc_msg(exc)}")
+        return None, _exc_msg(exc)
+    return {str(r.get("offer_id") or ""): r for r in (rows or []) if isinstance(r, dict)}, None
+
+
+def _fetch_stock_rows(
+    client_id: str, api_key: str, pids: list[str], offers: list[str]
+) -> tuple[Any, str | None]:
+    if not pids and not offers:
+        return [], None
+    try:
+        rows = ozon_client.get_product_stocks(
+            product_ids=pids, offer_ids=offers, client_id=client_id, api_key=api_key
+        )
+        return rows or [], None
+    except Exception as exc:
+        return None, _exc_msg(exc)
+
+
+def _fetch_rating_rows(
+    client_id: str, api_key: str, skus: list[Any]
+) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    if not skus:
+        return {}, None
+    try:
+        rows = ozon_client.get_product_content_ratings(skus, client_id=client_id, api_key=api_key)
+    except Exception as exc:
+        return None, _exc_msg(exc)
+    return {
+        str(row.get("sku", "")): row for row in (rows or []) if isinstance(row, dict)
+    }, None
 
 
 # ===== products 店铺同步（任务与旧 /sync 兼容接口共用） =====
@@ -362,37 +426,63 @@ def _sync_store_products(
     visibility_filter: str | None = None,
     merge_archived: bool = False,
     limit: int | None = None,
+    selected_product_ids: list[str] | None = None,
     job: OnlineSyncJob | None = None,
     result: dict[str, Any] | None = None,
     store_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     result = result if result is not None else _new_result()
-    list_kwargs: dict[str, Any] = {
-        "client_id": client_id,
-        "api_key": api_key,
-        "status_filter": status_filter,
-    }
-    if visibility_filter:
-        list_kwargs["visibility"] = visibility_filter
-    all_items = ozon_client.list_all_products(**list_kwargs)
-    # 全量 ALL 不返回归档商品：兼容旧 /sync 路径额外拉取 ARCHIVED 合并，避免本地已有归档行被当成孤儿。
-    if merge_archived and not status_filter and not visibility_filter:
-        try:
-            archived_items = ozon_client.list_all_products(
-                client_id=client_id, api_key=api_key, visibility="ARCHIVED"
-            )
-            seen_pids = {str(i.get("product_id")) for i in all_items if i.get("product_id")}
-            for archived_item in archived_items or []:
-                pid = str(archived_item.get("product_id") or "")
-                if pid and pid not in seen_pids:
-                    all_items.append(archived_item)
-                    seen_pids.add(pid)
-        except (OzonAPIError, TypeError):
-            pass  # 归档补充拉取失败或旧测试桩不支持 visibility 参数时不阻断主同步
-    if limit:
-        all_items = all_items[:limit]
-    product_ids = [item.get("product_id") for item in all_items if item.get("product_id")]
-    list_items_by_id = {str(item.get("product_id")): item for item in all_items if item.get("product_id")}
+    is_selected = selected_product_ids is not None
+    list_items_by_id: dict[str, dict[str, Any]] = {}
+    product_ids: list[Any] = []
+    if is_selected:
+        # 选中同步：只回读明确选中的商品，不拉店铺全量列表，也不做孤儿清理。
+        seen: set[str] = set()
+        for raw_pid in selected_product_ids or []:
+            pid = str(raw_pid or "").strip()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            product_ids.append(pid)
+    else:
+        list_kwargs: dict[str, Any] = {
+            "client_id": client_id,
+            "api_key": api_key,
+            "status_filter": status_filter,
+        }
+        if visibility_filter:
+            list_kwargs["visibility"] = visibility_filter
+        all_items = ozon_client.list_all_products(**list_kwargs)
+        # 全量 ALL 不返回归档商品：兼容旧 /sync 路径额外拉取 ARCHIVED 合并，避免本地已有归档行被当成孤儿。
+        if merge_archived and not status_filter and not visibility_filter:
+            try:
+                archived_items = ozon_client.list_all_products(
+                    client_id=client_id, api_key=api_key, visibility="ARCHIVED"
+                )
+                seen_pids = {str(i.get("product_id")) for i in all_items if i.get("product_id")}
+                for archived_item in archived_items or []:
+                    pid = str(archived_item.get("product_id") or "")
+                    if pid and pid not in seen_pids:
+                        all_items.append(archived_item)
+                        seen_pids.add(pid)
+            except (OzonAPIError, TypeError):
+                pass  # 归档补充拉取失败或旧测试桩不支持 visibility 参数时不阻断主同步
+        if limit:
+            all_items = all_items[:limit]
+        # 翻页边界重叠/重复 product_id 只处理一次，避免重复计数或重复写。
+        seen_product_ids: set[str] = set()
+        for item in all_items:
+            if not isinstance(item, dict):
+                continue
+            raw_pid = item.get("product_id")
+            if raw_pid in (None, ""):
+                continue
+            key = str(raw_pid)
+            if key in seen_product_ids:
+                continue
+            seen_product_ids.add(key)
+            product_ids.append(raw_pid)
+            list_items_by_id[key] = item
     total = len(product_ids)
 
     if store_result is not None:
@@ -403,7 +493,7 @@ def _sync_store_products(
 
     if total == 0:
         orphan_deleted = 0
-        if not status_filter and not visibility_filter:
+        if not is_selected and not status_filter and not visibility_filter:
             try:
                 orphan_deleted = service.cleanup_orphans(session, [], store_id=store_pk)
             except Exception as exc:
@@ -463,34 +553,65 @@ def _sync_store_products(
                 _persist_job(session, job, result)
             continue
 
-        _sync_price_details(session, client_id, api_key, info_list, result, store_name)
-
-        stocks_by_pid: dict[str, list[dict[str, Any]]] = {}
         pids = [str(i.get("id")) for i in info_list if i.get("id")]
         offers = [str(i.get("offer_id")) for i in info_list if i.get("offer_id")]
-        if pids or offers:
+        skus = _positive_skus(info_list)
+        # 价格/库存/评级是独立只读请求：批内有限并发（最多 3），线程内只发 HTTP，
+        # DB 写入仍在主线程串行，保持每店顺序处理与失败隔离。
+        with ThreadPoolExecutor(
+            max_workers=_SUBCALL_WORKERS, thread_name_prefix="online-sync-sub"
+        ) as pool:
+            price_future = pool.submit(_fetch_price_rows, client_id, api_key, offers)
+            stock_future = pool.submit(_fetch_stock_rows, client_id, api_key, pids, offers)
+            rating_future = pool.submit(_fetch_rating_rows, client_id, api_key, skus)
+            price_by_offer, price_err = price_future.result()
+            stock_rows, stock_err = stock_future.result()
+            rating_by_sku, rating_err = rating_future.result()
+
+        price_by_offer = price_by_offer or {}
+        if price_err is not None:
+            result["subErrors"]["prices"] += 1
+            _record_error(result, f"店铺「{store_name}」价格明细获取失败：{price_err}")
+
+        stocks_by_pid: dict[str, list[dict[str, Any]]] = {}
+        if stock_err is not None:
+            result["subErrors"]["stocks"] += 1
+            _record_error(result, f"店铺「{store_name}」库存获取失败：{stock_err}")
+        elif stock_rows:
             try:
-                rows = ozon_client.get_product_stocks(
-                    product_ids=pids, offer_ids=offers, client_id=client_id, api_key=api_key
-                )
-                stocks_by_pid = _stocks_by_type(rows, get_warehouses())
+                stocks_by_pid = _stocks_by_type(stock_rows, get_warehouses())
             except Exception as exc:
                 result["subErrors"]["stocks"] += 1
                 _record_error(result, f"店铺「{store_name}」库存获取失败：{_exc_msg(exc)}")
 
-        rating_by_sku: dict[str, dict[str, Any]] = {}
-        skus = [info.get("sku") for info in info_list if info.get("sku") not in (None, "")]
-        if skus:
-            try:
-                rating_rows = ozon_client.get_product_content_ratings(
-                    skus, client_id=client_id, api_key=api_key
+        rating_by_sku = rating_by_sku or {}
+        if rating_err is not None:
+            result["subErrors"]["ratings"] += 1
+            _record_error(result, f"店铺「{store_name}」内容评分拉取失败：{rating_err}")
+
+        returned_ids = {str(i.get("id")) for i in info_list if isinstance(i, dict) and i.get("id") is not None}
+        batch_pids = [pid for pid in returned_ids if pid]
+        existing_pids: set[str] = set()
+        if batch_pids:
+            store_filter = [OnlineProduct.store_id == store_pk] if store_pk is not None else []
+            existing_pids = {
+                str(value)
+                for value in session.scalars(
+                    select(OnlineProduct.ozon_product_id).where(
+                        *store_filter, OnlineProduct.ozon_product_id.in_(batch_pids)
+                    )
                 )
-                rating_by_sku = {
-                    str(row.get("sku", "")): row for row in (rating_rows or []) if isinstance(row, dict)
+            }
+            if store_pk is not None:
+                existing_pids |= {
+                    str(value)
+                    for value in session.scalars(
+                        select(OnlineProduct.ozon_product_id).where(
+                            OnlineProduct.store_id.is_(None),
+                            OnlineProduct.ozon_product_id.in_(batch_pids),
+                        )
+                    )
                 }
-            except Exception as exc:
-                result["subErrors"]["ratings"] += 1
-                _record_error(result, f"店铺「{store_name}」内容评分拉取失败：{_exc_msg(exc)}")
 
         b_inserted = b_updated = b_failed = 0
         for ozon_info in info_list:
@@ -511,12 +632,23 @@ def _sync_store_products(
                 local_data = service.from_ozon_info(
                     ozon_info, store_name=store_name, store_id=store_pk, session=session
                 )
-                existing = service.find_by_ozon_product_id(session, local_data.get("ozon_product_id", ""))
+                pid_key = str(local_data.get("ozon_product_id") or "")
+                price_row = price_by_offer.get(str(ozon_info.get("offer_id") or ""))
+                if price_row:
+                    try:
+                        local_data["price_detail"] = service.price_detail_payload(price_row, "")
+                    except Exception as exc:
+                        result["subErrors"]["prices"] += 1
+                        _record_error(
+                            result,
+                            f"店铺「{store_name}」价格明细写入失败（{ozon_info.get('offer_id')}）：{_exc_msg(exc)}",
+                        )
                 service.upsert(session, local_data)
-                if existing:
+                if pid_key in existing_pids:
                     b_updated += 1
                 else:
                     b_inserted += 1
+                    existing_pids.add(pid_key)
             except Exception as exc:
                 b_failed += 1
                 _record_error(
@@ -546,7 +678,8 @@ def _sync_store_products(
             _persist_job(session, job, result)
 
     orphan_deleted = 0
-    if not cancelled and not status_filter and not visibility_filter:
+    # 选中同步绝不清理孤儿；全量同步若本轮有商品/批次失败，也不运行孤儿清理，避免部分结果误删。
+    if not cancelled and not is_selected and failed == 0 and not status_filter and not visibility_filter:
         try:
             valid_ozon_ids = [str(pid) for pid in product_ids if pid]
             orphan_deleted = service.cleanup_orphans(session, valid_ozon_ids, store_id=store_pk)
@@ -571,101 +704,234 @@ def _sync_store_products(
 
 
 def _run_products(session: Session, job: OnlineSyncJob) -> None:
-    result = _new_result()
+    request = _job_request(job)
+    selected_ids = _selected_ids_from_request(request) if isinstance(request.get("ids"), list) else None
+    result = _new_result(request if selected_ids is not None else None)
     targets: list[Store] = []
-    if job.store_id:
-        store = session.get(Store, job.store_id)
-        if not store:
-            msg = f"店铺不存在或已删除（storeId={job.store_id}）"
-            result["storeErrors"].append(msg)
-            _finish_job(session, job, "failed", result, extra_errors=[msg])
-            return
-        ok, reason = _credential_ok(session, store)
-        if not ok:
-            credential_status, _ = store_service.store_credential_status(session, store)
-            result["skippedStores"].append(
-                {
-                    "storeId": store.id,
-                    "ozonStoreId": store.store_id,
-                    "alias": store.alias or store.store_id,
-                    "credentialStatus": credential_status,
-                    "reason": reason,
-                }
+    if selected_ids is not None:
+        # 选中同步：按本地商品所属店铺分组，只回读选中商品，不做全量列表/孤儿清理。
+        rows_by_id = {
+            row.id: row
+            for row in session.scalars(
+                select(OnlineProduct).where(OnlineProduct.id.in_(selected_ids))
             )
-            _finish_job(
-                session, job, "failed", result,
-                extra_errors=[f"店铺「{store.alias or store.store_id}」无法同步：{reason}"],
-            )
-            return
-        targets = [store]
-    else:
-        targets = list(store_service.list_syncable_stores(session))
-        target_ids = {store.id for store in targets}
-        for store in store_service.find_all(session):
-            if store.id in target_ids:
-                continue
-            credential_status, reason = store_service.store_credential_status(session, store)
-            result["skippedStores"].append(
-                {
-                    "storeId": store.id,
-                    "ozonStoreId": store.store_id,
-                    "alias": store.alias or store.store_id,
-                    "credentialStatus": credential_status,
-                    "reason": reason,
-                }
-            )
-        if not targets:
-            if result["skippedStores"]:
-                detail = "；".join(
-                    f"{item['alias']}：{item['reason']}" for item in result["skippedStores"]
-                )
-                msg = f"没有可同步的店铺：{detail}"
-            else:
-                msg = "未找到可用店铺凭证：请确认已在店铺管理添加店铺并填写 Client ID 与 API Key"
-            _finish_job(session, job, "failed", result, extra_errors=[msg])
-            return
-
-    job.total = 0
-    _persist_job(session, job, result)
-
-    for store in targets:
-        client_id, api_key, store_name, store_pk = _credentials_for_store(session, store)
-        if not client_id or not api_key:
-            ok, reason = _credential_ok(session, store)
-            msg = f"店铺「{store.alias or store.store_id}」无法同步：{reason or '缺少 API 凭证'}"
-            result["storeErrors"].append(msg)
-            _record_error(result, msg)
-            _persist_job(session, job, result)
-            continue
-        store_result: dict[str, Any] = {
-            "storeId": store_pk,
-            "store": store_name,
-            "total": 0,
-            "inserted": 0,
-            "updated": 0,
-            "failed": 0,
-            "orphanDeleted": 0,
         }
-        result["stores"].append(store_result)
-        try:
-            outcome = _sync_store_products(
-                session,
-                store_pk=store_pk,
-                store_name=store_name,
-                client_id=client_id,
-                api_key=api_key,
-                job=job,
-                result=result,
-                store_result=store_result,
-            )
-        except Exception as exc:
-            msg = f"店铺「{store_name}」拉取商品列表失败：{_exc_msg(exc)}"
-            result["storeErrors"].append(msg)
-            _record_error(result, msg)
+        groups: dict[int, list[tuple[int, OnlineProduct]]] = {}
+        invalid_ids: list[int] = []
+        for pk in selected_ids:
+            row = rows_by_id.get(pk)
+            if row is None or row.store_id in (None, ""):
+                invalid_ids.append(pk)
+                continue
+            try:
+                store_pk = int(row.store_id)
+            except (TypeError, ValueError):
+                invalid_ids.append(pk)
+                continue
+            groups.setdefault(store_pk, []).append((pk, row))
+
+        job.total = 0
+        job.processed = 0
+        job.failed = 0
+        _persist_job(session, job, result)
+        if invalid_ids:
+            job.total = int(job.total or 0) + len(invalid_ids)
+            job.failed = int(job.failed or 0) + len(invalid_ids)
+            job.processed = int(job.processed or 0) + len(invalid_ids)
+            for pk in invalid_ids[:20]:
+                _record_error(result, f"选中商品不存在、已删除或未关联店铺（ID={pk}）")
+            if len(invalid_ids) > 20:
+                _record_error(result, f"另有 {len(invalid_ids) - 20} 件选中商品无效或未关联店铺")
             _persist_job(session, job, result)
-            continue
-        if outcome.get("cancelled"):
-            return
+
+        for store_pk, group in groups.items():
+            if _stop_if_cancelled(session, job, result):
+                return
+            store = session.get(Store, store_pk)
+            group_count = len(group)
+            if not store:
+                msg = f"选中商品所属店铺不存在或已删除（storeId={store_pk}）"
+                result["storeErrors"].append(msg)
+                _record_error(result, msg)
+                job.total = int(job.total or 0) + group_count
+                job.failed = int(job.failed or 0) + group_count
+                job.processed = int(job.processed or 0) + group_count
+                _persist_job(session, job, result)
+                continue
+            reason = ""
+            ok, reason = _credential_ok(session, store)
+            if not ok:
+                credential_status, _ = store_service.store_credential_status(session, store)
+                result["skippedStores"].append(
+                    {
+                        "storeId": store.id,
+                        "ozonStoreId": store.store_id,
+                        "alias": store.alias or store.store_id,
+                        "credentialStatus": credential_status,
+                        "reason": reason,
+                    }
+                )
+                msg = f"店铺「{store.alias or store.store_id}」无法同步：{reason}"
+                result["storeErrors"].append(msg)
+                _record_error(result, msg)
+                job.total = int(job.total or 0) + group_count
+                job.failed = int(job.failed or 0) + group_count
+                job.processed = int(job.processed or 0) + group_count
+                _persist_job(session, job, result)
+                continue
+            client_id, api_key, store_name, resolved_pk = _credentials_for_store(session, store)
+            if not client_id or not api_key:
+                msg = f"店铺「{store.alias or store.store_id}」无法同步：{reason or '缺少 API 凭证'}"
+                result["storeErrors"].append(msg)
+                _record_error(result, msg)
+                job.total = int(job.total or 0) + group_count
+                job.failed = int(job.failed or 0) + group_count
+                job.processed = int(job.processed or 0) + group_count
+                _persist_job(session, job, result)
+                continue
+
+            store_result: dict[str, Any] = {
+                "storeId": resolved_pk,
+                "store": store_name,
+                "total": 0,
+                "inserted": 0,
+                "updated": 0,
+                "failed": 0,
+                "orphanDeleted": 0,
+            }
+            result["stores"].append(store_result)
+            valid_pids: list[str] = []
+            invalid_rows = 0
+            for pk, row in group:
+                pid = str(row.ozon_product_id or row.product_id or "").strip()
+                if pid:
+                    valid_pids.append(pid)
+                else:
+                    invalid_rows += 1
+                    _record_error(result, f"选中商品缺少 Ozon 商品 ID（ID={pk}），无法同步")
+            if invalid_rows:
+                job.total = int(job.total or 0) + invalid_rows
+                job.failed = int(job.failed or 0) + invalid_rows
+                job.processed = int(job.processed or 0) + invalid_rows
+                store_result["failed"] = int(store_result.get("failed") or 0) + invalid_rows
+                _persist_job(session, job, result)
+            if not valid_pids:
+                continue
+            try:
+                outcome = _sync_store_products(
+                    session,
+                    store_pk=resolved_pk,
+                    store_name=store_name,
+                    client_id=client_id,
+                    api_key=api_key,
+                    selected_product_ids=valid_pids,
+                    job=job,
+                    result=result,
+                    store_result=store_result,
+                )
+            except Exception as exc:
+                msg = f"店铺「{store_name}」同步选中商品失败：{_exc_msg(exc)}"
+                result["storeErrors"].append(msg)
+                _record_error(result, msg)
+                _persist_job(session, job, result)
+                continue
+            if outcome.get("cancelled"):
+                return
+        targets = []
+    else:
+        if job.store_id:
+            store = session.get(Store, job.store_id)
+            if not store:
+                msg = f"店铺不存在或已删除（storeId={job.store_id}）"
+                result["storeErrors"].append(msg)
+                _finish_job(session, job, "failed", result, extra_errors=[msg])
+                return
+            ok, reason = _credential_ok(session, store)
+            if not ok:
+                credential_status, _ = store_service.store_credential_status(session, store)
+                result["skippedStores"].append(
+                    {
+                        "storeId": store.id,
+                        "ozonStoreId": store.store_id,
+                        "alias": store.alias or store.store_id,
+                        "credentialStatus": credential_status,
+                        "reason": reason,
+                    }
+                )
+                _finish_job(
+                    session, job, "failed", result,
+                    extra_errors=[f"店铺「{store.alias or store.store_id}」无法同步：{reason}"],
+                )
+                return
+            targets = [store]
+        else:
+            targets = list(store_service.list_syncable_stores(session))
+            target_ids = {store.id for store in targets}
+            for store in store_service.find_all(session):
+                if store.id in target_ids:
+                    continue
+                credential_status, reason = store_service.store_credential_status(session, store)
+                result["skippedStores"].append(
+                    {
+                        "storeId": store.id,
+                        "ozonStoreId": store.store_id,
+                        "alias": store.alias or store.store_id,
+                        "credentialStatus": credential_status,
+                        "reason": reason,
+                    }
+                )
+            if not targets:
+                if result["skippedStores"]:
+                    detail = "；".join(
+                        f"{item['alias']}：{item['reason']}" for item in result["skippedStores"]
+                    )
+                    msg = f"没有可同步的店铺：{detail}"
+                else:
+                    msg = "未找到可用店铺凭证：请确认已在店铺管理添加店铺并填写 Client ID 与 API Key"
+                _finish_job(session, job, "failed", result, extra_errors=[msg])
+                return
+
+        job.total = 0
+        _persist_job(session, job, result)
+
+        for store in targets:
+            client_id, api_key, store_name, store_pk = _credentials_for_store(session, store)
+            if not client_id or not api_key:
+                ok, reason = _credential_ok(session, store)
+                msg = f"店铺「{store.alias or store.store_id}」无法同步：{reason or '缺少 API 凭证'}"
+                result["storeErrors"].append(msg)
+                _record_error(result, msg)
+                _persist_job(session, job, result)
+                continue
+            store_result = {
+                "storeId": store_pk,
+                "store": store_name,
+                "total": 0,
+                "inserted": 0,
+                "updated": 0,
+                "failed": 0,
+                "orphanDeleted": 0,
+            }
+            result["stores"].append(store_result)
+            try:
+                outcome = _sync_store_products(
+                    session,
+                    store_pk=store_pk,
+                    store_name=store_name,
+                    client_id=client_id,
+                    api_key=api_key,
+                    job=job,
+                    result=result,
+                    store_result=store_result,
+                )
+            except Exception as exc:
+                msg = f"店铺「{store_name}」拉取商品列表失败：{_exc_msg(exc)}"
+                result["storeErrors"].append(msg)
+                _record_error(result, msg)
+                _persist_job(session, job, result)
+                continue
+            if outcome.get("cancelled"):
+                return
 
     skipped = result.get("skippedStores") or []
     extra: list[str] = []
@@ -859,8 +1125,14 @@ def _load_products(session: Session, store_id: int | None = None) -> list[dict[s
 
 
 def _run_ratings(session: Session, job: OnlineSyncJob) -> None:
-    result = _new_result()
+    request = _job_request(job)
+    selected_ids = _selected_ids_from_request(request) if isinstance(request.get("ids"), list) else None
+    result = _new_result(request if selected_ids is not None else None)
     products = _load_products(session, job.store_id)
+    if selected_ids is not None:
+        # 勾选后同步内容评级只处理选中商品，避免误触全量。
+        wanted = set(selected_ids)
+        products = [product for product in products if product.get("id") in wanted]
     job.total = len(products)
     job.processed = 0
     _persist_job(session, job, result)
@@ -949,9 +1221,15 @@ def create_job(
     kind: str,
     store_id_ref: Any = None,
     *,
+    ids: list[int] | None = None,
     factory: sessionmaker | None = None,
 ) -> tuple[OnlineSyncJob, bool]:
-    """创建后台任务；同 kind 存在 queued/running 任务时幂等返回现有任务。"""
+    """创建后台任务；同 kind 存在 queued/running 任务时幂等返回现有任务。
+
+    传 ``ids``（本地 ``online_products.id`` 列表）时只同步所选商品：严格校验
+    非空、存在、已关联店铺、不跨指定 storeId 店铺；``None``/不传保持原全量或
+    单店全量语义。
+    """
     if kind not in KINDS:
         raise ValueError("kind 必须为 products 或 ratings")
     target_pk: int | None = None
@@ -960,6 +1238,59 @@ def create_job(
         if not store:
             raise LookupError(f"店铺不存在：{store_id_ref}")
         target_pk = store.id
+
+    selected_ids: list[int] | None = None
+    if ids is not None:
+        if not isinstance(ids, (list, tuple)):
+            raise SyncJobValidationError("ids 必须为商品 ID 列表")
+        if not ids:
+            raise SyncJobValidationError("请先勾选需要同步的商品（ids 不能为空）")
+        if len(ids) > 5000:
+            raise SyncJobValidationError("单次最多同步 5000 件选中商品，请分批操作")
+        normalized: list[int] = []
+        seen: set[int] = set()
+        for raw in ids:
+            if isinstance(raw, bool):
+                raise SyncJobValidationError("商品 ID 必须为正整数")
+            try:
+                pk = int(raw)
+            except (TypeError, ValueError):
+                raise SyncJobValidationError(f"无效的商品 ID：{raw}") from None
+            if pk <= 0:
+                raise SyncJobValidationError(f"无效的商品 ID：{raw}")
+            if pk in seen:
+                continue
+            seen.add(pk)
+            normalized.append(pk)
+        rows = list(
+            session.scalars(select(OnlineProduct).where(OnlineProduct.id.in_(normalized)))
+        )
+        rows_by_id = {row.id: row for row in rows}
+        missing = [pk for pk in normalized if pk not in rows_by_id]
+        if missing:
+            sample = "、".join(str(pk) for pk in missing[:5])
+            raise SyncJobValidationError(f"选中商品不存在或已删除：ID {sample}")
+        for pk in normalized:
+            row = rows_by_id[pk]
+            if row.store_id in (None, ""):
+                raise SyncJobValidationError(f"选中商品（ID={pk}）未关联店铺，无法同步")
+            try:
+                row_store_pk = int(row.store_id)
+            except (TypeError, ValueError):
+                raise SyncJobValidationError(f"选中商品（ID={pk}）店铺归属无效") from None
+            if target_pk is not None and row_store_pk != target_pk:
+                raise SyncJobValidationError("选中商品不属于指定店铺，已拒绝跨店同步")
+        store_ids = {int(rows_by_id[pk].store_id) for pk in normalized}
+        existing_store_ids = set(
+            session.scalars(select(Store.id).where(Store.id.in_(store_ids)))
+        )
+        missing_stores = sorted(store_ids - existing_store_ids)
+        if missing_stores:
+            sample = "、".join(str(pk) for pk in missing_stores[:5])
+            raise SyncJobValidationError(f"选中商品所属店铺不存在或已删除：店铺 ID {sample}")
+        selected_ids = normalized
+
+    request_payload = {"ids": selected_ids} if selected_ids is not None else None
 
     with _create_lock:
         existing = session.scalar(
@@ -983,6 +1314,7 @@ def create_job(
             failed=0,
             orphan_deleted=0,
             error="",
+            result_json={"request": request_payload} if request_payload else None,
             cancel_requested=False,
             created_at=_now(),
             updated_at=_now(),
@@ -1094,7 +1426,13 @@ def sync_products_legacy(
     storeResults / skippedStores（中文原因）。
     """
     if store_id not in (None, ""):
-        client_id, api_key, store_name, store_pk = service.get_store_info(session, store_id)
+        store = _resolve_store(session, store_id)
+        if not store:
+            raise LookupError(f"店铺不存在：{store_id}")
+        ok, reason = _credential_ok(session, store)
+        if not ok:
+            raise LookupError(f"店铺「{store.alias or store.store_id}」无法同步：{reason}")
+        client_id, api_key, store_name, store_pk = _credentials_for_store(session, store)
         if not client_id or not api_key:
             raise LookupError(
                 "未找到可用店铺凭证：请确认已在店铺管理添加店铺并填写 Client ID 与 API Key"

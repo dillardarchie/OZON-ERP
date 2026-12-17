@@ -130,7 +130,6 @@ const pageSize = ref(50)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const loading = ref(false)
 const busy = ref(false)
-const syncing = ref(false)
 const syncingStatus = ref(false)
 const exporting = ref(false)
 const error = ref('')
@@ -141,7 +140,6 @@ const filters = reactive({ keyword: '', group: '', storeId: '' })
 const groups = ref<string[]>([])
 const stores = ref<StoreOption[]>([])
 const storeOptionsMeta = reactive({ totalStores: 0, syncableStores: 0, unboundProductCount: 0 })
-const syncReport = ref<{ summary: string; details: string[] } | null>(null)
 let storeOptionsRequestId = 0
 let requestId = 0
 
@@ -470,7 +468,7 @@ async function load(preserveSelection = false) {
     total.value = response.data.total
     selected.value = preserveSelection ? new Set(rows.value.filter(row => selected.value.has(row.id)).map(row => row.id)) : new Set()
     scheduleSyncPoll()
-    void loadCounts()
+    await loadCounts()
   } catch (e) {
     if (id === requestId) { error.value = (e as Error).message; rows.value = [] }
   } finally { if (id === requestId) loading.value = false }
@@ -1392,7 +1390,7 @@ const overviewLowScore = computed(() =>
 const overviewPending = computed(() => (overview.value?.pendingOptimize ?? (optimizing.value ? 1 : 0)))
 
 // ===== 同步内容评分 / 全量同步 / 同步状态 耗时提示 =====
-// 防重复点击：syncing 期间按钮禁用；调用期间记录开始时间，完成后给耗时提示（v2 M10 P1）。
+// 防重复点击：任务/请求期间按钮禁用；调用期间记录开始时间，完成后给耗时提示（v2 M10 P1）。
 let syncStartedAt = 0
 function syncElapsed() {
   const s = Math.round((Date.now() - syncStartedAt) / 1000)
@@ -1434,7 +1432,20 @@ function syncBusy(kind: SyncJobKind): boolean {
 function syncPercent(kind: SyncJobKind): number {
   return Math.max(0, Math.min(100, Number(syncStates[kind].job?.percent || 0)))
 }
+const selectedSyncIds = computed<number[]>(() => selectedVisibleRows.value.map(row => row.id))
 function syncBaseLabel(kind: SyncJobKind): string {
+  const count = selectedSyncIds.value.length
+  if (kind === 'products') return count > 0 ? `同步所选（${count}）` : '同步产品'
+  return count > 0 ? `同步所选评级（${count}）` : '同步内容评级'
+}
+function syncJobLabel(kind: SyncJobKind, job: SyncJob | null): string {
+  const ids = job?.result?.request?.ids
+  const count = Array.isArray(ids) ? ids.length : 0
+  if (count > 0) return kind === 'products' ? `同步所选（${count} 件）` : `同步所选评级（${count} 件）`
+  if (kind === 'products' && job?.storeId != null) {
+    const store = stores.value.find(item => String(item.id) === String(job.storeId))
+    return store ? `同步店铺「${store.alias}」` : '同步产品'
+  }
   return kind === 'products' ? '同步产品' : '同步内容评级'
 }
 function syncButtonLabel(kind: SyncJobKind): string {
@@ -1448,9 +1459,17 @@ function syncButtonLabel(kind: SyncJobKind): string {
   return syncBaseLabel(kind)
 }
 function syncButtonTitle(kind: SyncJobKind): string {
-  const base = kind === 'products'
-    ? '后台同步全部可同步店铺商品（逐店处理，跳过未授权/CK 失效店铺）'
-    : '后台同步官方内容评级并回填列表（按店铺逐批处理）'
+  const count = selectedSyncIds.value.length
+  let base: string
+  if (kind === 'products') {
+    base = count > 0
+      ? `仅后台同步所选 ${count} 件商品（按所在店铺分组，只回读选中商品，不做孤儿清理）`
+      : '后台同步全部可同步店铺商品（逐店处理，跳过未授权/CK 失效店铺）'
+  } else {
+    base = count > 0
+      ? `仅后台同步所选 ${count} 件商品的官方内容评级（不触发全量）`
+      : '后台同步官方内容评级并回填列表（按店铺逐批处理）'
+  }
   const job = syncStates[kind].job
   if (job && !isActiveSyncJob(job) && job.error) return `${base}；上次失败原因：${job.error}`
   return base
@@ -1477,7 +1496,7 @@ async function handleSyncTerminal(kind: SyncJobKind, job: SyncJob, showToast: bo
   syncHandledJob[kind] = job.jobId
   if (showToast && syncNotifiedJob[kind] !== job.jobId) {
     syncNotifiedJob[kind] = job.jobId
-    const base = syncBaseLabel(kind)
+    const base = syncJobLabel(kind, job)
     const summary = syncJobSummary(kind, job)
     const reason = job.error ? `；原因：${job.error}` : ''
     if (job.status === 'succeeded') toast(`${base}完成：${summary}`, 'success')
@@ -1487,27 +1506,15 @@ async function handleSyncTerminal(kind: SyncJobKind, job: SyncJob, showToast: bo
     else toast(`${base}失败：${summary}${reason}`, 'error')
   }
   try {
-    await load()
-    await Promise.all([loadCounts(), loadOverview(), loadStoreOptions()])
+    // load(true) 保留当前页勾选；load 内部已 await loadCounts，避免重复发 count-by-filter。
+    await load(true)
+    await Promise.all([loadOverview(), loadStoreOptions()])
   } catch { /* 刷新失败不覆盖任务终态提示 */ }
 }
-async function syncStore(store: StoreOption) {
-  if (syncing.value) return
-  syncing.value = true
-  syncStartedAt = Date.now()
-  toast(`正在同步店铺「${store.alias}」商品，请稍候…`, 'info')
-  try {
-    const response = await http.post<{
-      total: number; synced?: number; inserted: number; updated: number; failed: number; orphanDeleted?: number
-    }>('/api/online-products/sync', { storeId: store.id })
-    const d = response.data || {}
-    toast(`店铺「${store.alias}」同步完成：共 ${d.total || 0}，新增 ${d.inserted || 0}，更新 ${d.updated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
-    await Promise.all([load(), loadStoreOptions()])
-  } catch (e) { toast('同步失败：' + (e as Error).message, 'error') }
-  finally { syncing.value = false }
-}
 function syncSelectedStore() {
-  if (selectedStore.value) return syncStore(selectedStore.value)
+  const store = selectedStore.value
+  if (!store || syncBusy('products')) return
+  void startSyncJob('products', { storeId: store.id })
 }
 async function pollSyncJob(kind: SyncJobKind, jobId: string) {
   clearSyncTimer(kind)
@@ -1536,14 +1543,22 @@ async function pollSyncJob(kind: SyncJobKind, jobId: string) {
     }
   }
 }
-async function startSyncJob(kind: SyncJobKind) {
+async function startSyncJob(
+  kind: SyncJobKind,
+  options?: { storeId?: string | number | null; ids?: number[] },
+) {
   if (syncBusy(kind)) return
   const state = syncStates[kind]
   state.loading = true
   state.error = ''
   syncNotifiedJob[kind] = ''
+  const ids = options?.ids && options.ids.length > 0 ? [...options.ids] : undefined
+  const requestLabel = ids
+    ? (kind === 'products' ? `同步所选（${ids.length} 件）` : `同步所选评级（${ids.length} 件）`)
+    : null
   try {
-    const job = await createSyncJob(kind)
+    if (requestLabel) toast(`正在${requestLabel}，请稍候…`, 'info')
+    const job = await createSyncJob(kind, options?.storeId ?? undefined, ids)
     state.job = job
     if (isActiveSyncJob(job)) {
       state.loading = true
@@ -1554,7 +1569,7 @@ async function startSyncJob(kind: SyncJobKind) {
     }
   } catch (e) {
     state.loading = false
-    toast(`${syncBaseLabel(kind)}启动失败：${(e as Error)?.message || String(e)}`, 'error')
+    toast(`${requestLabel || syncBaseLabel(kind)}启动失败：${(e as Error)?.message || String(e)}`, 'error')
   }
 }
 async function restoreSyncJobs() {
@@ -1576,8 +1591,14 @@ async function restoreSyncJobs() {
     } catch { /* latest 查询失败不阻断页面加载 */ }
   }
 }
-function syncAll() { void startSyncJob('products') }
-function syncContentScores() { void startSyncJob('ratings') }
+function syncAll() {
+  const ids = selectedSyncIds.value
+  void startSyncJob('products', ids.length > 0 ? { ids } : undefined)
+}
+function syncContentScores() {
+  const ids = selectedSyncIds.value
+  void startSyncJob('ratings', ids.length > 0 ? { ids } : undefined)
+}
 
 /** 轻量批量同步商品状态与问题（只拉 info/list，不拉价格库存评级）。 */
 async function syncStatus() {
@@ -1598,7 +1619,6 @@ async function syncStatus() {
     const summary = reasons.length ? `${base}；店铺异常：${reasons.join('；')}` : base
     toast(summary, (d.failed || 0) > 0 ? 'warning' : 'success')
     await load()
-    await loadCounts()
     await loadOverview()
   } catch (e) { toast('同步商品状态失败：' + (e as Error).message, 'error') }
   finally { syncingStatus.value = false }
@@ -1851,22 +1871,13 @@ onBeforeUnmount(() => {
       <button
         v-if="selectedStore.syncable"
         class="btn"
-        :disabled="syncing"
-        title="仅同步该店铺商品"
+        :disabled="syncBusy('products')"
+        :title="`仅同步店铺「${selectedStore.alias}」全部商品（后台任务，不计入其它店铺）`"
         @click="syncSelectedStore"
       >
-        <Loader2 v-if="syncing" :size="13" class="spin" /> 同步该店
+        <Loader2 v-if="syncBusy('products') && String(syncStates.products.job?.storeId ?? '') === String(selectedStore.id)" :size="13" class="spin" />
+        同步该店
       </button>
-    </div>
-
-    <div v-if="syncReport" class="sync-report" role="status">
-      <div class="sync-report-head">
-        <strong>{{ syncReport.summary }}</strong>
-        <button class="action-link" type="button" @click="syncReport = null">关闭</button>
-      </div>
-      <ul>
-        <li v-for="(line, idx) in syncReport.details" :key="idx">{{ line }}</li>
-      </ul>
     </div>
 
     <div class="overview-strip" role="status" aria-label="概览统计">
@@ -2262,7 +2273,6 @@ onBeforeUnmount(() => {
           <div><span>ID</span><b>{{ detailItem.id }}</b></div>
           <div><span>SKU</span><b>{{ detailItem.sku }}</b></div>
           <div class="full"><span>标题</span><b>{{ detailItem.title }}</b></div>
-          <div><span>状态</span><b>{{ statusLabel(detailItem.status, detailItem.statusLabel) }}</b></div>
           <div class="full detail-status-block">
             <span>状态与问题</span>
             <ProductStatusCell :item="detailItem" presentation="inline" @updated="onStatusUpdated" />

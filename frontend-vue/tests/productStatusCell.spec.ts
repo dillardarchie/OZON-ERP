@@ -138,7 +138,21 @@ describe('ProductStatusCell 状态与问题徽章', () => {
     const staleWrapper = mountCell(notUpdatedItem)
     wrappers.push(staleWrapper)
     expect(staleWrapper.find('.ps-badge').text()).toBe('未更新')
-    expect(staleWrapper.find('.ps-stale-badge').text()).toBe('未更新')
+    // 主徽章已是「未更新」时不再渲染第二个同名徽章（去重）
+    expect(staleWrapper.find('.ps-stale-badge').exists()).toBe(false)
+    await staleWrapper.find('.status-cell-trigger').trigger('click')
+    await nextTick()
+    expect(document.querySelector('.sic-stale-tag')).toBeNull()
+    document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    // 主徽章为其它状态且快照过期时仍保留 p28 的「未更新」提示
+    const staleOnsale = mountCell(makeItem({
+      id: 6, status: 'onsale', statusLabel: '在售中', statusCheckedAt: '2026-12-17 10:00:00', statusStale: true,
+      staleReason: '状态快照已过期',
+    }))
+    wrappers.push(staleOnsale)
+    expect(staleOnsale.find('.ps-badge').text()).toBe('在售中')
+    expect(staleOnsale.find('.ps-stale-badge').text()).toBe('未更新')
   })
 
   it('悬停 150ms 打开 Teleport 中文气泡：标题/建议/Ozon 原文可见，Esc 与滚动关闭并回焦', async () => {

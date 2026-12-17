@@ -585,6 +585,117 @@ describe('OnlineProductsView 按钮清理/文案与后台同步任务', () => {
     await flushPromises()
     expect(wrapper.find('.task-panel').text()).toContain('已中断/待核对')
   })
+
+  it('勾选后点同步产品只传所选 ids（跨店保留），按钮文案/提示显示所选数量', async () => {
+    state.rows = [
+      makeOnlineItem(1, { store: '店铺甲', storeId: 's1' }),
+      makeOnlineItem(2, { store: '店铺甲', storeId: 's1' }),
+      makeOnlineItem(3, { store: '店铺乙', storeId: 's2' }),
+    ]
+    state.total = 3
+    installHttpWithSync(async (url, config) => {
+      if (url === '/api/online-products/sync-jobs/latest') return { data: null }
+      if (url === '/api/online-products/store-options') return { data: { list: [], totalStores: 0, syncableStores: 0, unboundProductCount: 0 } }
+      return { data: null }
+    })
+    mocks.http.post.mockImplementation(async (url: string) => {
+      if (url === '/api/online-products/sync-jobs') {
+        return {
+          data: makeSyncJob({
+            jobId: 'job-selected', kind: 'products', status: 'succeeded', total: 2, processed: 2, percent: 100,
+            updated: 2, inserted: 0, failed: 0, finishedAt: '2026-12-17 10:00:03',
+            result: { request: { ids: [1, 3] }, stores: [] },
+          }),
+        }
+      }
+      return { data: {} }
+    })
+    wrapper = mountView()
+    await flushPromises()
+    const boxes = rowCheckboxes(wrapper)
+    await boxes[0].setValue(true)
+    await boxes[2].setValue(true)
+    await flushPromises()
+    const selectedBtn = findButton(wrapper, '同步所选（2）')!
+    expect(selectedBtn).toBeTruthy()
+    expect(selectedBtn.attributes('title')).toContain('仅后台同步所选 2 件商品')
+    expect(selectedBtn.attributes('title')).toContain('不做孤儿清理')
+    // 同步内容评级同样显示所选语义，避免误触全量
+    expect(findButton(wrapper, '同步所选评级（2）')).toBeTruthy()
+
+    await selectedBtn.trigger('click')
+    await flushPromises()
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync-jobs', { kind: 'products', ids: [1, 3] })
+    expect(mocks.toast.mock.calls.some(([text]) => String(text).includes('同步所选（2 件）完成') && String(text).includes('更新 2'))).toBe(true)
+    // 完成后刷新保留当前页勾选
+    expect(wrapper.find('.footer').text()).toContain('本页已选 2 条')
+  })
+
+  it('勾选后点同步内容评级只传所选 ids；未勾选时保持全量参数', async () => {
+    state.rows = [makeOnlineItem(1), makeOnlineItem(2)]
+    state.total = 2
+    installHttpWithSync(async (url) => {
+      if (url === '/api/online-products/sync-jobs/latest') return { data: null }
+      if (url === '/api/online-products/store-options') return { data: { list: [], totalStores: 0, syncableStores: 0, unboundProductCount: 0 } }
+      return { data: null }
+    })
+    mocks.http.post.mockImplementation(async (url: string, payload?: Record<string, unknown>) => {
+      if (url === '/api/online-products/sync-jobs') {
+        const ids = Array.isArray(payload?.ids) ? payload!.ids as number[] : []
+        return {
+          data: makeSyncJob({
+            jobId: ids.length ? 'job-ratings-selected' : 'job-ratings-full',
+            kind: 'ratings', status: 'succeeded', total: ids.length || 2, processed: ids.length || 2, percent: 100,
+            updated: ids.length || 2, failed: 0, finishedAt: '2026-12-17 10:00:02',
+            result: ids.length ? { request: { ids } } : {},
+          }),
+        }
+      }
+      return { data: {} }
+    })
+    wrapper = mountView()
+    await flushPromises()
+    await rowCheckboxes(wrapper)[1].setValue(true)
+    await flushPromises()
+    await findButton(wrapper, '同步所选评级（1）')!.trigger('click')
+    await flushPromises()
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync-jobs', { kind: 'ratings', ids: [2] })
+  })
+
+  it('任务终态只刷新一次计数（不重复 loadCounts），详情弹窗不再重复展示旧状态字段', async () => {
+    state.rows = [makeOnlineItem(1, { status: 'onsale', statusLabel: '在售中' })]
+    state.total = 1
+    installHttpWithSync(async (url) => {
+      if (url === '/api/online-products/sync-jobs/latest') return { data: null }
+      if (url === '/api/online-products/store-options') return { data: { list: [], totalStores: 0, syncableStores: 0, unboundProductCount: 0 } }
+      return { data: null }
+    })
+    mocks.http.post.mockResolvedValueOnce({
+      data: makeSyncJob({
+        jobId: 'job-refresh-once', kind: 'products', status: 'succeeded', total: 1, processed: 1, percent: 100,
+        updated: 1, failed: 0, finishedAt: '2026-12-17 10:00:02',
+      }),
+    })
+    wrapper = mountView()
+    await flushPromises()
+    mocks.http.get.mockClear()
+    await findButton(wrapper, '同步产品')!.trigger('click')
+    await flushPromises()
+    expect(mocks.http.get.mock.calls.filter(([url]) => url === '/api/online-products').length).toBe(1)
+    expect(mocks.http.get.mock.calls.filter(([url]) => String(url).includes('/count-by-filter')).length).toBe(1)
+    expect(mocks.http.get.mock.calls.filter(([url]) => String(url).includes('/overview')).length).toBe(1)
+    expect(mocks.http.get.mock.calls.filter(([url]) => String(url).includes('/store-options')).length).toBe(1)
+
+    await wrapper.find('tbody tr .more-btn').trigger('click')
+    await flushPromises()
+    const detailLink = Array.from(document.querySelectorAll('.more-menu a')).find((a) => a.textContent?.includes('查看详情')) as HTMLElement
+    detailLink.click()
+    await flushPromises()
+    const labels = wrapper.findAll('.detail-grid > div > span').map((node) => node.text().trim())
+    expect(labels.filter((text) => text === '状态')).toHaveLength(0)
+    expect(labels).toContain('状态与问题')
+    expect(wrapper.find('.detail-status-block .product-status-cell.inline-mode').exists()).toBe(true)
+  })
 })
 
 describe('OnlineProductsView 状态页签、同步商品状态、CSV 与详情内联', () => {

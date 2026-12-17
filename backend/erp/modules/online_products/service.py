@@ -475,12 +475,18 @@ def _find_row(session: Session, item_id: int) -> OnlineProduct | None:
     return session.get(OnlineProduct, pk)
 
 
-def find_by_ozon_product_id(session: Session, ozon_product_id: str) -> OnlineProduct | None:
+def find_by_ozon_product_id(
+    session: Session, ozon_product_id: str, store_id: int | None = None
+) -> OnlineProduct | None:
     if not ozon_product_id:
         return None
-    return session.scalar(
-        select(OnlineProduct).where(OnlineProduct.ozon_product_id == str(ozon_product_id))
-    )
+    stmt = select(OnlineProduct).where(OnlineProduct.ozon_product_id == str(ozon_product_id))
+    if store_id is not None:
+        try:
+            stmt = stmt.where(OnlineProduct.store_id == int(store_id))
+        except (TypeError, ValueError):
+            return None
+    return session.scalar(stmt)
 
 
 def describe_ozon_error(exc: Any) -> str:
@@ -673,12 +679,35 @@ def count(session: Session) -> int:
 
 
 def upsert(session: Session, data: dict[str, Any]) -> dict[str, Any]:
-    """按 ozon_product_id 去重插入/更新；已存在时仅合并提供的非 None 字段。"""
+    """按 ozon_product_id 去重插入/更新；已存在时仅合并提供的非 None 字段。
+
+    带 ``store_id``/``storeId`` 时优先限定同店行，避免同一 Ozon 商品 ID
+    因历史脏数据/跨店误操作覆盖到其它店铺；无店铺归属的旧行仍可被接管。
+    """
     ozon_pid = str(data.get("ozon_product_id") or "").strip()
     if not ozon_pid:
         ozon_pid = str(data.get("ozon_offer_id") or "").strip()
 
-    row = find_by_ozon_product_id(session, ozon_pid) if ozon_pid else None
+    store_hint = data.get("store_id", data.get("storeId"))
+    row = None
+    if ozon_pid:
+        if store_hint not in (None, ""):
+            try:
+                store_pk = int(store_hint)
+            except (TypeError, ValueError):
+                store_pk = None
+            if store_pk is not None:
+                row = find_by_ozon_product_id(session, ozon_pid, store_id=store_pk)
+                if row is None:
+                    # 仅当同 ID 旧行未绑定店铺时才接管，绝不改写其它店铺的行。
+                    row = session.scalar(
+                        select(OnlineProduct).where(
+                            OnlineProduct.ozon_product_id == ozon_pid,
+                            OnlineProduct.store_id.is_(None),
+                        )
+                    )
+        if row is None and store_hint in (None, ""):
+            row = find_by_ozon_product_id(session, ozon_pid)
     if row:
         obj = row
         for key, value in data.items():

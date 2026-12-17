@@ -26,6 +26,8 @@ const emit = defineEmits<{
 const label = computed(() => statusLabel(props.item.status, props.item.statusLabel))
 const counts = computed(() => issueCounts(props.item))
 const stale = computed(() => isItemStale(props.item))
+// 主徽章已是「未更新」时不再叠加第二个同名「未更新」徽章，避免重复状态。
+const showStaleBadge = computed(() => stale.value && label.value !== '未更新')
 const syncing = ref(false)
 
 const wrapperRef = ref<HTMLElement | null>(null)
@@ -234,7 +236,7 @@ onBeforeUnmount(() => {
       <span class="ps-badge" :class="`s-${statusTone(item.status)}`">{{ label }}</span>
       <span v-if="counts.error > 0" class="ps-issue-badge error">错误 {{ counts.error }}</span>
       <span v-if="counts.warning > 0" class="ps-issue-badge warning">待修改 {{ counts.warning }}</span>
-      <span v-if="stale" class="ps-stale-badge">未更新</span>
+      <span v-if="showStaleBadge" class="ps-stale-badge">未更新</span>
     </button>
     <Teleport to="body">
       <div

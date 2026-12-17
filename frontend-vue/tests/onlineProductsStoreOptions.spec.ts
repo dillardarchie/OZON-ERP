@@ -207,14 +207,22 @@ describe('OnlineProductsView 店铺选项与多店同步', () => {
     const optionCallsBefore = getCalls('/api/online-products/store-options').length
     const listCallsBefore = getCalls('/api/online-products').length
     mocks.http.post.mockResolvedValueOnce({
-      data: { total: 3, synced: 3, inserted: 3, updated: 0, failed: 0, orphanDeleted: 0, storeId: 32, storeName: 'AI-13' },
+      data: {
+        jobId: 'job-store-32', kind: 'products', storeId: 32, status: 'succeeded',
+        total: 3, processed: 3, percent: 100, inserted: 3, updated: 0, failed: 0, orphanDeleted: 0,
+        cancelRequested: false, error: '', result: { stores: [{ storeId: 32, store: 'AI-13', total: 3 }] },
+        createdAt: '2026-12-17 10:00:00', startedAt: '2026-12-17 10:00:00',
+        finishedAt: '2026-12-17 10:00:02', updatedAt: '2026-12-17 10:00:02',
+      },
     })
     await syncBtn!.trigger('click')
     await flushPromises()
-    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync', { storeId: 32 })
+    // 「同步该店」走统一后台任务，只传该店 storeId（不再走阻塞旧接口）
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync-jobs', { kind: 'products', storeId: 32 })
+    expect(mocks.http.post).not.toHaveBeenCalledWith('/api/online-products/sync', expect.anything())
     expect(getCalls('/api/online-products/store-options').length).toBeGreaterThan(optionCallsBefore)
     expect(getCalls('/api/online-products').length).toBeGreaterThan(listCallsBefore)
-    expect(mocks.toast.mock.calls.some(([text]) => String(text).includes('店铺「AI-13」同步完成'))).toBe(true)
+    expect(mocks.toast.mock.calls.some(([text]) => String(text).includes('同步店铺「AI-13」完成') && String(text).includes('新增 3'))).toBe(true)
     notice = wrapper.find('.store-notice')
     expect(notice.exists()).toBe(true)
   })
