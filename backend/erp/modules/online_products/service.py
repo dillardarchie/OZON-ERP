@@ -82,6 +82,8 @@ SORT_DIRECTIONS = {"asc", "desc"}
 
 # 概览口径：官方分低于该值且已有官方评级缓存（content_groups 非空）计为低分。
 LOW_SCORE_THRESHOLD = 60.0
+# 内容评分筛选桶（与前端评分三档一致）；后端全量过滤，避免只过滤当前页导致展示不全。
+RATING_BUCKETS = ("low", "mid", "high", "unrated")
 
 
 def _has_official_groups(groups: Any) -> bool:
@@ -315,8 +317,19 @@ def apply_filters(
         stmt = stmt.where(OnlineProduct.issue_level == str(filters["issueLevel"]))
     if filters.get("group"):
         stmt = stmt.where(OnlineProduct.grp == filters["group"])
-    if filters.get("rating"):
-        stmt = stmt.where(OnlineProduct.rating == filters["rating"])
+    rating_value = str(filters.get("rating") or "").strip()
+    if rating_value:
+        if rating_value == "unrated":
+            stmt = stmt.where(OnlineProduct.content_score.is_(None))
+        elif rating_value == "low":
+            stmt = stmt.where(OnlineProduct.content_score < 50)
+        elif rating_value == "mid":
+            stmt = stmt.where(OnlineProduct.content_score >= 50, OnlineProduct.content_score < 80)
+        elif rating_value == "high":
+            stmt = stmt.where(OnlineProduct.content_score >= 80)
+        else:
+            # 其余值保持旧口径：本地文本 rating 精确匹配。
+            stmt = stmt.where(OnlineProduct.rating == rating_value)
     if filters.get("store"):
         stmt = stmt.where(OnlineProduct.store == filters["store"])
     store_ref = filters.get("storeId")
@@ -356,6 +369,10 @@ def normalize_sort(sort_by: str | None, sort_dir: str | None) -> tuple[Any, str]
 
 def _order_clause(column: Any, direction: str) -> Any:
     primary = column.asc() if direction == "asc" else column.desc()
+    if column is OnlineProduct.content_score:
+        # 未评分(NULL) 永远排在最后：PostgreSQL 默认 DESC NULLS FIRST 会让
+        # 几千条未评分商品占满第一页，看起来像“同步后评分不见了”。
+        primary = primary.nulls_last()
     if column is OnlineProduct.updated_at:
         return [primary, OnlineProduct.id.desc()]
     # 次级键保证分页稳定：同值时按 updated_at desc、id desc。

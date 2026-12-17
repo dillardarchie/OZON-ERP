@@ -43,11 +43,18 @@ export interface SyncJob {
     subErrors?: Record<string, number>
     errors?: string[]
     errorCount?: number
+    retries?: number
+    unratedBreakdown?: { noSku?: number; notReturned?: number }
+    ratingsCheckpoint?: Record<string, unknown>
+    ratingsSelection?: { storeId?: number | null; ids?: number[] | null; resumeFromJobId?: string | null }
+    resumedFromJobId?: string | null
   }
   createdAt: string
   startedAt: string
   finishedAt: string
   updatedAt: string
+  heartbeatAt?: string
+  resumable?: boolean
 }
 
 export const SYNC_JOB_POLL_MS = 1500
@@ -71,6 +78,11 @@ export async function createSyncJob(
   if (storeId !== undefined && storeId !== null && storeId !== '') payload.storeId = storeId
   if (Array.isArray(ids) && ids.length > 0) payload.ids = [...ids]
   const { data } = await http.post<SyncJob>('/api/online-products/sync-jobs', payload)
+  return data
+}
+
+export async function resumeSyncJob(jobId: string): Promise<SyncJob> {
+  const { data } = await http.post<SyncJob>(`/api/online-products/sync-jobs/${jobId}/resume`)
   return data
 }
 
@@ -109,5 +121,11 @@ export function syncJobSummary(kind: SyncJobKind, job: SyncJob): string {
     const orphan = job.orphanDeleted > 0 ? `，清理残留 ${job.orphanDeleted}` : ''
     return `处理 ${processed}/${total}，新增 ${job.inserted ?? 0}，更新 ${job.updated ?? 0}，未评分 ${job.unrated ?? 0}，失败 ${job.failed ?? 0}${orphan}${suffix}`
   }
-  return `处理 ${processed}/${total}，更新 ${job.updated ?? 0}，未评分 ${job.unrated ?? 0}，失败 ${job.failed ?? 0}${suffix}`
+  const base = `处理 ${processed}/${total}，更新 ${job.updated ?? 0}，未评分 ${job.unrated ?? 0}，失败 ${job.failed ?? 0}`
+  const noSku = job.result?.unratedBreakdown?.noSku ?? 0
+  const notReturned = job.result?.unratedBreakdown?.notReturned ?? 0
+  const detail = noSku || notReturned
+    ? `（未评分明细：无有效SKU ${noSku}，Ozon未返回评分 ${notReturned}）`
+    : ''
+  return `${base}${detail}${suffix}`
 }

@@ -131,3 +131,32 @@ def test_service_count_by_filter_direct(db_session):
     _seed(db_session)
     result = service.get_count_by_filter(db_session, keyword="耳机")
     assert result["total"] == 2 and result["stats"]["onsale"] == 2
+
+
+def test_content_rating_filter_buckets_and_count_and_nulls_last(api_client, db_session):
+    _seed(db_session)
+    # 全量服务端筛选：low<50 / mid 50-79 / high>=80 / unrated NULL
+    low = api_client.get("/api/online-products", params={"rating": "low", "pageSize": 10}).json()
+    assert low["total"] == 2
+    assert sorted(row["contentScore"] for row in low["list"]) == [30.0, 42.5]
+    high = api_client.get("/api/online-products", params={"rating": "high", "pageSize": 10}).json()
+    assert high["total"] == 1 and high["list"][0]["contentScore"] == 88.0
+    unrated = api_client.get("/api/online-products", params={"rating": "unrated", "pageSize": 10}).json()
+    assert unrated["total"] == 1 and unrated["list"][0]["sku"] == "S3"
+    mid = api_client.get("/api/online-products", params={"rating": "mid", "pageSize": 10}).json()
+    assert mid["total"] == 0 and mid["list"] == []
+
+    # 分页后仍计数一致（不是只过滤当前页）
+    page = api_client.get("/api/online-products", params={"rating": "low", "page": 2, "pageSize": 1}).json()
+    assert page["total"] == 2 and len(page["list"]) == 1
+
+    counts = api_client.get("/api/online-products/count-by-filter", params={"rating": "low"}).json()
+    assert counts["total"] == 2 and counts["filteredTotal"] == 2
+    assert counts["stats"]["onsale"] == 1 and counts["stats"]["offline"] == 1
+    assert counts["appliedFilters"]["rating"] == "low"
+
+    # 评分升序/降序未评分均排最后（PostgreSQL NULLS LAST 语义）
+    asc = api_client.get("/api/online-products", params={"sortBy": "content_score", "sortDir": "asc", "pageSize": 10}).json()
+    assert [row["contentScore"] for row in asc["list"]] == [30.0, 42.5, 88.0, None]
+    desc = api_client.get("/api/online-products", params={"sortBy": "content_score", "sortDir": "desc", "pageSize": 10}).json()
+    assert [row["contentScore"] for row in desc["list"]] == [88.0, 42.5, 30.0, None]

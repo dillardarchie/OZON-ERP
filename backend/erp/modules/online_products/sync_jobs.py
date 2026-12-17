@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import copy
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Callable
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ...shared import ozon_client
@@ -31,6 +32,11 @@ ACTIVE_STATUSES = ("queued", "running")
 TERMINAL_STATUSES = ("succeeded", "partial", "failed", "interrupted", "cancelled")
 BATCH_SIZE = 100
 _MAX_STORED_ERRORS = 100
+# 只读官方评级在单批失败后的有界重试（与 ozon_client 的 HTTP 级重试叠加，避免偶发 429/5xx 拖死整任务）。
+RATINGS_READ_RETRIES = 2
+RATINGS_RETRY_BASE_SECONDS = 1.0
+RATINGS_RETRY_MAX_SECONDS = 8.0
+_RETRYABLE_OZON_STATUSES = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
 _create_lock = threading.Lock()
 
@@ -60,6 +66,39 @@ def _exc_msg(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _sleep(seconds: float) -> None:
+    """可被测试替换的退避等待入口。"""
+    time.sleep(seconds)
+
+
+def _is_retryable_read_error(exc: BaseException) -> bool:
+    if isinstance(exc, OzonAPIError):
+        status = exc.status_code
+        if status is None:
+            # ozon_client 把超时/连接错误包装为无状态码的 OzonAPIError。
+            return True
+        return status in _RETRYABLE_OZON_STATUSES
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connection" in name
+
+
+def _read_with_retry(result: dict[str, Any], fn: Callable[[], Any]) -> tuple[Any, int]:
+    """只读 Ozon 调用有界重试（指数退避）；非瞬态错误（400/401/403/404 等）立即抛出。"""
+    attempt = 0
+    while True:
+        try:
+            return fn(), attempt
+        except Exception as exc:  # noqa: BLE001 - 分类后决定是否重试
+            if attempt >= RATINGS_READ_RETRIES or not _is_retryable_read_error(exc):
+                raise
+            result["retries"] = int(result.get("retries") or 0) + 1
+            delay = min(RATINGS_RETRY_MAX_SECONDS, RATINGS_RETRY_BASE_SECONDS * (2 ** attempt))
+            _sleep(delay)
+            attempt += 1
+
+
 def _new_result(request: dict[str, Any] | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "stores": [],
@@ -68,6 +107,8 @@ def _new_result(request: dict[str, Any] | None = None) -> dict[str, Any]:
         "subErrors": {"prices": 0, "stocks": 0, "warehouses": 0, "ratings": 0, "cleanup": 0},
         "errors": [],
         "errorCount": 0,
+        "retries": 0,
+        "unratedBreakdown": {"noSku": 0, "notReturned": 0},
     }
     if request:
         result["request"] = copy.deepcopy(request)
@@ -186,6 +227,11 @@ def job_dict(job: OnlineSyncJob) -> dict[str, Any]:
         "startedAt": _fmt(job.started_at),
         "finishedAt": _fmt(job.finished_at),
         "updatedAt": _fmt(job.updated_at),
+        "heartbeatAt": _fmt(job.updated_at),
+        "resumable": bool(
+            job.kind == "ratings"
+            and job.status in ("partial", "failed", "interrupted", "cancelled")
+        ),
     }
 
 
@@ -206,7 +252,11 @@ def _persist_job(session: Session, job: OnlineSyncJob, result: dict[str, Any]) -
     # 每次写入独立快照：同一 dict 反复赋值时 SQLAlchemy 不会识别 JSON 列的原地变更。
     job.result_json = copy.deepcopy(result)
     job.updated_at = _now()
-    session.commit()
+    try:
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
 
 
 def _stop_if_cancelled(session: Session, job: OnlineSyncJob, result: dict[str, Any]) -> bool:
@@ -214,8 +264,17 @@ def _stop_if_cancelled(session: Session, job: OnlineSyncJob, result: dict[str, A
     try:
         session.refresh(job, attribute_names=["cancel_requested"])
     except Exception:
-        pass
+        try:
+            session.rollback()
+        except Exception:
+            pass
+        return False
     if not job.cancel_requested:
+        # 结束批间只读事务，避免在后续 Ozon HTTP 调用期间长期持事务。
+        try:
+            session.commit()
+        except Exception:
+            session.rollback()
         return False
     job.status = "cancelled"
     _record_error(result, "任务已按请求取消，未处理的商品保持原状态")
@@ -398,9 +457,10 @@ def _fetch_stock_rows(
         return None, _exc_msg(exc)
 
 
-def _fetch_rating_rows(
+def _fetch_product_batch_rating_rows(
     client_id: str, api_key: str, skus: list[Any]
 ) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """products 批内评级查询（与 ratings 任务的分页查询 _fetch_rating_rows 区分命名）。"""
     if not skus:
         return {}, None
     try:
@@ -563,7 +623,7 @@ def _sync_store_products(
         ) as pool:
             price_future = pool.submit(_fetch_price_rows, client_id, api_key, offers)
             stock_future = pool.submit(_fetch_stock_rows, client_id, api_key, pids, offers)
-            rating_future = pool.submit(_fetch_rating_rows, client_id, api_key, skus)
+            rating_future = pool.submit(_fetch_product_batch_rating_rows, client_id, api_key, skus)
             price_by_offer, price_err = price_future.result()
             stock_rows, stock_err = stock_future.result()
             rating_by_sku, rating_err = rating_future.result()
@@ -962,6 +1022,263 @@ def _run_products(session: Session, job: OnlineSyncJob) -> None:
 # ===== ratings 同步（任务与旧 /sync-content-scores 共用） =====
 
 
+def _info_sku_candidates(info: dict[str, Any]) -> list[int]:
+    """从 Ozon 商品详情中提取主 SKU 候选（兼容单值/列表/sources；过滤 0/负数/非法值）。"""
+    if not isinstance(info, dict):
+        return []
+    candidates: list[int] = []
+    for key in ("sku", "skus", "fbo_sku", "fbs_sku"):
+        for sku in ozon_client.extract_positive_skus(info.get(key)):
+            if sku not in candidates:
+                candidates.append(sku)
+    sources = info.get("sources")
+    if isinstance(sources, list):
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            for sku in ozon_client.extract_positive_skus(source.get("sku")):
+                if sku not in candidates:
+                    candidates.append(sku)
+    return candidates
+
+
+def _rating_score(row: Any) -> float | None:
+    if not isinstance(row, dict):
+        return None
+    raw = row.get("rating")
+    if raw in (None, ""):
+        raw = row.get("score")
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if value != value or value < 0 or value > 100:
+        return None
+    return value
+
+
+def _apply_rating_to_product(session: Session, product: dict[str, Any], payload: dict[str, Any]) -> None:
+    """按本地商品主键精确写入官方分，避免跨店/同号商品串行；无主键时兼容旧 upsert。"""
+    local_id = product.get("id")
+    row = None
+    if local_id not in (None, ""):
+        try:
+            row = session.get(OnlineProduct, int(local_id))
+        except (TypeError, ValueError):
+            row = None
+    if row is None:
+        service.upsert(
+            session,
+            {
+                "ozon_product_id": product.get("ozonProductId") or product.get("productId"),
+                "content_score": float(payload["rating"]),
+                "content_groups": payload,
+                "last_synced_at": payload["syncedAt"],
+            },
+        )
+        return
+    row.content_score = float(payload["rating"])
+    row.content_groups = copy.deepcopy(payload)
+    row.last_synced_at = payload["syncedAt"]
+    row.updated_at = _now()
+    session.flush()
+    try:
+        from ..content_optimizer.scoring import service as scoring_service
+
+        scoring_service.invalidate_item_cache(row.id)
+    except Exception:  # noqa: BLE001 - 缓存失效为 best-effort
+        pass
+
+
+def _add_unrated_breakdown(result: dict[str, Any], outcome: dict[str, Any]) -> None:
+    breakdown = result.setdefault("unratedBreakdown", {"noSku": 0, "notReturned": 0})
+    breakdown["noSku"] = int(breakdown.get("noSku") or 0) + int(outcome.get("noSku") or 0)
+    breakdown["notReturned"] = int(breakdown.get("notReturned") or 0) + int(outcome.get("notReturned") or 0)
+
+
+def _process_ratings_batch(
+    session: Session,
+    products: list[dict[str, Any]],
+    *,
+    store_name: str,
+    client_id: str,
+    api_key: str,
+    result: dict[str, Any],
+    start_index: int = 0,
+) -> dict[str, Any]:
+    """处理单批 <=100 件商品的官方评级回填，返回计数与批次内成功/失败主键。"""
+    from ..content_optimizer import score_sync
+
+    outcome: dict[str, Any] = {
+        "updated": 0,
+        "unrated": 0,
+        "failed": 0,
+        "noSku": 0,
+        "notReturned": 0,
+        "doneIds": [],
+        "failedIds": [],
+    }
+    if not products:
+        return outcome
+    # 关闭批间只读事务，避免 Ozon HTTP 调用期间长时间持有数据库事务。
+    try:
+        session.commit()
+    except Exception:
+        session.rollback()
+
+    cnt = len(products)
+    pids: list[str] = []
+    seen_pids: set[str] = set()
+    for product in products:
+        pid = str(product.get("ozonProductId") or product.get("productId") or "")
+        if pid and pid not in seen_pids:
+            seen_pids.add(pid)
+            pids.append(pid)
+    if not pids:
+        outcome["failed"] = cnt
+        outcome["failedIds"] = [p.get("id") for p in products if p.get("id") is not None]
+        _record_error(
+            result,
+            f"店铺「{store_name}」第 {start_index + 1}-{start_index + cnt} 批商品缺少 Ozon 商品 ID，无法同步评级",
+        )
+        return outcome
+    try:
+        info_rows, _attempts = _read_with_retry(
+            result,
+            lambda: ozon_client.get_product_info_list(pids, client_id=client_id, api_key=api_key),
+        )
+    except Exception as exc:
+        outcome["failed"] = cnt
+        outcome["failedIds"] = [p.get("id") for p in products if p.get("id") is not None]
+        _record_error(
+            result,
+            f"店铺「{store_name}」第 {start_index + 1}-{start_index + cnt} 批商品详情获取失败：{_exc_msg(exc)}",
+        )
+        return outcome
+
+    info_by_id: dict[str, dict[str, Any]] = {}
+    for row in info_rows or []:
+        if isinstance(row, dict) and row.get("id") is not None:
+            info_by_id.setdefault(str(row.get("id")), row)
+
+    candidates_by_pid: dict[str, list[int]] = {}
+    sku_to_pids: dict[int, list[str]] = {}
+    for product in products:
+        pid = str(product.get("ozonProductId") or product.get("productId") or "")
+        info = info_by_id.get(pid)
+        if info is None:
+            # 详情未返回属于漏同步风险，不静默当成未评分；计入 failed 供续跑重试。
+            outcome["failed"] += 1
+            if product.get("id") is not None:
+                outcome["failedIds"].append(product.get("id"))
+            _record_error(
+                result,
+                f"店铺「{store_name}」Ozon 商品详情未返回（product_id={pid or product.get('id')}）",
+            )
+            continue
+        candidates = _info_sku_candidates(info)
+        if not candidates:
+            # Ozon 未分配有效 SKU（常见 sku=0 的错误/未发布商品），明确计为未评分而非失败。
+            outcome["unrated"] += 1
+            outcome["noSku"] += 1
+            if product.get("id") is not None:
+                outcome["doneIds"].append(product.get("id"))
+            continue
+        candidates_by_pid[pid] = candidates
+        for sku in candidates:
+            sku_to_pids.setdefault(sku, []).append(pid)
+
+    unique_skus = list(sku_to_pids)
+    ratings_by_sku: dict[int, dict[str, Any]] = {}
+    failed_skus: set[int] = set()
+    for offset in range(0, len(unique_skus), BATCH_SIZE):
+        chunk = unique_skus[offset : offset + BATCH_SIZE]
+        chunk_set = set(chunk)
+        try:
+            rating_rows, _attempts = _read_with_retry(
+                result,
+                lambda chunk=chunk: ozon_client.get_product_content_ratings(
+                    chunk, client_id=client_id, api_key=api_key
+                ),
+            )
+        except Exception as exc:
+            failed_skus.update(chunk)
+            _record_error(
+                result,
+                f"店铺「{store_name}」第 {start_index + 1}-{start_index + cnt} 批内容评级获取失败：{_exc_msg(exc)}",
+            )
+            continue
+        for row in rating_rows or []:
+            if not isinstance(row, dict):
+                continue
+            row_skus = ozon_client.extract_positive_skus(row.get("sku"))
+            if not row_skus:
+                continue
+            row_sku = row_skus[0]
+            if row_sku not in chunk_set:
+                continue  # 严格按本批 SKU 匹配，拒绝不在本批的返回行/串店
+            ratings_by_sku.setdefault(row_sku, row)
+
+    for product in products:
+        local_id = product.get("id")
+        pid = str(product.get("ozonProductId") or product.get("productId") or "")
+        candidates = candidates_by_pid.get(pid)
+        if not candidates:
+            continue
+        matched_row: dict[str, Any] | None = None
+        matched_sku: int | None = None
+        matched_score: float | None = None
+        for sku in candidates:
+            row = ratings_by_sku.get(sku)
+            score = _rating_score(row)
+            if score is not None:
+                matched_row, matched_sku, matched_score = row, sku, score
+                break
+        if matched_row is None or matched_sku is None or matched_score is None:
+            if any(sku in failed_skus for sku in candidates):
+                outcome["failed"] += 1
+                if local_id is not None:
+                    outcome["failedIds"].append(local_id)
+                continue
+            outcome["unrated"] += 1
+            outcome["notReturned"] += 1
+            if local_id is not None:
+                outcome["doneIds"].append(local_id)
+            continue
+        try:
+            # 每件商品独立 savepoint：单条写入失败只回滚该条，不污染整批事务/后续商品。
+            with session.begin_nested():
+                payload = service.content_rating_payload(
+                    matched_sku, matched_score, matched_row.get("groups")
+                )
+                _apply_rating_to_product(session, product, payload)
+                # 保留 p27 预计分落定：官方分回填后同步 settle 最新 pending/failed 记录。
+                score_sync.settle_latest_with_payload(
+                    session,
+                    store_id=product.get("storeId"),
+                    ozon_product_id=product.get("ozonProductId") or product.get("productId"),
+                    offer_id=product.get("ozonOfferId"),
+                    rating_payload=payload,
+                    official=float(payload["rating"]),
+                    manual=True,
+                )
+            outcome["updated"] += 1
+            if local_id is not None:
+                outcome["doneIds"].append(local_id)
+        except Exception as exc:
+            outcome["failed"] += 1
+            if local_id is not None:
+                outcome["failedIds"].append(local_id)
+            _record_error(
+                result,
+                f"店铺「{store_name}」评级写入失败（product_id="
+                f"{product.get('ozonProductId') or product.get('productId')}）：{_exc_msg(exc)}",
+            )
+    return outcome
+
+
 def _sync_ratings_products(
     session: Session,
     products: list[dict[str, Any]],
@@ -970,8 +1287,6 @@ def _sync_ratings_products(
     job: OnlineSyncJob | None = None,
     result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from ..content_optimizer import score_sync
-
     result = result if result is not None else _new_result()
     updated = unrated = failed = 0
     by_store: dict[Any, list[dict[str, Any]]] = {}
@@ -981,7 +1296,10 @@ def _sync_ratings_products(
     for store_key, group in by_store.items():
         if job is not None and _stop_if_cancelled(session, job, result):
             return {"updated": updated, "unrated": unrated, "failed": failed, "cancelled": True}
-        ok, reason, client_id, api_key, store_name = resolver(store_key)
+        try:
+            ok, reason, client_id, api_key, store_name = resolver(store_key)
+        except Exception as exc:  # noqa: BLE001 - 单店解析失败隔离
+            ok, reason, client_id, api_key, store_name = False, _exc_msg(exc), None, None, str(store_key or "")
         if not ok or not client_id or not api_key:
             cnt = len(group)
             failed += cnt
@@ -1003,143 +1321,210 @@ def _sync_ratings_products(
             if job is not None and _stop_if_cancelled(session, job, result):
                 return {"updated": updated, "unrated": unrated, "failed": failed, "cancelled": True}
             batch = group[start : start + BATCH_SIZE]
-            pids = [p.get("ozonProductId") or p.get("productId") for p in batch]
-            try:
-                info_rows = ozon_client.get_product_info_list(
-                    pids, client_id=client_id, api_key=api_key
-                )
-            except Exception as exc:
-                cnt = len(batch)
-                failed += cnt
-                _record_error(
-                    result,
-                    f"店铺「{store_name}」第 {start + 1}-{start + cnt} 批商品详情获取失败：{_exc_msg(exc)}",
-                )
-                if job is not None:
-                    job.failed = int(job.failed or 0) + cnt
-                    job.processed = int(job.processed or 0) + cnt
-                    _persist_job(session, job, result)
-                continue
-
-            info_by_id = {
-                str(row.get("id")): row
-                for row in (info_rows or [])
-                if isinstance(row, dict) and row.get("id") is not None
-            }
-            sku_list: list[Any] = []
-            seen_skus: set[str] = set()
-            for product in batch:
-                pid = str(product.get("ozonProductId") or product.get("productId") or "")
-                info = info_by_id.get(pid) or {}
-                sku = info.get("sku")
-                if sku not in (None, "") and str(sku) not in seen_skus:
-                    seen_skus.add(str(sku))
-                    sku_list.append(sku)
-
-            rating_by_sku: dict[str, dict[str, Any]] = {}
-            if sku_list:
-                try:
-                    ratings = ozon_client.get_product_content_ratings(
-                        sku_list, client_id=client_id, api_key=api_key
-                    )
-                    rating_by_sku = {
-                        str(row.get("sku")): row
-                        for row in (ratings or [])
-                        if isinstance(row, dict) and row.get("sku") not in (None, "")
-                    }
-                except Exception as exc:
-                    cnt = len(batch)
-                    failed += cnt
-                    _record_error(
-                        result,
-                        f"店铺「{store_name}」第 {start + 1}-{start + cnt} 批内容评级获取失败：{_exc_msg(exc)}",
-                    )
-                    if job is not None:
-                        job.failed = int(job.failed or 0) + cnt
-                        job.processed = int(job.processed or 0) + cnt
-                        _persist_job(session, job, result)
-                    continue
-
-            b_updated = b_unrated = b_failed = 0
-            for product in batch:
-                try:
-                    pid = str(product.get("ozonProductId") or product.get("productId") or "")
-                    info = info_by_id.get(pid) or {}
-                    sku = info.get("sku")
-                    rating_row = rating_by_sku.get(str(sku)) if sku not in (None, "") else None
-                    score = (rating_row or {}).get("rating")
-                    if score is None:
-                        b_unrated += 1
-                        continue
-                    payload = service.content_rating_payload(
-                        sku, score, (rating_row or {}).get("groups")
-                    )
-                    ozon_product_id = product.get("ozonProductId") or product.get("productId")
-                    service.upsert(
-                        session,
-                        {
-                            "ozon_product_id": ozon_product_id,
-                            "content_score": float(payload["rating"]),
-                            "content_groups": payload,
-                            "last_synced_at": payload["syncedAt"],
-                        },
-                    )
-                    # Settle the latest pending projection for this product so list/ring and
-                    # official cache never diverge after a score sync.
-                    score_sync.settle_latest_with_payload(
-                        session,
-                        store_id=product.get("storeId"),
-                        ozon_product_id=ozon_product_id,
-                        offer_id=product.get("ozonOfferId"),
-                        rating_payload=payload,
-                        official=float(payload["rating"]),
-                        manual=True,
-                    )
-                    b_updated += 1
-                except Exception as exc:
-                    b_failed += 1
-                    _record_error(
-                        result,
-                        f"店铺「{store_name}」评级写入失败（product_id="
-                        f"{product.get('ozonProductId') or product.get('productId')}）：{_exc_msg(exc)}",
-                    )
-            updated += b_updated
-            unrated += b_unrated
-            failed += b_failed
+            outcome = _process_ratings_batch(
+                session,
+                batch,
+                store_name=store_name,
+                client_id=client_id,
+                api_key=api_key,
+                result=result,
+                start_index=start,
+            )
+            _add_unrated_breakdown(result, outcome)
+            updated += int(outcome["updated"])
+            unrated += int(outcome["unrated"])
+            failed += int(outcome["failed"])
             if job is not None:
-                job.updated = int(job.updated or 0) + b_updated
-                job.unrated = int(job.unrated or 0) + b_unrated
-                job.failed = int(job.failed or 0) + b_failed
+                job.updated = int(job.updated or 0) + int(outcome["updated"])
+                job.unrated = int(job.unrated or 0) + int(outcome["unrated"])
+                job.failed = int(job.failed or 0) + int(outcome["failed"])
                 job.processed = int(job.processed or 0) + len(batch)
                 _persist_job(session, job, result)
 
     return {"updated": updated, "unrated": unrated, "failed": failed, "cancelled": False}
 
 
-def _load_products(session: Session, store_id: int | None = None) -> list[dict[str, Any]]:
+def _load_products(
+    session: Session,
+    store_id: int | None = None,
+    ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
     stmt = select(OnlineProduct).order_by(OnlineProduct.id.asc())
     if store_id is not None:
         stmt = stmt.where(OnlineProduct.store_id == store_id)
+    if ids:
+        stmt = stmt.where(OnlineProduct.id.in_(ids))
     rows = list(session.scalars(stmt))
     return [service.row_dict(row) for row in rows]
 
 
-def _run_ratings(session: Session, job: OnlineSyncJob) -> None:
-    request = _job_request(job)
-    selected_ids = _selected_ids_from_request(request) if isinstance(request.get("ids"), list) else None
-    result = _new_result(request if selected_ids is not None else None)
-    products = _load_products(session, job.store_id)
-    if selected_ids is not None:
-        # 勾选后同步内容评级只处理选中商品，避免误触全量。
-        wanted = set(selected_ids)
-        products = [product for product in products if product.get("id") in wanted]
-    job.total = len(products)
-    job.processed = 0
-    _persist_job(session, job, result)
-    if not products:
-        _finish_job(session, job, "succeeded", result)
-        return
+_RATING_PRODUCT_COLUMNS = (
+    OnlineProduct.id,
+    OnlineProduct.store_id,
+    OnlineProduct.ozon_product_id,
+    OnlineProduct.product_id,
+    OnlineProduct.ozon_offer_id,
+    OnlineProduct.sku_id,
+)
 
+
+def _store_key_token(store_id: int | None) -> str:
+    return "none" if store_id is None else str(int(store_id))
+
+
+def _rating_brief(row: Any) -> dict[str, Any]:
+    return {
+        "id": row[0],
+        "storeId": row[1],
+        "ozonProductId": row[2],
+        "productId": row[3] or row[2],
+        "ozonOfferId": row[4],
+        "skuId": row[5],
+    }
+
+
+def _rating_selection_where(store_id_filter: int | None, ids: list[int] | None) -> list[Any]:
+    conditions: list[Any] = []
+    if store_id_filter is not None:
+        conditions.append(OnlineProduct.store_id == store_id_filter)
+    if ids:
+        conditions.append(OnlineProduct.id.in_(ids))
+    return conditions
+
+
+def _rating_store_where(store_key: int | None) -> Any:
+    if store_key is None:
+        return OnlineProduct.store_id.is_(None)
+    return OnlineProduct.store_id == store_key
+
+
+def _rating_store_keys(
+    session: Session,
+    *,
+    store_id_filter: int | None,
+    ids: list[int] | None,
+) -> list[int | None]:
+    stmt = select(OnlineProduct.store_id).distinct()
+    for condition in _rating_selection_where(store_id_filter, ids):
+        stmt = stmt.where(condition)
+    keys = [row for row in session.scalars(stmt)]
+    keys.sort(key=lambda value: (value is None, int(value) if value is not None else 0))
+    return keys
+
+
+def _count_rating_rows(
+    session: Session,
+    *,
+    store_key: int | None,
+    store_id_filter: int | None,
+    ids: list[int] | None,
+    cursor: int,
+    retry_ids: set[int],
+    completed: bool,
+) -> int:
+    stmt = select(func.count()).select_from(OnlineProduct).where(_rating_store_where(store_key))
+    for condition in _rating_selection_where(store_id_filter, ids):
+        stmt = stmt.where(condition)
+    if completed:
+        if not retry_ids:
+            return 0
+        stmt = stmt.where(OnlineProduct.id.in_(sorted(retry_ids)))
+    else:
+        condition = OnlineProduct.id > int(cursor or 0)
+        if retry_ids:
+            condition = or_(condition, OnlineProduct.id.in_(sorted(retry_ids)))
+        stmt = stmt.where(condition)
+    return int(session.scalar(stmt) or 0)
+
+
+def _fetch_rating_rows(
+    session: Session,
+    *,
+    store_key: int | None,
+    store_id_filter: int | None,
+    ids: list[int] | None,
+    cursor: int = 0,
+    skip_ids: set[int] | None = None,
+    only_ids: list[int] | None = None,
+    limit: int = BATCH_SIZE,
+) -> list[dict[str, Any]]:
+    stmt = select(*_RATING_PRODUCT_COLUMNS).where(_rating_store_where(store_key))
+    for condition in _rating_selection_where(store_id_filter, ids):
+        stmt = stmt.where(condition)
+    if only_ids is not None:
+        if not only_ids:
+            return []
+        stmt = stmt.where(OnlineProduct.id.in_(sorted(only_ids)))
+    else:
+        stmt = stmt.where(OnlineProduct.id > int(cursor or 0))
+        if skip_ids:
+            stmt = stmt.where(OnlineProduct.id.not_in(sorted(skip_ids)))
+    stmt = stmt.order_by(OnlineProduct.id.asc()).limit(max(1, int(limit)))
+    return [_rating_brief(row) for row in session.execute(stmt).all()]
+
+
+def _normalize_checkpoint(raw: Any) -> dict[str, Any]:
+    cursors: dict[str, int] = {}
+    raw_cursors = raw.get("cursors") if isinstance(raw, dict) else None
+    if isinstance(raw_cursors, dict):
+        for key, value in raw_cursors.items():
+            try:
+                cursors[str(key)] = max(0, int(value or 0))
+            except (TypeError, ValueError):
+                continue
+    completed: list[str] = []
+    raw_completed = raw.get("completedStores") if isinstance(raw, dict) else None
+    if isinstance(raw_completed, list):
+        completed = [str(item) for item in raw_completed if item is not None]
+    retry_ids: dict[str, list[int]] = {}
+    raw_retry = raw.get("retryIds") if isinstance(raw, dict) else None
+    if isinstance(raw_retry, dict):
+        for key, values in raw_retry.items():
+            if not isinstance(values, list):
+                continue
+            cleaned: list[int] = []
+            for value in values:
+                try:
+                    number = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if number > 0 and number not in cleaned:
+                    cleaned.append(number)
+            if cleaned:
+                retry_ids[str(key)] = sorted(cleaned)
+    return {"cursors": cursors, "completedStores": completed, "retryIds": retry_ids}
+
+
+def _build_checkpoint(
+    cursors: dict[str, int],
+    completed: set[str],
+    retry_map: dict[str, set[int]],
+) -> dict[str, Any]:
+    return {
+        "cursors": {
+            key: int(value)
+            for key, value in cursors.items()
+            if int(value) > 0
+        },
+        "completedStores": sorted(completed),
+        "retryIds": {
+            key: sorted(int(item) for item in values)
+            for key, values in retry_map.items()
+            if values
+        },
+    }
+
+
+def _update_job_rating_counters(job: OnlineSyncJob, outcome: dict[str, Any], count: int) -> None:
+    job.updated = int(job.updated or 0) + int(outcome.get("updated") or 0)
+    job.unrated = int(job.unrated or 0) + int(outcome.get("unrated") or 0)
+    job.failed = int(job.failed or 0) + int(outcome.get("failed") or 0)
+    job.processed = int(job.processed or 0) + int(count)
+
+
+def _make_ratings_resolver(
+    session: Session,
+) -> Callable[[Any], tuple[bool, str, str | None, str | None, str]]:
     def resolver(store_key: Any) -> tuple[bool, str, str | None, str | None, str]:
         store = None
         if store_key not in (None, ""):
@@ -1153,9 +1538,230 @@ def _run_ratings(session: Session, job: OnlineSyncJob) -> None:
         client_id, api_key, store_name, _ = _credentials_for_store(session, store)
         return True, "", client_id, api_key, store_name or name
 
-    outcome = _sync_ratings_products(session, products, resolver, job=job, result=result)
-    if outcome.get("cancelled"):
+    return resolver
+
+
+def _run_ratings(session: Session, job: OnlineSyncJob) -> None:
+    saved = job.result_json if isinstance(job.result_json, dict) else {}
+    raw_selection = saved.get("ratingsSelection")
+    selection = raw_selection if isinstance(raw_selection, dict) else {}
+    store_id_filter_raw = selection.get("storeId") if "storeId" in selection else job.store_id
+    try:
+        store_id_filter = int(store_id_filter_raw) if store_id_filter_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        store_id_filter = job.store_id
+    ids: list[int] | None = None
+    raw_ids = selection.get("ids")
+    if isinstance(raw_ids, list):
+        cleaned_ids: list[int] = []
+        for value in raw_ids:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if number > 0 and number not in cleaned_ids:
+                cleaned_ids.append(number)
+        # 空选择以不可能命中的哨兵保留“只处理所选”语义，避免退化为全量。
+        ids = sorted(cleaned_ids) or [0]
+    resume_from_job_id = saved.get("resumedFromJobId") or selection.get("resumeFromJobId")
+    checkpoint = _normalize_checkpoint(saved.get("ratingsCheckpoint"))
+
+    saved_request = saved.get("request") if isinstance(saved.get("request"), dict) else None
+    result = _new_result(saved_request)
+    result["ratingsSelection"] = {
+        "storeId": store_id_filter,
+        "ids": ids,
+        "resumeFromJobId": resume_from_job_id or None,
+    }
+    if resume_from_job_id:
+        result["resumedFromJobId"] = resume_from_job_id
+    result["ratingsCheckpoint"] = checkpoint
+
+    cursors: dict[str, int] = {key: int(value) for key, value in checkpoint["cursors"].items()}
+    completed: set[str] = set(checkpoint["completedStores"])
+    retry_map: dict[str, set[int]] = {
+        key: set(values) for key, values in checkpoint["retryIds"].items()
+    }
+
+    store_keys = _rating_store_keys(session, store_id_filter=store_id_filter, ids=ids)
+    total = 0
+    for store_key in store_keys:
+        token = _store_key_token(store_key)
+        total += _count_rating_rows(
+            session,
+            store_key=store_key,
+            store_id_filter=store_id_filter,
+            ids=ids,
+            cursor=cursors.get(token, 0),
+            retry_ids=retry_map.get(token, set()),
+            completed=token in completed,
+        )
+    job.total = total
+    job.processed = 0
+    job.inserted = 0
+    job.updated = 0
+    job.unrated = 0
+    job.failed = 0
+    job.orphan_deleted = 0
+    result["ratingsCheckpoint"] = _build_checkpoint(cursors, completed, retry_map)
+    _persist_job(session, job, result)
+    if total == 0:
+        _finish_job(session, job, "succeeded", result)
         return
+
+    resolver = _make_ratings_resolver(session)
+    for store_key in store_keys:
+        if job is not None and _stop_if_cancelled(session, job, result):
+            return
+        token = _store_key_token(store_key)
+        completed_here = token in completed
+        retry_ids = set(retry_map.get(token, set()))
+        if completed_here and not retry_ids:
+            continue
+        try:
+            ok, reason, client_id, api_key, store_name = resolver(store_key)
+        except Exception as exc:  # noqa: BLE001 - 单店解析异常隔离
+            ok, reason, client_id, api_key, store_name = False, _exc_msg(exc), None, None, str(store_key or "")
+        if not ok or not client_id or not api_key:
+            remaining = _count_rating_rows(
+                session,
+                store_key=store_key,
+                store_id_filter=store_id_filter,
+                ids=ids,
+                cursor=cursors.get(token, 0),
+                retry_ids=retry_ids,
+                completed=completed_here,
+            )
+            label = store_name or str(store_key) or "未关联店铺"
+            result["storeErrors"].append(
+                {
+                    "storeId": store_key,
+                    "store": label,
+                    "reason": reason or "缺少 API 凭证",
+                    "count": remaining,
+                }
+            )
+            _record_error(
+                result,
+                f"店铺「{label}」无法同步评级：{reason or '缺少 API 凭证'}（{remaining} 件）",
+            )
+            job.failed = int(job.failed or 0) + remaining
+            job.processed = int(job.processed or 0) + remaining
+            result["ratingsCheckpoint"] = _build_checkpoint(cursors, completed, retry_map)
+            _persist_job(session, job, result)
+            continue
+
+        skip_ids: set[int] = set()
+        # 1) 续跑先重试上次失败的主键（同一轮内只重试一次，仍失败留待下一次续跑）。
+        if retry_ids:
+            retry_list = sorted(retry_ids)
+            for offset in range(0, len(retry_list), BATCH_SIZE):
+                if job is not None and _stop_if_cancelled(session, job, result):
+                    return
+                chunk_ids = retry_list[offset : offset + BATCH_SIZE]
+                batch = _fetch_rating_rows(
+                    session,
+                    store_key=store_key,
+                    store_id_filter=store_id_filter,
+                    ids=ids,
+                    only_ids=chunk_ids,
+                )
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                if not batch:
+                    retry_ids.difference_update(chunk_ids)
+                    if retry_ids:
+                        retry_map[token] = retry_ids
+                    else:
+                        retry_map.pop(token, None)
+                    result["ratingsCheckpoint"] = _build_checkpoint(cursors, completed, retry_map)
+                    _persist_job(session, job, result)
+                    continue
+                outcome = _process_ratings_batch(
+                    session,
+                    batch,
+                    store_name=store_name,
+                    client_id=client_id,
+                    api_key=api_key,
+                    result=result,
+                    start_index=max(0, int(job.processed or 0) - len(batch)),
+                )
+                _add_unrated_breakdown(result, outcome)
+                _update_job_rating_counters(job, outcome, len(batch))
+                done_ids = {item for item in outcome["doneIds"] if item is not None}
+                failed_ids = {item for item in outcome["failedIds"] if item is not None}
+                retry_ids.difference_update(done_ids)
+                retry_ids.update(failed_ids)
+                skip_ids.update(
+                    product["id"] for product in batch if product.get("id") is not None
+                )
+                if retry_ids:
+                    retry_map[token] = retry_ids
+                else:
+                    retry_map.pop(token, None)
+                result["ratingsCheckpoint"] = _build_checkpoint(cursors, completed, retry_map)
+                _persist_job(session, job, result)
+
+        # 2) 主游标按主键分批遍历本店剩余全部商品（id > cursor），每批提交并落检查点。
+        if not completed_here:
+            cursor = int(cursors.get(token, 0))
+            while True:
+                if job is not None and _stop_if_cancelled(session, job, result):
+                    return
+                batch = _fetch_rating_rows(
+                    session,
+                    store_key=store_key,
+                    store_id_filter=store_id_filter,
+                    ids=ids,
+                    cursor=cursor,
+                    skip_ids=skip_ids,
+                )
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                if not batch:
+                    break
+                batch_start = max(0, int(job.processed or 0))
+                outcome = _process_ratings_batch(
+                    session,
+                    batch,
+                    store_name=store_name,
+                    client_id=client_id,
+                    api_key=api_key,
+                    result=result,
+                    start_index=batch_start,
+                )
+                _add_unrated_breakdown(result, outcome)
+                _update_job_rating_counters(job, outcome, len(batch))
+                done_ids = {item for item in outcome["doneIds"] if item is not None}
+                failed_ids = {item for item in outcome["failedIds"] if item is not None}
+                retry_ids.difference_update(done_ids)
+                retry_ids.update(failed_ids)
+                batch_max_id = max(
+                    int(product["id"]) for product in batch if product.get("id") is not None
+                ) if any(product.get("id") is not None for product in batch) else cursor
+                cursor = max(cursor, batch_max_id)
+                cursors[token] = cursor
+                if retry_ids:
+                    retry_map[token] = retry_ids
+                else:
+                    retry_map.pop(token, None)
+                result["ratingsCheckpoint"] = _build_checkpoint(cursors, completed, retry_map)
+                _persist_job(session, job, result)
+                if len(batch) < BATCH_SIZE:
+                    break
+
+        if not retry_ids:
+            completed.add(token)
+            retry_map.pop(token, None)
+        else:
+            retry_map[token] = retry_ids
+        result["ratingsCheckpoint"] = _build_checkpoint(cursors, completed, retry_map)
+        _persist_job(session, job, result)
+
     total = int(job.total or 0)
     updated = int(job.updated or 0)
     failed = int(job.failed or 0)
@@ -1194,16 +1800,34 @@ def _run_job(job_id: str, factory: sessionmaker, kind: str, store_id: int | None
                 db.rollback()
             except Exception:
                 pass
-            job = db.get(OnlineSyncJob, job_id)
-            if not job:
-                return
             message = f"任务执行异常：{_exc_msg(exc)}"
-            previous = job.error or ""
-            job.status = "failed"
-            job.error = f"{previous}；{message}" if previous else message
-            job.finished_at = _now()
-            job.updated_at = job.finished_at
-            db.commit()
+            try:
+                job = db.get(OnlineSyncJob, job_id)
+                if not job:
+                    return
+                previous = job.error or ""
+                job.status = "failed"
+                job.error = f"{previous}；{message}" if previous else message
+                job.finished_at = _now()
+                job.updated_at = job.finished_at
+                db.commit()
+            except Exception:  # noqa: BLE001 - 原会话已坏时用新会话落终态，避免线程无声退出
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                try:
+                    with factory() as recovery_db:
+                        recovered = recovery_db.get(OnlineSyncJob, job_id)
+                        if recovered is not None:
+                            previous = recovered.error or ""
+                            recovered.status = "failed"
+                            recovered.error = f"{previous}；{message}" if previous else message
+                            recovered.finished_at = _now()
+                            recovered.updated_at = recovered.finished_at
+                            recovery_db.commit()
+                except Exception:
+                    pass
 
 
 def _start_worker(job_id: str, factory: sessionmaker, kind: str, store_id: int | None) -> None:
@@ -1216,6 +1840,20 @@ def _start_worker(job_id: str, factory: sessionmaker, kind: str, store_id: int |
     thread.start()
 
 
+def _normalize_ids(ids: Any) -> list[int] | None:
+    if not ids:
+        return None
+    cleaned: list[int] = []
+    for value in ids:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0 and number not in cleaned:
+            cleaned.append(number)
+    return sorted(cleaned) or None
+
+
 def create_job(
     session: Session,
     kind: str,
@@ -1223,21 +1861,50 @@ def create_job(
     *,
     ids: list[int] | None = None,
     factory: sessionmaker | None = None,
+    resume_from_job_id: str | None = None,
 ) -> tuple[OnlineSyncJob, bool]:
     """创建后台任务；同 kind 存在 queued/running 任务时幂等返回现有任务。
 
-    传 ``ids``（本地 ``online_products.id`` 列表）时只同步所选商品：严格校验
-    非空、存在、已关联店铺、不跨指定 storeId 店铺；``None``/不传保持原全量或
-    单店全量语义。
+    ``ids``（本地 ``online_products.id`` 列表）对 products 与 ratings 均生效：
+    - products：严格校验非空、存在、已关联店铺、不跨指定 storeId 店铺；任务内按店铺分组、
+      只回读选中商品、不做孤儿清理；``None``/不传保持全量或单店全量语义。
+    - ratings：仅处理所选商品（忽略不存在/已删除 ID，校验指定 storeId 的跨店归属）；
+      同时复用持久化 ``ratingsSelection`` 与 checkpoint。
+    ``resume_from_job_id`` 仅 ratings 可用：复用原任务的选择范围与 checkpoint 续跑未完成/失败项。
     """
     if kind not in KINDS:
         raise ValueError("kind 必须为 products 或 ratings")
+    if resume_from_job_id and kind != "ratings":
+        raise ValueError("仅内容评级同步任务支持续跑")
     target_pk: int | None = None
     if store_id_ref not in (None, ""):
         store = _resolve_store(session, store_id_ref)
         if not store:
             raise LookupError(f"店铺不存在：{store_id_ref}")
         target_pk = store.id
+    resume_checkpoint: Any = None
+    selection_ids: list[int] | None = None
+    if resume_from_job_id:
+        source = session.get(OnlineSyncJob, str(resume_from_job_id))
+        if not source:
+            raise LookupError(f"同步任务不存在：{resume_from_job_id}")
+        if source.kind != "ratings":
+            raise ValueError("仅内容评级同步任务支持续跑")
+        source_result = source.result_json if isinstance(source.result_json, dict) else {}
+        source_selection = source_result.get("ratingsSelection")
+        if isinstance(source_selection, dict):
+            source_store_ref = source_selection.get("storeId")
+            if source_store_ref not in (None, ""):
+                try:
+                    target_pk = int(source_store_ref)
+                except (TypeError, ValueError):
+                    pass
+            else:
+                target_pk = None
+            selection_ids = _normalize_ids(source_selection.get("ids"))
+        elif target_pk is None:
+            target_pk = source.store_id
+        resume_checkpoint = source_result.get("ratingsCheckpoint")
 
     selected_ids: list[int] | None = None
     if ids is not None:
@@ -1267,30 +1934,47 @@ def create_job(
         )
         rows_by_id = {row.id: row for row in rows}
         missing = [pk for pk in normalized if pk not in rows_by_id]
-        if missing:
-            sample = "、".join(str(pk) for pk in missing[:5])
-            raise SyncJobValidationError(f"选中商品不存在或已删除：ID {sample}")
-        for pk in normalized:
-            row = rows_by_id[pk]
-            if row.store_id in (None, ""):
-                raise SyncJobValidationError(f"选中商品（ID={pk}）未关联店铺，无法同步")
-            try:
-                row_store_pk = int(row.store_id)
-            except (TypeError, ValueError):
-                raise SyncJobValidationError(f"选中商品（ID={pk}）店铺归属无效") from None
-            if target_pk is not None and row_store_pk != target_pk:
-                raise SyncJobValidationError("选中商品不属于指定店铺，已拒绝跨店同步")
-        store_ids = {int(rows_by_id[pk].store_id) for pk in normalized}
-        existing_store_ids = set(
-            session.scalars(select(Store.id).where(Store.id.in_(store_ids)))
-        )
-        missing_stores = sorted(store_ids - existing_store_ids)
-        if missing_stores:
-            sample = "、".join(str(pk) for pk in missing_stores[:5])
-            raise SyncJobValidationError(f"选中商品所属店铺不存在或已删除：店铺 ID {sample}")
-        selected_ids = normalized
+        if kind == "products":
+            if missing:
+                sample = "、".join(str(pk) for pk in missing[:5])
+                raise SyncJobValidationError(f"选中商品不存在或已删除：ID {sample}")
+            for pk in normalized:
+                row = rows_by_id[pk]
+                if row.store_id in (None, ""):
+                    raise SyncJobValidationError(f"选中商品（ID={pk}）未关联店铺，无法同步")
+                try:
+                    row_store_pk = int(row.store_id)
+                except (TypeError, ValueError):
+                    raise SyncJobValidationError(f"选中商品（ID={pk}）店铺归属无效") from None
+                if target_pk is not None and row_store_pk != target_pk:
+                    raise SyncJobValidationError("选中商品不属于指定店铺，已拒绝跨店同步")
+            store_ids = {int(rows_by_id[pk].store_id) for pk in normalized}
+            existing_store_ids = set(
+                session.scalars(select(Store.id).where(Store.id.in_(store_ids)))
+            )
+            missing_stores = sorted(store_ids - existing_store_ids)
+            if missing_stores:
+                sample = "、".join(str(pk) for pk in missing_stores[:5])
+                raise SyncJobValidationError(f"选中商品所属店铺不存在或已删除：店铺 ID {sample}")
+            selected_ids = normalized
+        else:
+            # ratings：保留历史约定忽略不存在/已删除 ID（仅同步仍存在的选中行），但拒绝跨店。
+            existing_ids = [pk for pk in normalized if pk in rows_by_id]
+            if not existing_ids:
+                raise SyncJobValidationError("选中商品不存在或已删除")
+            for pk in existing_ids:
+                row = rows_by_id[pk]
+                if target_pk is not None and row.store_id not in (None, ""):
+                    try:
+                        row_store_pk = int(row.store_id)
+                    except (TypeError, ValueError):
+                        raise SyncJobValidationError(f"选中商品（ID={pk}）店铺归属无效") from None
+                    if row_store_pk != target_pk:
+                        raise SyncJobValidationError("选中商品不属于指定店铺，已拒绝跨店同步")
+            selected_ids = sorted(existing_ids)
 
-    request_payload = {"ids": selected_ids} if selected_ids is not None else None
+    effective_ids = selected_ids if selected_ids is not None else selection_ids
+    request_payload = {"ids": effective_ids} if effective_ids is not None else None
 
     with _create_lock:
         existing = session.scalar(
@@ -1301,6 +1985,20 @@ def create_job(
         )
         if existing:
             return existing, True
+        if kind == "ratings":
+            initial_result = _new_result(request_payload)
+            initial_result["ratingsSelection"] = {
+                "storeId": target_pk,
+                "ids": effective_ids,
+                "resumeFromJobId": resume_from_job_id or None,
+            }
+            if resume_from_job_id:
+                initial_result["resumedFromJobId"] = resume_from_job_id
+                if isinstance(resume_checkpoint, dict):
+                    initial_result["ratingsCheckpoint"] = copy.deepcopy(resume_checkpoint)
+            initial_json: dict[str, Any] | None = initial_result
+        else:
+            initial_json = {"request": request_payload} if request_payload else None
         job = OnlineSyncJob(
             id=uuid.uuid4().hex,
             kind=kind,
@@ -1314,7 +2012,7 @@ def create_job(
             failed=0,
             orphan_deleted=0,
             error="",
-            result_json={"request": request_payload} if request_payload else None,
+            result_json=initial_json,
             cancel_requested=False,
             created_at=_now(),
             updated_at=_now(),
@@ -1336,6 +2034,30 @@ def create_job(
             return job, False
         session.refresh(job)
         return job, False
+
+def resume_job(
+    session: Session,
+    job_id: str,
+    *,
+    factory: sessionmaker | None = None,
+) -> tuple[OnlineSyncJob, bool]:
+    """基于失败/部分/中断/取消的历史 ratings 任务创建续跑任务。"""
+    source = session.get(OnlineSyncJob, str(job_id))
+    if not source:
+        raise LookupError("同步任务不存在")
+    if source.kind != "ratings":
+        raise ValueError("仅内容评级同步任务支持续跑")
+    if source.status in ACTIVE_STATUSES:
+        raise RuntimeError("任务仍在运行，无需续跑")
+    if source.status == "succeeded":
+        raise RuntimeError("任务已完成，无需续跑")
+    return create_job(
+        session,
+        source.kind,
+        source.store_id,
+        factory=factory,
+        resume_from_job_id=source.id,
+    )
 
 
 def request_cancel(session: Session, job_id: str) -> OnlineSyncJob | None:
@@ -1362,7 +2084,8 @@ def mark_interrupted(factory: sessionmaker) -> int:
         )
         now = _now()
         for job in jobs:
-            message = "服务重启时任务未完成，已标记为中断；请重新点击同步"
+            suffix = "；内容评级任务已保留检查点，可点击重试/续跑继续未完成项" if job.kind == "ratings" else ""
+            message = f"服务重启时任务未完成，已标记为中断{suffix}"
             previous = job.error or ""
             job.status = "interrupted"
             job.error = f"{previous}；{message}" if previous else message

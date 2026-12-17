@@ -87,9 +87,11 @@ class SyncRequest(BaseModel):
 class SyncJobRequest(BaseModel):
     kind: Literal["products", "ratings"]
     storeId: str | int | None = None
-    # 本地 online_products.id 列表：有值时只同步所选商品（按店铺分组，不做孤儿清理）；
-    # 未传/null 维持全量/单店语义。
-    ids: list[int] | None = None
+    # 本地 online_products.id 列表：有值时只同步所选商品（products 按店铺分组且不做孤儿清理；
+    # ratings 仅处理所选并保留 checkpoint/resume）；未传/null 维持全量/单店语义。
+    ids: list[int] | None = Field(default=None, max_length=10000)
+    # 仅 ratings 续跑：基于历史任务 checkpoint 续跑未完成/失败项。
+    resumeFromJobId: str | None = None
 
 
 class SyncStatusRequest(BaseModel):
@@ -237,7 +239,11 @@ def create_sync_job(body: SyncJobRequest, session: Session = Depends(get_session
     """
     try:
         job, _reused = sync_jobs.create_job(
-            session, body.kind, body.storeId, ids=body.ids
+            session,
+            body.kind,
+            body.storeId,
+            ids=body.ids,
+            resume_from_job_id=body.resumeFromJobId,
         )
     except sync_jobs.SyncJobValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -245,6 +251,23 @@ def create_sync_job(body: SyncJobRequest, session: Session = Depends(get_session
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return sync_jobs.job_dict(job)
+
+
+@router.post("/sync-jobs/{job_id}/resume", status_code=202, summary="续跑未完成的同步任务")
+def resume_sync_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    """对 failed/partial/interrupted/cancelled 的 ratings 任务按检查点续跑未完成/失败项。"""
+    source = sync_jobs.get_job(session, job_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="同步任务不存在")
+    try:
+        job, _reused = sync_jobs.resume_job(session, job_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return sync_jobs.job_dict(job)
 
 
