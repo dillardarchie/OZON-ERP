@@ -112,7 +112,12 @@ def list_stores(
         ck = ck_statuses.get(store.client_id or "", "已失效")
         cred, _ = service.store_credential_status(session, store, ck_status=ck)
         items.append(
-            service.store_dict(store, ck_status=ck, credential_status=cred, balance_ctx=balance_ctx)
+            service.store_dict(
+                store,
+                ck_status=ck,
+                credential_status=cred,
+                balance_ctx=balance_ctx,
+            )
         )
     return {
         "list": items,
