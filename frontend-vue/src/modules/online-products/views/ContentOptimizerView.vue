@@ -25,7 +25,8 @@ import BatchOptimizeDialog from '../components/BatchOptimizeDialog.vue'
 import RichContentDraftDialog from '../components/RichContentDraftDialog.vue'
 import ScoreModuleCard from '../components/ScoreModuleCard.vue'
 import ScorePlanDrawer from '../components/ScorePlanDrawer.vue'
-import { ACTION_TO_FLAGS, autoOptimize, fetchScore, fetchScores, recheckScores, syncContentScores, type AutoOptimizeItem } from '../api/contentOptimizer'
+import { ACTION_TO_FLAGS, autoOptimize, fetchScore, fetchScores, recheckScores, type AutoOptimizeItem } from '../api/contentOptimizer'
+import { createSyncJob, getSyncJob, isActiveSyncJob, syncJobSummary, SYNC_JOB_POLL_MS } from '../api/syncJobs'
 import {
   chunkIds,
   consumeSelectionHandoff,
@@ -639,11 +640,17 @@ async function syncUnrated() {
   }
   syncing.value = true
   try {
-    const result = await syncContentScores()
-    toast(
-      `官方内容评分已同步：更新 ${result.updated} 个，仍无评级 ${result.unrated} 个，失败 ${result.failed} 个`,
-      result.failed ? 'warning' : 'success',
-    )
+    // 与列表页共用同一 DB 后台任务接口，避免 30s 超时和无进度问题。
+    let job = await createSyncJob('ratings')
+    while (isActiveSyncJob(job)) {
+      await new Promise((resolve) => setTimeout(resolve, SYNC_JOB_POLL_MS))
+      job = await getSyncJob(job.jobId)
+    }
+    const summary = syncJobSummary('ratings', job)
+    const reason = job.error ? `；原因：${job.error}` : ''
+    if (job.status === 'succeeded') toast(`官方内容评分已同步：${summary}`, 'success')
+    else if (job.status === 'partial') toast(`官方内容评分部分同步：${summary}${reason}`, 'warning')
+    else toast(`同步失败：${summary}${reason}`, 'error')
     await runScore(currentIds(), true)
   } catch (e) {
     toast('同步失败：' + (e as Error).message, 'error')

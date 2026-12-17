@@ -248,4 +248,30 @@ describe('useScoreOptimizeFlow 任务生命周期', () => {
     expect(flow.task.value?.terminalSummary?.done).toBe(1)
     expect(getTask(task.taskId)).not.toBeNull()
   })
+
+  it('reload 后 resume：后端 group 仍非终态时继续 schedulePoll 并保持 running', async () => {
+    vi.useFakeTimers()
+    try {
+      apiMocks.fetchBatchProgress.mockResolvedValue(progress({
+        groupId: 'g-reload', status: 'running', total: 1, done: 0, running: 1, items: [],
+      }))
+      const task = createOptimizeTask({
+        source: 'list', ids: [1], items: [{ id: 1 }], actions: [{ id: 1, flags: { optimizeAttributes: true } }],
+        flags: { optimizeAttributes: true }, plannedIds: [1],
+      })
+      updateTask(task.taskId, {
+        status: 'running', total: 1, groups: [{ groupId: 'g-reload', ids: [1], total: 1 }],
+      })
+      const flow = useScoreOptimizeFlow()
+      await flow.resume(task.taskId)
+      expect(apiMocks.fetchBatchProgress).toHaveBeenCalledWith('g-reload')
+      expect(getTask(task.taskId)?.status).toBe('running')
+      expect(getTask(task.taskId)?.terminalSummary).toBeUndefined()
+      expect(flow.isRunning.value).toBe(true)
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(apiMocks.fetchBatchProgress.mock.calls.length).toBeGreaterThanOrEqual(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

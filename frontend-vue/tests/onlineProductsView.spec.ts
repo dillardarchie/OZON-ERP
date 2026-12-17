@@ -10,6 +10,11 @@ vi.mock('@/shared/api/http', () => ({ http: mocks.http }))
 vi.mock('@/shared/toast', () => ({ toast: mocks.toast }))
 
 import OnlineProductsView from '../src/modules/online-products/views/OnlineProductsView.vue'
+import {
+  createOptimizeTask,
+  resetTaskRegistryForTests,
+  updateTask,
+} from '../src/modules/online-products/composables/scoreTaskStore'
 
 const BatchDialogStub = defineComponent({
   name: 'BatchOptimizeDialog',
@@ -275,5 +280,302 @@ describe('OnlineProductsView 选择范围与入口', () => {
     expect(mocks.http.post).not.toHaveBeenCalled()
     // 次入口仍可见
     expect(wrapper.findAll('button').some((item) => item.text().includes('分析已选 1 件 → 评分优化中心'))).toBe(true)
+  })
+})
+
+function makeSyncJob(overrides: Record<string, unknown> = {}) {
+  return {
+    jobId: 'job-1',
+    kind: 'products',
+    storeId: null,
+    status: 'running',
+    total: 10,
+    processed: 0,
+    percent: 0,
+    inserted: 0,
+    updated: 0,
+    unrated: 0,
+    failed: 0,
+    orphanDeleted: 0,
+    cancelRequested: false,
+    error: '',
+    result: {},
+    createdAt: '2026-12-17 10:00:00',
+    startedAt: '2026-12-17 10:00:00',
+    finishedAt: '',
+    updatedAt: '2026-12-17 10:00:00',
+    ...overrides,
+  }
+}
+
+function findButton(wrapper: ReturnType<typeof mountView>, text: string) {
+  return wrapper.findAll('button').find((item) => item.text().includes(text))
+}
+
+function installHttpWithSync(syncGet: (url: string, config?: { params?: Record<string, unknown> }) => Promise<{ data: unknown }>) {
+  mocks.http.get.mockImplementation(async (url: string, config?: { params?: Record<string, unknown> }) => {
+    if (url === '/api/online-products') {
+      return { data: { list: state.rows, total: state.total } }
+    }
+    if (url.includes('/count-by-filter')) {
+      return { data: { stats: {}, total: state.total, filteredTotal: state.total } }
+    }
+    if (url.includes('/stats')) return { data: { stats: {}, total: state.total } }
+    if (url.includes('/overview')) return { data: { onsale: 1 } }
+    return syncGet(url, config)
+  })
+}
+
+describe('OnlineProductsView 按钮清理/文案与后台同步任务', () => {
+  let wrapper: ReturnType<typeof mountView> | null = null
+
+  beforeEach(() => {
+    sessionStorage.clear()
+    resetTaskRegistryForTests()
+    vi.clearAllMocks()
+    setupHttp()
+    state.rows = [makeOnlineItem(1), makeOnlineItem(2)]
+    state.total = 2
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('更多菜单只剩 7 项且无改价格库存/价格明细；行内改价与价格列明细仍在', async () => {
+    wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('tbody tr .more-btn').trigger('click')
+    await flushPromises()
+    const items = Array.from(document.body.querySelectorAll('.more-menu a')).map((node) => node.textContent?.trim())
+    expect(items).toHaveLength(7)
+    expect(items).toEqual(['改属性', '同步', '监控', '复制草稿（到采集箱）', '归档', '查看详情', '删除商品（仅本地）'])
+    expect(items).not.toContain('改价格库存')
+    expect(items).not.toContain('价格明细')
+
+    const priceBtn = wrapper.findAll('tbody tr')[0].findAll('.actions button').find((btn) => btn.text().trim() === '改价')
+    expect(priceBtn).toBeTruthy()
+    await priceBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.dialog').text()).toContain('快速修改价格与库存')
+    await wrapper.findAll('.dialog-foot button').find((btn) => btn.text().includes('取消'))!.trigger('click')
+    await flushPromises()
+
+    const detailBtn = wrapper.findAll('tbody tr')[0].findAll('.detail-entry').find((btn) => btn.text().trim() === '明细')
+    expect(detailBtn).toBeTruthy()
+    await detailBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'PriceDetailDialog' }).exists()).toBe(true)
+  })
+
+  it('批量编辑文案标明本地状态/覆盖备注，批量删除确认说明仅删本地', async () => {
+    wrapper = mountView()
+    await flushPromises()
+    await rowCheckboxes(wrapper)[0].setValue(true)
+    await flushPromises()
+    await findButton(wrapper, '批量操作')!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.batch-menu .batch-item').find((btn) => btn.text().includes('批量编辑'))!.trigger('click')
+    await flushPromises()
+    const batchDialog = wrapper.find('.dialog')
+    expect(batchDialog.text()).toContain('仅本地状态，不推 Ozon')
+    expect(batchDialog.text()).toContain('覆盖')
+    expect(batchDialog.text()).not.toContain('追加备注内容')
+    expect(batchDialog.find('textarea').attributes('placeholder')).toContain('覆盖')
+    await wrapper.findAll('.dialog-foot button').find((btn) => btn.text().includes('取消'))!.trigger('click')
+    await flushPromises()
+
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    await findButton(wrapper, '批量操作')!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.batch-menu .batch-item').find((btn) => btn.text().includes('批量删除'))!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    const message = String(confirmSpy.mock.calls[0][0])
+    expect(message).toContain('仅删除本地记录')
+    expect(message).toContain('Ozon 商品不受影响')
+    expect(message).toContain('同步后会重新出现')
+  })
+
+  it('改价弹窗只改备注/分组不调用价格库存接口与 /sync', async () => {
+    wrapper = mountView()
+    await flushPromises()
+    const priceBtn = wrapper.findAll('tbody tr')[0].findAll('.actions button').find((btn) => btn.text().trim() === '改价')
+    await priceBtn!.trigger('click')
+    await flushPromises()
+    const note = wrapper.findAll('.dialog textarea').find((el) => !(el.element as HTMLTextAreaElement).disabled)
+    await note!.setValue('只改备注')
+    await wrapper.findAll('.dialog-foot button').find((btn) => btn.text().includes('保存修改'))!.trigger('click')
+    await flushPromises()
+    expect(mocks.http.put).toHaveBeenCalledWith('/api/online-products/1', expect.objectContaining({ note: '只改备注' }))
+    expect(mocks.http.put.mock.calls.some(([url]) => String(url).includes('/price') || String(url).includes('/stock'))).toBe(false)
+    expect(mocks.http.post.mock.calls.some(([url]) => String(url).includes('/sync'))).toBe(false)
+  })
+
+  it('两个同步按钮独立 job 状态：进度轮询、互不干扰、完成自动刷新与 toast 汇总', async () => {
+    vi.useFakeTimers()
+    let pollCount = 0
+    let postCalls = 0
+    mocks.http.post.mockImplementation(async (url: string) => {
+      if (url === '/api/online-products/sync-jobs') {
+        postCalls += 1
+        return { data: makeSyncJob({ jobId: `job-${postCalls}`, kind: postCalls === 1 ? 'products' : 'ratings' }) }
+      }
+      return { data: {} }
+    })
+    installHttpWithSync(async (url) => {
+      if (url === '/api/online-products/sync-jobs/latest') return { data: null }
+      if (url === '/api/online-products/sync-jobs/job-1') {
+        pollCount += 1
+        if (pollCount === 1) {
+          return { data: makeSyncJob({ jobId: 'job-1', kind: 'products', status: 'running', total: 10, processed: 3, percent: 30 }) }
+        }
+        return {
+          data: makeSyncJob({
+            jobId: 'job-1', kind: 'products', status: 'succeeded', total: 10, processed: 10, percent: 100,
+            inserted: 4, updated: 6, failed: 0, finishedAt: '2026-12-17 10:00:12',
+          }),
+        }
+      }
+      if (url === '/api/online-products/sync-jobs/job-2') {
+        return { data: makeSyncJob({ jobId: 'job-2', kind: 'ratings', status: 'running', total: 4, processed: 1, percent: 25 }) }
+      }
+      return { data: null }
+    })
+    wrapper = mountView()
+    await flushPromises()
+
+    const productsBtn = findButton(wrapper, '同步产品')!
+    const ratingsBtn = findButton(wrapper, '同步内容评级')!
+    expect(productsBtn.attributes('disabled')).toBeUndefined()
+    await productsBtn.trigger('click')
+    await flushPromises()
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync-jobs', { kind: 'products' })
+    expect(findButton(wrapper, '同步中 3/10（30%）')).toBeTruthy()
+    expect(wrapper.findAll('.sync-btn')[0].attributes('disabled')).toBeDefined()
+    // 另一按钮独立状态：不禁用、不显示同步中
+    expect(wrapper.findAll('.sync-btn')[1].attributes('disabled')).toBeUndefined()
+    expect(wrapper.findAll('.sync-btn')[1].text()).toContain('同步内容评级')
+
+    const listCallsBefore = mocks.http.get.mock.calls.filter(([url]) => url === '/api/online-products').length
+    const countCallsBefore = mocks.http.get.mock.calls.filter(([url]) => String(url).includes('/count-by-filter')).length
+    const overviewCallsBefore = mocks.http.get.mock.calls.filter(([url]) => String(url).includes('/overview')).length
+
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(mocks.http.get.mock.calls.some(([url]) => url === '/api/online-products/sync-jobs/job-1')).toBe(true)
+    expect(mocks.http.get.mock.calls.filter(([url]) => url === '/api/online-products').length).toBeGreaterThan(listCallsBefore)
+    expect(mocks.http.get.mock.calls.filter(([url]) => String(url).includes('/count-by-filter')).length).toBeGreaterThan(countCallsBefore)
+    expect(mocks.http.get.mock.calls.filter(([url]) => String(url).includes('/overview')).length).toBeGreaterThan(overviewCallsBefore)
+    expect(mocks.toast.mock.calls.some(([text, level]) => String(text).includes('处理 10/10')
+      && String(text).includes('新增 4') && String(text).includes('更新 6') && String(text).includes('失败 0')
+      && level === 'success')).toBe(true)
+    expect(findButton(wrapper, '同步产品')).toBeTruthy()
+
+    // 另一个按钮可独立启动自己的 job 并轮询
+    await findButton(wrapper, '同步内容评级')!.trigger('click')
+    await flushPromises()
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync-jobs', { kind: 'ratings' })
+    expect(findButton(wrapper, '同步中 1/4（25%）')).toBeTruthy()
+    expect(mocks.http.get.mock.calls.some(([url]) => url === '/api/online-products/sync-jobs/job-2')).toBe(true)
+  })
+
+  it('partial/failed 终态用 warning/error 提示原因并支持手动重试新任务', async () => {
+    mocks.http.post
+      .mockResolvedValueOnce({ data: makeSyncJob({ jobId: 'job-p', kind: 'products', status: 'running' }) })
+      .mockResolvedValueOnce({ data: makeSyncJob({ jobId: 'job-f', kind: 'products', status: 'running' }) })
+    installHttpWithSync(async (url) => {
+      if (url === '/api/online-products/sync-jobs/latest') return { data: null }
+      if (url === '/api/online-products/sync-jobs/job-p') {
+        return {
+          data: makeSyncJob({
+            jobId: 'job-p', kind: 'products', status: 'partial', total: 5, processed: 5, percent: 100,
+            inserted: 2, updated: 1, failed: 2, error: '第 2 批详情获取失败',
+          }),
+        }
+      }
+      if (url === '/api/online-products/sync-jobs/job-f') {
+        return {
+          data: makeSyncJob({
+            jobId: 'job-f', kind: 'products', status: 'failed', total: 5, processed: 5, percent: 100,
+            failed: 5, error: 'Ozon 认证失败',
+          }),
+        }
+      }
+      return { data: null }
+    })
+    wrapper = mountView()
+    await flushPromises()
+    await findButton(wrapper, '同步产品')!.trigger('click')
+    await flushPromises()
+    expect(mocks.toast.mock.calls.some(([text, level]) => String(text).includes('部分完成')
+      && String(text).includes('第 2 批详情获取失败') && level === 'warning')).toBe(true)
+    expect(findButton(wrapper, '重试同步产品')).toBeTruthy()
+
+    await findButton(wrapper, '重试同步产品')!.trigger('click')
+    await flushPromises()
+    expect(mocks.http.post).toHaveBeenCalledTimes(2)
+    expect(mocks.http.post.mock.calls[1]).toEqual(['/api/online-products/sync-jobs', { kind: 'products' }])
+    expect(mocks.http.get.mock.calls.some(([url]) => url === '/api/online-products/sync-jobs/job-f')).toBe(true)
+    expect(mocks.toast.mock.calls.some(([text, level]) => String(text).includes('同步产品失败')
+      && String(text).includes('Ozon 认证失败') && level === 'error')).toBe(true)
+  })
+
+  it('onMounted 读取 latest：运行中任务恢复轮询与按钮进度，终态只展示摘要不轮询', async () => {
+    const getUrls: string[] = []
+    mocks.http.get.mockImplementation(async (url: string, config?: { params?: Record<string, unknown> }) => {
+      getUrls.push(url)
+      if (url === '/api/online-products') return { data: { list: state.rows, total: state.total } }
+      if (url.includes('/count-by-filter')) return { data: { stats: {}, total: state.total, filteredTotal: state.total } }
+      if (url.includes('/stats')) return { data: { stats: {}, total: state.total } }
+      if (url.includes('/overview')) return { data: { onsale: 1 } }
+      if (url === '/api/online-products/sync-jobs/latest') {
+        const kind = config?.params?.kind
+        if (kind === 'products') {
+          return {
+            data: makeSyncJob({
+              jobId: 'job-restored', kind: 'products', status: 'running', total: 20, processed: 5, percent: 25,
+            }),
+          }
+        }
+        return {
+          data: makeSyncJob({
+            jobId: 'job-old', kind: 'ratings', status: 'succeeded', total: 10, processed: 10, percent: 100,
+            updated: 9, unrated: 1, failed: 0, finishedAt: '2026-12-17 10:00:10',
+          }),
+        }
+      }
+      if (url === '/api/online-products/sync-jobs/job-restored') {
+        return { data: makeSyncJob({ jobId: 'job-restored', kind: 'products', status: 'running', total: 20, processed: 5, percent: 25 }) }
+      }
+      return { data: null }
+    })
+    wrapper = mountView()
+    await flushPromises()
+    expect(mocks.http.get.mock.calls.some(([url, config]) => url === '/api/online-products/sync-jobs/latest'
+      && config?.params?.kind === 'products')).toBe(true)
+    expect(mocks.http.get.mock.calls.some(([url, config]) => url === '/api/online-products/sync-jobs/latest'
+      && config?.params?.kind === 'ratings')).toBe(true)
+    expect(getUrls).toContain('/api/online-products/sync-jobs/job-restored')
+    expect(getUrls).not.toContain('/api/online-products/sync-jobs/job-old')
+    expect(findButton(wrapper, '同步中 5/20（25%）')).toBeTruthy()
+    expect(findButton(wrapper, '同步中 5/20（25%）')!.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('同步评级上次：成功')
+  })
+
+  it('任务面板把 interrupted 显示为已中断/待核对', async () => {
+    const task = createOptimizeTask({
+      source: 'list', ids: [1], items: [{ id: 1 }], actions: [{ id: 1, flags: {} }], flags: {},
+    })
+    updateTask(task.taskId, { status: 'interrupted', groups: [], total: 1 })
+    wrapper = mountView()
+    await flushPromises()
+    await findButton(wrapper, '进行中任务')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.task-panel').text()).toContain('已中断/待核对')
   })
 })

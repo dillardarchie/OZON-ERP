@@ -7,7 +7,7 @@ builder，保证与发布引擎同一套组装逻辑。
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -19,7 +19,7 @@ from ...core.database import get_session
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
 from ..content_optimizer.listing_status import list_statuses
-from . import attribute_edits, reverse, service
+from . import attribute_edits, reverse, service, sync_jobs
 
 router = APIRouter(prefix="/api/online-products", tags=["online-products"])
 
@@ -28,6 +28,11 @@ class SyncRequest(BaseModel):
     storeId: str | None = None
     statusFilter: str | None = None
     limit: int | None = Field(default=None, ge=1, le=10000)
+
+
+class SyncJobRequest(BaseModel):
+    kind: Literal["products", "ratings"]
+    storeId: str | int | None = None
 
 
 class ProductUpdate(BaseModel):
@@ -128,6 +133,47 @@ def count_by_filter(
 def overview(session: Session = Depends(get_session)) -> dict[str, Any]:
     """{onsale, lowScore, lowScoreThreshold, pendingOptimize, addedThisMonth}（见 service.get_overview）。"""
     return service.get_overview(session)
+
+
+@router.post("/sync-jobs", status_code=202, summary="创建后台同步任务")
+def create_sync_job(body: SyncJobRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+    """创建持久化后台同步任务；同 kind 已有 queued/running 任务时幂等返回现有任务。"""
+    try:
+        job, _reused = sync_jobs.create_job(session, body.kind, body.storeId)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return sync_jobs.job_dict(job)
+
+
+@router.get("/sync-jobs/latest", summary="当前或最近一次同步任务")
+def latest_sync_job(kind: str = Query(default="products"), session: Session = Depends(get_session)) -> dict[str, Any] | None:
+    if kind not in sync_jobs.KINDS:
+        raise HTTPException(status_code=400, detail="kind 必须为 products 或 ratings")
+    job = sync_jobs.latest_job(session, kind)
+    return sync_jobs.job_dict(job) if job else None
+
+
+@router.get("/sync-jobs/{job_id}", summary="同步任务进度")
+def get_sync_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    job = sync_jobs.get_job(session, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="同步任务不存在")
+    return sync_jobs.job_dict(job)
+
+
+@router.post("/sync-jobs/{job_id}/cancel", summary="取消同步任务")
+def cancel_sync_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    job = sync_jobs.get_job(session, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="同步任务不存在")
+    if job.status not in sync_jobs.ACTIVE_STATUSES:
+        raise HTTPException(status_code=409, detail="任务已结束，无法取消")
+    updated = sync_jobs.request_cancel(session, job_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="同步任务不存在")
+    return sync_jobs.job_dict(updated)
 
 
 def _attribute_edit_http_error(exc: attribute_edits.AttributeEditError | OzonAPIError) -> HTTPException:
@@ -348,113 +394,18 @@ def _sync_price_details(session: Session, client_id: str, api_key: str, infos: l
 
 @router.post("/sync", summary="全量同步店铺商品")
 def sync_online_products(body: SyncRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
-    client_id, api_key, store_name, store_pk = service.get_store_info(session, body.storeId)
-    if not client_id:
-        raise HTTPException(
-            status_code=401,
-            detail="未找到可用店铺凭证：请确认已在店铺管理添加店铺并填写 Client ID 与 API Key",
-        )
-
+    """兼容旧同步接口：与后台任务共用同一批处理算法，返回原有同步字段。"""
     try:
-        all_items = ozon_client.list_all_products(
-            client_id=client_id, api_key=api_key, status_filter=body.statusFilter
+        return sync_jobs.sync_products_legacy(
+            session,
+            store_id=body.storeId,
+            status_filter=body.statusFilter,
+            limit=body.limit,
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
     except OzonAPIError as exc:
         raise _ozon_error(exc, "拉取商品列表失败") from exc
-
-    if body.limit:
-        all_items = all_items[: body.limit]
-    total = len(all_items)
-
-    if total == 0:
-        orphan_deleted = 0
-        if not body.statusFilter:
-            orphan_deleted = service.cleanup_orphans(session, [], store_id=store_pk)
-        return {
-            "total": 0,
-            "synced": 0,
-            "inserted": 0,
-            "updated": 0,
-            "failed": 0,
-            "orphanDeleted": orphan_deleted,
-            "storeId": body.storeId,
-            "storeName": store_name,
-        }
-
-    product_ids = [item.get("product_id") for item in all_items if item.get("product_id")]
-    list_items_by_id = {str(item.get("product_id")): item for item in all_items if item.get("product_id")}
-    synced = inserted = updated = failed = 0
-
-    for start in range(0, len(product_ids), 100):
-        batch = product_ids[start : start + 100]
-        try:
-            info_list = ozon_client.get_product_info_list(batch, client_id=client_id, api_key=api_key)
-        except OzonAPIError as exc:
-            print(f"[在线商品同步] 第 {start}-{start + len(batch)} 批获取详情失败: {exc.message}")
-            failed += len(batch)
-            continue
-
-        _sync_price_details(session, client_id, api_key, info_list)
-        stocks_by_pid = _stocks_by_type(session, client_id, api_key, info_list)
-
-        rating_by_sku: dict[str, dict[str, Any]] = {}
-        try:
-            rating_rows = ozon_client.get_product_content_ratings(
-                [info.get("sku") for info in info_list if info.get("sku")],
-                client_id=client_id,
-                api_key=api_key,
-            )
-            rating_by_sku = {str(row.get("sku", "")): row for row in rating_rows}
-        except OzonAPIError as exc:
-            print(f"[在线商品同步] 内容评分拉取失败（不影响商品同步）: {exc.message}")
-
-        for ozon_info in info_list:
-            try:
-                ozon_info = dict(ozon_info)
-                ozon_info.update(
-                    {
-                        k: v
-                        for k, v in list_items_by_id.get(str(ozon_info.get("id")), {}).items()
-                        if k not in ("product_id", "offer_id") and v not in (None, "")
-                    }
-                )
-                if stocks_by_pid.get(str(ozon_info.get("id") or "")):
-                    ozon_info["stocks"] = {"stocks": stocks_by_pid[str(ozon_info.get("id") or "")]}
-                score_row = rating_by_sku.get(str(ozon_info.get("sku", "")))
-                if score_row:
-                    ozon_info["content_rating"] = score_row.get("rating", score_row.get("score"))
-                local_data = service.from_ozon_info(
-                    ozon_info, store_name=store_name, store_id=store_pk, session=session
-                )
-                existing = service.find_by_ozon_product_id(session, local_data.get("ozon_product_id", ""))
-                service.upsert(session, local_data)
-                if existing:
-                    updated += 1
-                else:
-                    inserted += 1
-                synced += 1
-            except Exception as exc:
-                print(f"[在线商品同步] upsert 失败 (product_id={ozon_info.get('id')}): {exc}")
-                failed += 1
-
-    valid_ozon_ids = [str(pid) for pid in product_ids if pid]
-    orphan_deleted = 0
-    if not body.statusFilter:
-        try:
-            orphan_deleted = service.cleanup_orphans(session, valid_ozon_ids, store_id=store_pk)
-        except Exception as exc:
-            print(f"[在线商品同步] 清理残留商品失败（非致命）: {exc}")
-
-    return {
-        "total": total,
-        "synced": synced,
-        "inserted": inserted,
-        "updated": updated,
-        "failed": failed,
-        "orphanDeleted": orphan_deleted,
-        "storeId": body.storeId,
-        "storeName": store_name,
-    }
 
 
 @router.post("/{item_id}/sync", summary="同步单个在线商品")
@@ -706,53 +657,8 @@ def delete_online_product(item_id: int, session: Session = Depends(get_session))
 
 @router.post("/sync-content-scores", summary="同步内容评分")
 def sync_content_scores(session: Session = Depends(get_session)) -> dict[str, int]:
-    products, _ = service.find_all(session, page=1, page_size=100000)
-    by_store: dict[Any, list[dict[str, Any]]] = {}
-    for product in products:
-        by_store.setdefault(product.get("storeId"), []).append(product)
-
-    updated = unrated = failed = 0
-    for store_id, store_products in by_store.items():
-        client_id, api_key, _, _ = service.get_store_info(session, store_id)
-        if not client_id:
-            failed += len(store_products)
-            continue
-        for start in range(0, len(store_products), 100):
-            batch = store_products[start : start + 100]
-            try:
-                info_rows = ozon_client.get_product_info_list(
-                    [p.get("ozonProductId") or p.get("productId") for p in batch],
-                    client_id=client_id,
-                    api_key=api_key,
-                )
-                sku_to_product = {str(row.get("sku")): None for row in info_rows if row.get("sku")}
-                ratings = ozon_client.get_product_content_ratings(list(sku_to_product), client_id=client_id, api_key=api_key)
-                rating_by_sku = {str(row.get("sku")): row for row in ratings}
-                info_by_id = {str(row.get("id")): row for row in info_rows if row.get("id")}
-                for product in batch:
-                    info = info_by_id.get(str(product.get("ozonProductId") or product.get("productId"))) or {}
-                    rating_row = rating_by_sku.get(str(info.get("sku")))
-                    score = (rating_row or {}).get("rating")
-                    if score is None:
-                        unrated += 1
-                        continue
-                    payload = service.content_rating_payload(
-                        info.get("sku"), score, (rating_row or {}).get("groups")
-                    )
-                    service.upsert(
-                        session,
-                        {
-                            "ozon_product_id": product.get("ozonProductId") or product.get("productId"),
-                            "content_score": float(payload["rating"]),
-                            "content_groups": payload,
-                            "last_synced_at": payload["syncedAt"],
-                        },
-                    )
-                    updated += 1
-            except (OzonAPIError, ValueError, TypeError) as exc:
-                print(f"[内容评分同步] 批次失败: {exc}")
-                failed += len(batch)
-    return {"total": len(products), "updated": updated, "unrated": unrated, "failed": failed}
+    """兼容旧内容评级同步接口：与后台 ratings 任务共用同一批处理算法。"""
+    return sync_jobs.sync_ratings_legacy(session)
 
 
 @router.get("/{item_id}/content-rating", summary="商品内容评级明细（三模块 + 推荐项）")

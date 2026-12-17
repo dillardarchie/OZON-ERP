@@ -278,7 +278,7 @@ async function pollTask(taskId: string): Promise<BatchProgress[]> {
         progress: next,
         historyIds: historyIds.length ? historyIds : latest.historyIds,
         lastPolledAt: Date.now(),
-        status: latest.status === 'starting' ? 'running' : latest.status,
+        status: latest.status === 'starting' || latest.status === 'interrupted' ? 'running' : latest.status,
       })
       return next
     }
