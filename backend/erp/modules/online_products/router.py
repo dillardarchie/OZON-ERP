@@ -87,6 +87,9 @@ class SyncRequest(BaseModel):
 class SyncJobRequest(BaseModel):
     kind: Literal["products", "ratings"]
     storeId: str | int | None = None
+    # 勾选商品同步（ratings 生效；products 由对应实现复用同一参数名，保持向后兼容）。
+    ids: list[int] | None = Field(default=None, max_length=10000)
+    resumeFromJobId: str | None = None
 
 
 class SyncStatusRequest(BaseModel):
@@ -229,11 +232,34 @@ def store_options(response: Response, session: Session = Depends(get_session)) -
 def create_sync_job(body: SyncJobRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
     """创建持久化后台同步任务；同 kind 已有 queued/running 任务时幂等返回现有任务。"""
     try:
-        job, _reused = sync_jobs.create_job(session, body.kind, body.storeId)
+        job, _reused = sync_jobs.create_job(
+            session,
+            body.kind,
+            body.storeId,
+            ids=body.ids,
+            resume_from_job_id=body.resumeFromJobId,
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return sync_jobs.job_dict(job)
+
+
+@router.post("/sync-jobs/{job_id}/resume", status_code=202, summary="续跑未完成的同步任务")
+def resume_sync_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    """对 failed/partial/interrupted/cancelled 的 ratings 任务按检查点续跑未完成/失败项。"""
+    source = sync_jobs.get_job(session, job_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="同步任务不存在")
+    try:
+        job, _reused = sync_jobs.resume_job(session, job_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return sync_jobs.job_dict(job)
 
 

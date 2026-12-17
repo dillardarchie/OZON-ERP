@@ -51,6 +51,7 @@ import {
   getLatestSyncJob,
   getSyncJob,
   isActiveSyncJob,
+  resumeSyncJob,
   syncJobSummary,
   SYNC_JOB_POLL_MS,
   type SyncJob,
@@ -313,10 +314,19 @@ async function pollScoreSyncStatus() {
 function onVisibilityChange() {
   if (document.hidden) {
     clearSyncPollTimer()
+    clearSyncTimer('products')
+    clearSyncTimer('ratings')
     return
   }
   if (document.visibilityState === 'visible') void loadStoreOptions()
   if (rows.value.some(needsSyncPolling)) void pollScoreSyncStatus()
+  for (const kind of ['products', 'ratings'] as SyncJobKind[]) {
+    const state = syncStates[kind]
+    if (state.job && isActiveSyncJob(state.job) && syncTimers[kind] === null) {
+      state.loading = true
+      void pollSyncJob(kind, state.job.jobId)
+    }
+  }
 }
 
 const tableViewport = ref<HTMLDivElement | null>(null)
@@ -372,8 +382,7 @@ function inRatingRange(row: OnlineItem, value: string) {
   return true
 }
 function onAdvancedRatingChange() {
-  // 后端 rating 字段是文本精确匹配（OnlineProduct.rating 文本），不支持区间；
-  // 此处仅本地按区间过滤当前页，避免把 low/mid/high 发给后端造成零结果。WS3 补区间字段后改服务端过滤。
+  // 后端按内容评分桶（low/mid/high/unrated）做全量服务端筛选；本地 sortedRows 仍做一次兜底过滤。
   clearSelectionWithNotice('切换评分筛选')
   load()
 }
@@ -440,7 +449,7 @@ function patchSortParams(params: Record<string, string | number>) {
   if (sort.key !== 'updated_at') { params.sortBy = sort.key; params.sortDir = sort.dir }
 }
 
-async function load(preserveSelection = false) {
+async function load(preserveSelection = false, refreshCounts = true) {
   const id = ++requestId
   loading.value = true
   error.value = ''
@@ -452,7 +461,7 @@ async function load(preserveSelection = false) {
     if (filters.group) params.group = filters.group
     if (filters.storeId) params.storeId = filters.storeId
     if (filters.keyword) params.keyword = filters.keyword
-    // 高级筛选 rating 区间为本页过滤（见 sortedRows），不发后端（后端 rating 为文本精确匹配）
+    if (advanced.rating) params.rating = advanced.rating
     patchSortParams(params)
     let response
     try {
@@ -470,7 +479,7 @@ async function load(preserveSelection = false) {
     total.value = response.data.total
     selected.value = preserveSelection ? new Set(rows.value.filter(row => selected.value.has(row.id)).map(row => row.id)) : new Set()
     scheduleSyncPoll()
-    void loadCounts()
+    if (refreshCounts) void loadCounts()
   } catch (e) {
     if (id === requestId) { error.value = (e as Error).message; rows.value = [] }
   } finally { if (id === requestId) loading.value = false }
@@ -482,7 +491,7 @@ async function loadCounts() {
   if (filters.group) params.group = filters.group
   if (filters.storeId) params.storeId = filters.storeId
   if (filters.keyword) params.keyword = filters.keyword
-  // count-by-filter 暂不带 rating 区间（本页过滤）；WS3 补 ratingMin/ratingMax 后再透传
+  if (advanced.rating) params.rating = advanced.rating
   try {
     const res = await http.get<{ stats: Record<string, number>; total: number; filteredTotal?: number }>(
       '/api/online-products/count-by-filter', { params },
@@ -1415,6 +1424,7 @@ const syncTimers: Record<SyncJobKind, ReturnType<typeof setTimeout> | null> = {
 }
 const syncNotifiedJob: Record<SyncJobKind, string> = { products: '', ratings: '' }
 const syncHandledJob: Record<SyncJobKind, string> = { products: '', ratings: '' }
+const syncPollErrors: Record<SyncJobKind, number> = { products: 0, ratings: 0 }
 
 function clearSyncTimer(kind: SyncJobKind) {
   const timer = syncTimers[kind]
@@ -1444,14 +1454,22 @@ function syncButtonLabel(kind: SyncJobKind): string {
     if (!job) return '同步中…'
     return `同步中 ${job.processed ?? 0}/${job.total ?? 0}（${syncPercent(kind)}%）`
   }
+  if (kind === 'ratings' && selected.value.size > 0) return `同步内容评级（所选 ${selected.value.size}）`
   if (state.job && ['failed', 'interrupted', 'partial'].includes(state.job.status)) return `重试${syncBaseLabel(kind)}`
   return syncBaseLabel(kind)
 }
 function syncButtonTitle(kind: SyncJobKind): string {
-  const base = kind === 'products'
+  let base = kind === 'products'
     ? '后台同步全部可同步店铺商品（逐店处理，跳过未授权/CK 失效店铺）'
     : '后台同步官方内容评级并回填列表（按店铺逐批处理）'
+  if (kind === 'ratings' && selected.value.size > 0) {
+    base = `仅同步当前勾选的 ${selected.value.size} 件商品官方内容评级（按店铺逐批处理）`
+  }
   const job = syncStates[kind].job
+  if (job && isActiveSyncJob(job)) {
+    const beat = job.heartbeatAt || job.updatedAt
+    if (beat) base += `；最后进度时间 ${beat}（长时间无变化可能在等待 Ozon 响应，刷新/重开页面会自动恢复轮询）`
+  }
   if (job && !isActiveSyncJob(job) && job.error) return `${base}；上次失败原因：${job.error}`
   return base
 }
@@ -1487,7 +1505,8 @@ async function handleSyncTerminal(kind: SyncJobKind, job: SyncJob, showToast: bo
     else toast(`${base}失败：${summary}${reason}`, 'error')
   }
   try {
-    await load()
+    // 列表、计数、概览、店铺选项各刷新一次：避免 load() 内部再重复拉一次计数。
+    await load(true, false)
     await Promise.all([loadCounts(), loadOverview(), loadStoreOptions()])
   } catch { /* 刷新失败不覆盖任务终态提示 */ }
 }
@@ -1518,6 +1537,7 @@ async function pollSyncJob(kind: SyncJobKind, jobId: string) {
     if (state.job?.jobId !== jobId) return
     state.job = job
     state.error = ''
+    syncPollErrors[kind] = 0
     if (isActiveSyncJob(job)) {
       state.loading = true
       scheduleSyncJobPoll(kind, jobId, SYNC_JOB_POLL_MS)
@@ -1527,23 +1547,34 @@ async function pollSyncJob(kind: SyncJobKind, jobId: string) {
   } catch (e) {
     if (state.job?.jobId !== jobId) return
     state.error = (e as Error)?.message || String(e)
+    syncPollErrors[kind] += 1
     if (state.job && isActiveSyncJob(state.job)) {
-      // 轮询瞬时失败继续退避轮询，不伪造终态。
-      scheduleSyncJobPoll(kind, jobId, SYNC_JOB_POLL_MS * 2)
+      // 轮询瞬时失败继续退避轮询（封顶 10s），不伪造终态也不停止轮询。
+      const delay = Math.min(SYNC_JOB_POLL_MS * (2 ** Math.min(syncPollErrors[kind], 3)), 10000)
+      scheduleSyncJobPoll(kind, jobId, delay)
     } else {
       state.loading = false
       toast(`读取同步任务进度失败：${state.error}`, 'error')
     }
   }
 }
-async function startSyncJob(kind: SyncJobKind) {
+async function startSyncJob(kind: SyncJobKind, ids?: number[] | null) {
   if (syncBusy(kind)) return
   const state = syncStates[kind]
   state.loading = true
   state.error = ''
   syncNotifiedJob[kind] = ''
+  syncPollErrors[kind] = 0
+  const selectedIds = ids ?? (kind === 'ratings' && selected.value.size > 0 ? [...selected.value] : null)
+  const previous = state.job
+  const canResume = kind === 'ratings'
+    && !selectedIds
+    && !!previous
+    && ['failed', 'partial', 'interrupted', 'cancelled'].includes(previous.status)
   try {
-    const job = await createSyncJob(kind)
+    const job = canResume && previous
+      ? await resumeSyncJob(previous.jobId)
+      : await createSyncJob(kind, undefined, selectedIds)
     state.job = job
     if (isActiveSyncJob(job)) {
       state.loading = true
@@ -1577,7 +1608,11 @@ async function restoreSyncJobs() {
   }
 }
 function syncAll() { void startSyncJob('products') }
-function syncContentScores() { void startSyncJob('ratings') }
+function syncContentScores() {
+  // 有勾选行时只同步所选商品评级；未勾选时全量同步。
+  const ids = selected.value.size > 0 ? [...selected.value] : null
+  void startSyncJob('ratings', ids)
+}
 
 /** 轻量批量同步商品状态与问题（只拉 info/list，不拉价格库存评级）。 */
 async function syncStatus() {
@@ -1622,17 +1657,27 @@ async function exportCsv() {
   if (exporting.value) return
   exporting.value = true
   try {
-    const params: Record<string, string | number> = { page: 1, pageSize: 5000 }
-    if (activeStatus.value) params.status = activeStatus.value
-    if (filters.group) params.group = filters.group
-    if (filters.storeId) params.storeId = filters.storeId
-    if (filters.keyword) params.keyword = filters.keyword
-    const response = await http.get<{ list: OnlineItem[]; total: number }>('/api/online-products', { params })
-    const all = response.data.list || []
+    const baseParams: Record<string, string | number> = { pageSize: 1000 }
+    if (activeStatus.value) baseParams.status = activeStatus.value
+    if (filters.group) baseParams.group = filters.group
+    if (filters.storeId) baseParams.storeId = filters.storeId
+    if (filters.keyword) baseParams.keyword = filters.keyword
+    if (advanced.rating) baseParams.rating = advanced.rating
+    patchSortParams(baseParams)
+    // 导出按当前筛选/排序分页拉全量（每页 1000），不再受单次 5000 上限截断。
+    const all: OnlineItem[] = []
+    let exportTotal = 0
+    for (let exportPage = 1; exportPage <= 1000; exportPage += 1) {
+      const response = await http.get<{ list: OnlineItem[]; total: number }>('/api/online-products', {
+        params: { ...baseParams, page: exportPage },
+      })
+      const pageRows = response.data.list || []
+      exportTotal = response.data.total || exportTotal
+      all.push(...pageRows)
+      if (!pageRows.length || all.length >= exportTotal) break
+      if (pageRows.length < Number(baseParams.pageSize)) break
+    }
     if (!all.length) { toast('当前筛选条件下没有可导出的商品', 'info'); return }
-    // 导出截断提示（v2 M10 P1）：后端 pageSize 上限 5000，超限时明确告知只导出前 5000 条。
-    const exportTotal = response.data.total || all.length
-    if (exportTotal > all.length) toast(`当前筛选 ${exportTotal} 条，导出上限 5000 条，本次导出前 ${all.length} 条`, 'info')
     const esc = (v: unknown) => {
       const s = v == null ? '' : String(v)
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
@@ -1640,7 +1685,7 @@ async function exportCsv() {
     const header = ['ID', 'SKU', '标题', '分组', '内容评分', '状态', '问题摘要', '销售价格', '划线价格', '促销价格', '对手价格', '最低价格', '最低价有效期', '价格指数', '销量', '库存', '分仓明细', '店铺', '人员', '时间']
     const lines = [header.join(',')]
     for (const p of all) {
-      lines.push([p.id, p.sku, p.title, p.group, p.contentScore, statusLabel(p.status, p.statusLabel), issueSummary(p),
+      lines.push([p.id, p.sku, p.title, p.group, p.contentScore == null ? '未评级' : p.contentScore, statusLabel(p.status, p.statusLabel), issueSummary(p),
         saleOf(p), oldOf(p), promoOf(p), competitorOf(p) ?? '', minOf(p) ?? '', minValidOf(p), priceIndexTag(p)?.text || '', p.sales, p.stock, stocksText(p), p.store, p.publisher, p.time].map(esc).join(','))
     }
     const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })
@@ -1889,7 +1934,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="showAdvanced" class="advanced-filters">
-      <label class="advanced-field">内容评分区间（本页过滤）
+      <label class="advanced-field">内容评分区间（全量筛选）
         <select v-model="advanced.rating" @change="onAdvancedRatingChange">
           <option value="">不限</option>
           <option value="low">低分 &lt;50</option>
@@ -1898,7 +1943,7 @@ onBeforeUnmount(() => {
           <option value="unrated">未评级</option>
         </select>
       </label>
-      <span class="advanced-hint">后端 rating 仅支持文本精确匹配，区间筛选当前为本页过滤（见报告 WS3 对接）；库存/价格区间同理待后端字段。</span>
+      <span class="advanced-hint">按官方内容评分服务端全量筛选、排序与导出；未评级商品单列“未评级”，不会混入已评分结果。</span>
     </div>
 
     <div class="tabs">
@@ -2021,6 +2066,7 @@ onBeforeUnmount(() => {
                 {{ rowSyncState(row) === 'failed' ? '同步失败' : '预计' }}
               </span>
               <span v-else-if="ringScore(row) != null" class="ring-level" :title="`${scoreLevel(Number(ringScore(row)))}（${scoreText(ringScore(row))} 分）`">{{ scoreLevel(Number(ringScore(row))) }}</span>
+              <span v-else class="ring-unrated" title="未评级：尚未同步官方内容评分，或 Ozon 未返回该商品评分">未评级</span>
               </div>
             </td>
             <td v-if="visibleColumns.optimization" class="optimization-col">
@@ -2459,6 +2505,7 @@ th.actions-col{background:#fafbfc;z-index:3}
 .ring-expect{color:#d98200;font-size:12px;line-height:1.25;font-variant-numeric:tabular-nums;cursor:default}
 .ring-expect.failed{color:#a82b2b}
 .ring-level{font-size:11px;color:#8492a6;line-height:1.25}
+.ring-unrated{font-size:11px;color:#a3aebd;line-height:1.25;cursor:default}
 .ring-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:42px;height:42px;padding:0;border:0;background:transparent;cursor:pointer;border-radius:50%;transition:background .15s}
 .ring-btn:hover{background:#f2f7ff}
 .ring-btn:focus-visible{outline:2px solid #1a73e8;outline-offset:1px}

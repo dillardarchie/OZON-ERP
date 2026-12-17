@@ -892,20 +892,65 @@ def get_product_description(
     return result.get("result", {}) or {}
 
 
+def extract_positive_skus(value) -> list[int]:
+    """把 SKU 字段（单值/列表/字符串/数字）归一为去重后的正整数 SKU 列表。
+
+    Ozon ``/v1/product/rating-by-sku`` 要求 ``skus`` 为正整数；``sku=0`` 占位
+    （未发布/错误商品）或负数会让整批请求直接 400，必须在此过滤。
+    """
+    found: list[int] = []
+
+    def walk(raw) -> None:
+        if raw is None or isinstance(raw, bool):
+            return
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            for item in raw:
+                walk(item)
+            return
+        if isinstance(raw, int):
+            if raw > 0:
+                found.append(raw)
+            return
+        if isinstance(raw, float):
+            if raw.is_integer() and raw > 0:
+                found.append(int(raw))
+            return
+        text = str(raw).strip()
+        if text.isdigit():
+            number = int(text)
+            if number > 0:
+                found.append(number)
+
+    walk(value)
+    result: list[int] = []
+    seen: set[int] = set()
+    for sku in found:
+        if sku not in seen:
+            seen.add(sku)
+            result.append(sku)
+    return result
+
+
+_RATING_BY_SKU_LIMIT = 100
+
+
 def get_product_content_ratings(skus, client_id=None, api_key=None):
-    normalized = []
-    for sku in skus or []:
-        try:
-            normalized.append(int(sku))
-        except (TypeError, ValueError):
-            continue
+    """读取官方内容评级；过滤非法 SKU，并按 Ozon 上限 100 个/批自动分批，绝不静默截断。"""
+    normalized = extract_positive_skus(skus)
     if not normalized:
         return []
-    data = _call_ozon_api("/v1/product/rating-by-sku", {"skus": normalized[:100]}, client_id, api_key)
-    result = data.get("result", data)
-    if isinstance(result, dict):
-        return result.get("products") or result.get("items") or result.get("ratings") or []
-    return result if isinstance(result, list) else []
+    rows: list[Any] = []
+    for offset in range(0, len(normalized), _RATING_BY_SKU_LIMIT):
+        chunk = normalized[offset : offset + _RATING_BY_SKU_LIMIT]
+        data = _call_ozon_api("/v1/product/rating-by-sku", {"skus": chunk}, client_id, api_key)
+        result = data.get("result", data)
+        if isinstance(result, dict):
+            part = result.get("products") or result.get("items") or result.get("ratings") or []
+        else:
+            part = result if isinstance(result, list) else []
+        if isinstance(part, list):
+            rows.extend(part)
+    return rows
 
 
 def get_product_prices(offer_ids=None, product_ids=None, client_id=None, api_key=None, limit: int = 1000):
@@ -1196,19 +1241,16 @@ def resolve_primary_sku(product_id=None, offer_id=None, client_id=None, api_key=
         info = rows[0] if rows else {}
     if not info:
         return None
-    for candidate in (info.get("sku"), info.get("fbo_sku"), info.get("fbs_sku")):
-        try:
-            if candidate:
-                return int(candidate)
-        except (TypeError, ValueError):
-            continue
+    for key in ("sku", "fbo_sku", "fbs_sku"):
+        candidates = extract_positive_skus(info.get(key))
+        if candidates:
+            return candidates[0]
     for source in info.get("sources") or []:
-        try:
-            sku = int(source.get("sku"))
-        except (TypeError, ValueError):
+        if not isinstance(source, dict):
             continue
-        if sku:
-            return sku
+        candidates = extract_positive_skus(source.get("sku"))
+        if candidates:
+            return candidates[0]
     return None
 
 

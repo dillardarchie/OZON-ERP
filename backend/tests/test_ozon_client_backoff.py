@@ -172,3 +172,30 @@ def test_cache_file_write_is_atomic_and_thread_safe(tmp_path, monkeypatch):
         json.loads(path.read_text(encoding="utf-8"))
     assert not list(tmp_path.glob("*.tmp"))
     ozon_client.clear_memory_cache()
+
+
+def test_rating_by_sku_filters_invalid_and_chunks_without_truncation(monkeypatch):
+    captured = []
+
+    def fake_call(endpoint, body, client_id=None, api_key=None, **kwargs):
+        captured.append(body["skus"])
+        return {"products": [{"sku": sku, "rating": 70.0} for sku in body["skus"]]}
+
+    monkeypatch.setattr(ozon_client, "_call_ozon_api", fake_call)
+    raw = [0, -3, "", "abc", 0.0, True, " 101 ", 101, [102, 0, "103"], {"x": 1}]
+    raw.extend(range(1000, 1220))
+    rows = ozon_client.get_product_content_ratings(raw, client_id="cid", api_key="key")
+
+    assert all(len(chunk) <= 100 for chunk in captured)
+    assert len(captured) >= 3
+    flattened = [sku for chunk in captured for sku in chunk]
+    assert len(flattened) == len(set(flattened))
+    assert 0 not in flattened and all(sku > 0 for sku in flattened)
+    assert {101, 102, 103}.issubset(set(flattened))
+    assert set(range(1000, 1220)).issubset(set(flattened))
+    # 返回行拼接完整，不因 >100 被静默截断
+    assert {row["sku"] for row in rows} == set(flattened)
+
+    captured.clear()
+    assert ozon_client.get_product_content_ratings([0, -1, "x"], client_id="cid", api_key="key") == []
+    assert captured == []

@@ -27,6 +27,12 @@ def _avoid_category_tree_network(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _fast_retry_sleep(monkeypatch):
+    """任务级只读重试退避在单元测试中不真正 sleep。"""
+    monkeypatch.setattr(sync_jobs, "_sleep", lambda _seconds: None)
+
+
 def _create_store(api_client, *, store_id="store-1", alias="测试店铺", client_id="cid-1",
                   api_key="key-1", auth_status="active", auth_type="api"):
     response = api_client.post(
@@ -501,7 +507,7 @@ def test_ratings_job_batch_exception_counts_failed_and_continues(api_env, monkey
 
     def flaky_info(ids, **kwargs):
         calls["n"] += 1
-        if calls["n"] == 1:
+        if calls["n"] <= sync_jobs.RATINGS_READ_RETRIES + 1:
             raise OzonAPIError("Ozon API 错误: timeout", 504)
         return [
             _ozon_info(pid, f"offer-{pid}", 8000 + int(str(pid).split("-")[-1]))
@@ -518,6 +524,10 @@ def test_ratings_job_batch_exception_counts_failed_and_continues(api_env, monkey
     assert body["failed"] == 100
     assert body["updated"] == 50
     assert "详情获取失败" in body["error"]
+    assert body["result"]["retries"] == sync_jobs.RATINGS_READ_RETRIES
+    # 首店失败批次写入检查点，可续跑重试失败项
+    checkpoint = body["result"]["ratingsCheckpoint"]
+    assert checkpoint["retryIds"]
 
 
 # ===== 取消 / 启动遗留 interrupted / 旧接口兼容 =====
@@ -587,3 +597,361 @@ def test_legacy_sync_endpoints_keep_response_contract(api_env, monkeypatch):
 
     ratings = client.post("/api/online-products/sync-content-scores").json()
     assert ratings == {"total": 1, "updated": 1, "unrated": 0, "failed": 0}
+
+# ===== ratings：全量分页、SKU 过滤/严格匹配、重试、续跑、勾选、多店隔离 =====
+
+
+def test_ratings_job_processes_over_1000_products_without_truncation_and_splits_batches(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store_a = _create_store(client, store_id="a", alias="店铺A", client_id="cid-a", api_key="key-a")
+    store_b = _create_store(client, store_id="b", alias="店铺B", client_id="cid-b", api_key="key-b")
+    rows_a = _seed_products(db, store_a["id"], 650, "A", store_name="店铺A")
+    rows_b = _seed_products(db, store_b["id"], 550, "B", store_name="店铺B")
+    expected_a = [row for row in rows_a if int(str(row.ozon_product_id).split("-")[-1]) % 60 != 0]
+    expected_b = [row for row in rows_b if int(str(row.ozon_product_id).split("-")[-1]) % 60 != 0]
+    db.close()
+
+    info_batch_sizes: dict[str, list[int]] = {}
+    rating_batches: list[tuple[str, int]] = []
+    seen_skus: list[int] = []
+
+    def fake_info(ids, client_id=None, **kwargs):
+        info_batch_sizes.setdefault(client_id, []).append(len(ids))
+        assert len(ids) <= 100
+        rows = []
+        for pid in ids:
+            prefix = str(pid).split("-")[0]
+            assert (prefix == "A" and client_id == "cid-a") or (prefix == "B" and client_id == "cid-b")
+            index = int(str(pid).split("-")[-1])
+            sku = 0 if index % 60 == 0 else (100000 if prefix == "A" else 200000) + index
+            rows.append(_ozon_info(pid, f"offer-{pid}", sku))
+        return rows
+
+    def fake_ratings(skus, client_id=None, **kwargs):
+        assert len(skus) <= 100
+        assert all(int(sku) > 0 for sku in skus)
+        rating_batches.append((client_id, len(skus)))
+        seen_skus.extend(int(sku) for sku in skus)
+        rows = []
+        for sku in skus:
+            rows.append({"sku": sku, "rating": 80.0, "groups": [
+                {"key": "media", "name": "media", "weight": 100, "rating": 80, "conditions": []},
+            ]})
+            rows.append({"sku": 999999999, "rating": 10.0})  # 本批外 SKU 必须忽略
+        return rows
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", fake_info)
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", fake_ratings)
+    body = client.post("/api/online-products/sync-jobs", json={"kind": "ratings"}).json()
+
+    assert body["total"] == 1200 and body["processed"] == 1200
+    assert body["updated"] == len(expected_a) + len(expected_b) == 1179
+    assert body["unrated"] == 21 and body["failed"] == 0
+    assert body["status"] == "succeeded"
+    assert sum(info_batch_sizes["cid-a"]) == 650 and sum(info_batch_sizes["cid-b"]) == 550
+    assert all(size <= 100 for sizes in info_batch_sizes.values() for size in sizes)
+    assert sum(size for _cid, size in rating_batches) == 1179
+    assert all(1 <= size <= 100 for _cid, size in rating_batches)
+    assert len(seen_skus) == len(set(seen_skus))
+    assert body["result"]["unratedBreakdown"] == {"noSku": 21, "notReturned": 0}
+    assert body["result"]["ratingsCheckpoint"]["completedStores"]
+    with api_env["factory"]() as check:
+        assert check.query(OnlineProduct).filter(OnlineProduct.content_score.is_not(None)).count() == 1179
+        assert check.query(OnlineProduct).filter(OnlineProduct.content_score.is_(None)).count() == 21
+
+
+def test_ratings_job_distinguishes_no_sku_unreturned_and_missing_info_and_handles_list_sku(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store = _create_store(client, store_id="s", alias="店铺S", client_id="cid-s", api_key="key-s")
+    _seed_products(db, store["id"], 5, "S", store_name="店铺S")
+    db.close()
+    sent_skus: list[int] = []
+
+    def fake_info(ids, **kwargs):
+        rows = []
+        for pid in ids:
+            index = int(str(pid).split("-")[-1])
+            if index == 0:
+                sku = 0
+            elif index == 1:
+                sku = [123456, 456789]  # 列表 SKU：首项无评分，次项有评分
+            elif index == 2:
+                sku = 777777
+            elif index == 4:
+                sku = -5
+            else:
+                continue  # index 3：Ozon 详情未返回
+            rows.append(_ozon_info(pid, f"offer-{pid}", sku))
+        return rows
+
+    def fake_ratings(skus, **kwargs):
+        sent_skus.extend(int(s) for s in skus)
+        out = [{"sku": 123456, "rating": None}]
+        if 456789 in [int(s) for s in skus]:
+            out.append({"sku": 456789, "rating": 77.5, "groups": []})
+        out.append({"sku": 999999, "rating": 88.0})  # 不在批次内，不能串给任何商品
+        return out
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", fake_info)
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", fake_ratings)
+    body = client.post("/api/online-products/sync-jobs", json={"kind": "ratings"}).json()
+
+    assert body["total"] == 5 and body["processed"] == 5
+    assert body["updated"] == 1
+    assert body["unrated"] == 3 and body["failed"] == 1
+    assert body["status"] == "partial"
+    assert body["result"]["unratedBreakdown"] == {"noSku": 2, "notReturned": 1}
+    assert "详情未返回" in body["error"]
+    assert all(sku > 0 for sku in sent_skus)
+    assert 0 not in sent_skus and -5 not in sent_skus
+    with api_env["factory"]() as check:
+        rows = {row.sku: row for row in check.query(OnlineProduct).all()}
+        assert rows["S-SKU-1"].content_score == 77.5
+        assert rows["S-SKU-1"].content_groups["rating"] == 77.5
+        for sku in ("S-SKU-0", "S-SKU-2", "S-SKU-3", "S-SKU-4"):
+            assert rows[sku].content_score is None
+
+
+def test_ratings_job_retries_transient_429_5xx_timeout_with_backoff_and_continues(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store_a = _create_store(client, store_id="a", alias="店铺A", client_id="cid-a", api_key="key-a")
+    store_b = _create_store(client, store_id="b", alias="店铺B", client_id="cid-b", api_key="key-b")
+    _seed_products(db, store_a["id"], 150, "A", store_name="店铺A")
+    _seed_products(db, store_b["id"], 50, "B", store_name="店铺B")
+    db.close()
+    delays: list[float] = []
+    monkeypatch.setattr(sync_jobs, "_sleep", lambda seconds: delays.append(seconds))
+    state = {"info_calls_a": 0, "rating_calls_b": 0}
+
+    def fake_info(ids, client_id=None, **kwargs):
+        if client_id == "cid-a":
+            state["info_calls_a"] += 1
+            if state["info_calls_a"] == 1:
+                raise OzonAPIError("rate limit", 429)
+            if state["info_calls_a"] == 2:
+                raise OzonAPIError("bad gateway", 502)
+        rows = []
+        for pid in ids:
+            prefix = str(pid).split("-")[0]
+            index = int(str(pid).split("-")[-1])
+            base = 100000 if prefix == "A" else 200000
+            rows.append(_ozon_info(pid, f"offer-{pid}", base + index))
+        return rows
+
+    def fake_ratings(skus, client_id=None, **kwargs):
+        if client_id == "cid-b":
+            state["rating_calls_b"] += 1
+            if state["rating_calls_b"] == 1:
+                raise TimeoutError("read timeout")
+        return [{"sku": sku, "rating": 85.0} for sku in skus]
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", fake_info)
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", fake_ratings)
+    body = client.post("/api/online-products/sync-jobs", json={"kind": "ratings"}).json()
+
+    assert body["status"] == "succeeded"
+    assert body["total"] == 200 and body["processed"] == 200
+    assert body["updated"] == 200 and body["unrated"] == 0 and body["failed"] == 0
+    assert body["result"]["retries"] == 3
+    assert delays == [1.0, 2.0, 1.0]
+    assert state["info_calls_a"] == 4 and state["rating_calls_b"] == 2
+
+
+def test_ratings_job_all_failed_after_bounded_retries_reports_failed(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store = _create_store(client)
+    _seed_products(db, store["id"], 50, "P")
+    db.close()
+    calls = {"n": 0}
+
+    def always_down(ids, **kwargs):
+        calls["n"] += 1
+        raise OzonAPIError("service unavailable", 503)
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", always_down)
+    body = client.post("/api/online-products/sync-jobs", json={"kind": "ratings"}).json()
+    assert body["status"] == "failed"
+    assert body["total"] == 50 and body["processed"] == 50
+    assert body["failed"] == 50 and body["updated"] == 0
+    assert body["result"]["retries"] == sync_jobs.RATINGS_READ_RETRIES
+    assert calls["n"] == sync_jobs.RATINGS_READ_RETRIES + 1
+    assert "详情获取失败" in body["error"]
+
+
+def test_ratings_job_resume_retries_only_failed_checkpoint_items(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store = _create_store(client)
+    _seed_products(db, store["id"], 250, "P")
+    db.close()
+    state = {"fail_first_batch": True, "resume_info_ids": []}
+
+    def fake_info(ids, **kwargs):
+        indices = [int(str(pid).split("-")[-1]) for pid in ids]
+        if state["fail_first_batch"] and min(indices) < 100:
+            raise OzonAPIError("timeout", 504)
+        if not state["fail_first_batch"]:
+            state["resume_info_ids"].extend(str(pid) for pid in ids)
+        return [
+            _ozon_info(pid, f"offer-{pid}", 8000 + int(str(pid).split("-")[-1]))
+            for pid in ids
+        ]
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", fake_info)
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", lambda skus, **kw: [
+        {"sku": sku, "rating": 75.0} for sku in skus
+    ])
+    first = client.post("/api/online-products/sync-jobs", json={"kind": "ratings"}).json()
+    assert first["status"] == "partial"
+    assert first["total"] == 250 and first["processed"] == 250
+    assert first["updated"] == 150 and first["failed"] == 100
+    checkpoint = first["result"]["ratingsCheckpoint"]
+    assert checkpoint["retryIds"]
+    failed_local_ids = checkpoint["retryIds"][str(store["id"])]
+    assert len(failed_local_ids) == 100
+    with api_env["factory"]() as check:
+        assert check.query(OnlineProduct).filter(OnlineProduct.content_score.is_not(None)).count() == 150
+
+    state["fail_first_batch"] = False
+    response = client.post(f"/api/online-products/sync-jobs/{first['jobId']}/resume")
+    assert response.status_code == 202, response.text
+    resumed = response.json()
+    assert resumed["jobId"] != first["jobId"]
+    assert resumed["status"] == "succeeded"
+    assert resumed["total"] == 100 and resumed["processed"] == 100
+    assert resumed["updated"] == 100 and resumed["failed"] == 0
+    assert resumed["result"]["resumedFromJobId"] == first["jobId"]
+    assert len(state["resume_info_ids"]) == 100
+    with api_env["factory"]() as check:
+        assert check.query(OnlineProduct).filter(OnlineProduct.content_score.is_not(None)).count() == 250
+        failed_local_ids_from_db = {
+            row.id for row in check.query(OnlineProduct).filter(
+                OnlineProduct.ozon_product_id.in_(
+                    [f"P-PID-{index}" for index in range(100)]
+                )
+            )
+        }
+        assert set(failed_local_ids) == failed_local_ids_from_db
+    # 已成功任务不能重复续跑
+    assert client.post(f"/api/online-products/sync-jobs/{resumed['jobId']}/resume").status_code == 409
+
+
+def test_ratings_job_selected_ids_only_and_products_resume_rejected(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store = _create_store(client)
+    rows = _seed_products(db, store["id"], 5, "P")
+    ids = [row.id for row in rows]
+    db.close()
+    sent_pids: list[str] = []
+
+    def fake_info(ids_, **kwargs):
+        sent_pids.extend(str(pid) for pid in ids_)
+        return [
+            _ozon_info(pid, f"offer-{pid}", 9000 + int(str(pid).split("-")[-1]))
+            for pid in ids_
+        ]
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", fake_info)
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", lambda skus, **kw: [
+        {"sku": sku, "rating": 66.0} for sku in skus
+    ])
+    body = client.post(
+        "/api/online-products/sync-jobs",
+        json={"kind": "ratings", "ids": [ids[0], ids[2], 999999]},
+    ).json()
+    assert body["total"] == 2 and body["updated"] == 2 and body["status"] == "succeeded"
+    assert set(sent_pids) == {"P-PID-0", "P-PID-2"}
+    with api_env["factory"]() as check:
+        rows_by_sku = {row.sku: row for row in check.query(OnlineProduct).all()}
+        assert rows_by_sku["P-SKU-0"].content_score == 66.0
+        assert rows_by_sku["P-SKU-2"].content_score == 66.0
+        for index in (1, 3, 4):
+            assert rows_by_sku[f"P-SKU-{index}"].content_score is None
+
+    # 手动构造一个 products 任务用于验证语义拒绝（不改 products 逻辑）
+    monkeypatch.setattr(ozon_client, "list_all_products", lambda **kw: [])
+    prod = client.post("/api/online-products/sync-jobs", json={"kind": "products"}).json()
+    assert prod["status"] in ("succeeded", "partial", "failed")
+    assert client.post(f"/api/online-products/sync-jobs/{prod['jobId']}/resume").status_code in (400, 409)
+    assert client.post("/api/online-products/sync-jobs/missing/resume").status_code == 404
+
+
+def test_ratings_job_isolates_same_product_id_across_stores(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store_a = _create_store(client, store_id="a", alias="店铺A", client_id="cid-a", api_key="key-a")
+    store_b = _create_store(client, store_id="b", alias="店铺B", client_id="cid-b", api_key="key-b")
+    db.add_all([
+        OnlineProduct(sku="OFF-A", title="A", status="onsale", store="店铺A", store_id=store_a["id"],
+                      ozon_product_id="999", ozon_offer_id="OFF-A"),
+        OnlineProduct(sku="OFF-B", title="B", status="onsale", store="店铺B", store_id=store_b["id"],
+                      ozon_product_id="999", ozon_offer_id="OFF-B"),
+    ])
+    db.commit()
+    db.close()
+
+    def fake_info(ids, client_id=None, **kwargs):
+        sku = 111 if client_id == "cid-a" else 222
+        return [_ozon_info(pid, f"offer-{client_id}", sku) for pid in ids]
+
+    def fake_ratings(skus, client_id=None, **kwargs):
+        assert skus == [111] if client_id == "cid-a" else skus == [222]
+        return [{"sku": sku, "rating": 90.0 if client_id == "cid-a" else 60.0} for sku in skus]
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", fake_info)
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", fake_ratings)
+    body = client.post("/api/online-products/sync-jobs", json={"kind": "ratings"}).json()
+    assert body["status"] == "succeeded" and body["updated"] == 2
+    with api_env["factory"]() as check:
+        by_sku = {row.sku: row for row in check.query(OnlineProduct).all()}
+        assert by_sku["OFF-A"].content_score == 90.0
+        assert by_sku["OFF-B"].content_score == 60.0
+
+
+def test_ratings_job_single_item_write_failure_does_not_poison_batch_and_can_resume(api_env, monkeypatch):
+    client = api_env["client"]
+    db = api_env["factory"]()
+    _sync_worker(monkeypatch)
+    store = _create_store(client)
+    _seed_products(db, store["id"], 3, "P")
+    db.close()
+    real_apply = sync_jobs._apply_rating_to_product
+    state = {"failed_once": False}
+
+    def flaky_apply(session, product, payload):
+        if product.get("ozonProductId") == "P-PID-1" and not state["failed_once"]:
+            state["failed_once"] = True
+            raise RuntimeError("模拟单条写入异常")
+        return real_apply(session, product, payload)
+
+    monkeypatch.setattr(ozon_client, "get_product_info_list", lambda ids, **kw: [
+        _ozon_info(pid, f"offer-{pid}", 8000 + int(str(pid).split("-")[-1])) for pid in ids
+    ])
+    monkeypatch.setattr(ozon_client, "get_product_content_ratings", lambda skus, **kw: [
+        {"sku": sku, "rating": 71.0} for sku in skus
+    ])
+    monkeypatch.setattr(sync_jobs, "_apply_rating_to_product", flaky_apply)
+    body = client.post("/api/online-products/sync-jobs", json={"kind": "ratings"}).json()
+    assert body["status"] == "partial"
+    assert body["total"] == 3 and body["processed"] == 3
+    assert body["updated"] == 2 and body["failed"] == 1
+    assert "评级写入失败" in body["error"]
+    checkpoint = body["result"]["ratingsCheckpoint"]
+    assert len(checkpoint["retryIds"][str(store["id"])]) == 1
+    with api_env["factory"]() as check:
+        rows = {row.sku: row for row in check.query(OnlineProduct).all()}
+        assert rows["P-SKU-0"].content_score == 71.0
+        assert rows["P-SKU-1"].content_score is None
+        assert rows["P-SKU-2"].content_score == 71.0
