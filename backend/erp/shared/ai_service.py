@@ -15,14 +15,71 @@ import io
 import json
 import os
 import threading
+import time
 import urllib.request
 from typing import Any
 
+from ..core import config as _core_config
+from . import concurrency as _concurrency
 from .ai_config import AI_USER_AGENT, get_ai_config
 from .ai_protocol import complete
 
 LANGS = {'ru': '俄语', 'en': '英语', 'de': '德语', 'zh': '中文'}
 _LAST_META = threading.local()
+
+# Provider-level short cooldown after repeated 429/503 responses.  Only new
+# calls wait; already-running calls keep their own protocol retry/backoff.
+_RATE_LIMIT_LOCK = threading.Lock()
+_AI_429_EVENTS: dict[str, list[float]] = {}
+_AI_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _rate_limit_settings() -> tuple[int, float, float]:
+    threshold = _core_config.env_int("AI_RATE_LIMIT_429_THRESHOLD", 5, 1, 100)
+    window = _core_config.env_float("AI_RATE_LIMIT_WINDOW_SECONDS", 60.0, 0.1, 600.0)
+    cooldown = _core_config.env_float("AI_RATE_LIMIT_COOLDOWN_SECONDS", 15.0, 0.0, 300.0)
+    return threshold, window, cooldown
+
+
+def _note_ai_rate_limit(provider: str, now: float | None = None) -> None:
+    key = str(provider or "default")
+    threshold, window, cooldown = _rate_limit_settings()
+    moment = time.monotonic() if now is None else float(now)
+    with _RATE_LIMIT_LOCK:
+        events = [stamp for stamp in _AI_429_EVENTS.get(key, []) if moment - stamp <= window]
+        events.append(moment)
+        if len(events) >= threshold:
+            _AI_COOLDOWN_UNTIL[key] = moment + cooldown
+            events = []
+        _AI_429_EVENTS[key] = events
+
+
+def _note_ai_success(provider: str) -> None:
+    key = str(provider or "default")
+    with _RATE_LIMIT_LOCK:
+        _AI_429_EVENTS.pop(key, None)
+
+
+def _wait_ai_cooldown(provider: str) -> None:
+    key = str(provider or "default")
+    with _RATE_LIMIT_LOCK:
+        until = _AI_COOLDOWN_UNTIL.get(key, 0.0)
+    remaining = until - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
+
+
+def _cooldown_remaining(provider: str) -> float:
+    key = str(provider or "default")
+    with _RATE_LIMIT_LOCK:
+        until = _AI_COOLDOWN_UNTIL.get(key, 0.0)
+    return max(0.0, until - time.monotonic())
+
+
+def reset_ai_rate_limit_state() -> None:
+    with _RATE_LIMIT_LOCK:
+        _AI_429_EVENTS.clear()
+        _AI_COOLDOWN_UNTIL.clear()
 
 MAX_DELIVERED_IMAGES = 4
 MAX_IMAGE_BYTES = 6_000_000
@@ -258,10 +315,40 @@ def generate(content_type, text, params=None):
     timeout = float(timeout_param) if timeout_param else (180 if optimizing else 30)
     temperature = float(temperature_param) if temperature_param is not None else (0.2 if optimizing else 0.7)
     _reset_meta()
-    result = complete(
-        cfg, [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
-        max_tokens=max_tokens, temperature=temperature, timeout=timeout, retries=retries,
-    )
+    provider_key = str(cfg.get("provider") or cfg.get("base_url") or "default")
+    purpose_key = "vision" if str(purpose or "").lower() == "vision" else "text"
+    limits = _concurrency.limits()
+    if purpose_key == "vision":
+        purpose_gate = ("ai_vision", None, int(limits["aiVision"]))
+    else:
+        purpose_gate = ("ai_text", None, int(limits["aiText"]))
+    _wait_ai_cooldown(provider_key)
+    noted = {"count": 0}
+
+    def _on_rate_limit(code: int, retry_after: float | None) -> None:
+        if int(code) != 429:
+            return
+        noted["count"] += 1
+        _note_ai_rate_limit(provider_key)
+
+    try:
+        with _concurrency.multi_slots([
+            ("ai_provider", provider_key, int(limits["aiProvider"])),
+            purpose_gate,
+        ]):
+            try:
+                result = complete(
+                    cfg, [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
+                    max_tokens=max_tokens, temperature=temperature, timeout=timeout, retries=retries,
+                    on_rate_limit=_on_rate_limit,
+                )
+            except Exception as exc:
+                if "429" in str(exc) and noted["count"] == 0:
+                    _note_ai_rate_limit(provider_key)
+                raise
+    except _concurrency.GateTimeoutError as exc:
+        raise RuntimeError(f"AI 并发闸门等待超时：{exc}") from exc
+    _note_ai_success(provider_key)
     meta = {
         "provider": str(cfg.get("provider") or ""),
         "configuredModel": str(cfg.get("model") or ""),

@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Any, Callable
 
 import requests
 
 from ..core.config import BACKEND_DIR
+from . import concurrency as _concurrency
 
 OZON_API_BASE = "https://api-seller.ozon.ru"
 
@@ -25,6 +27,50 @@ CACHE_DIR = BACKEND_DIR / "data" / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 _memory_cache: dict[str, dict[str, Any]] = {}
+_memory_cache_lock = threading.RLock()
+
+# Endpoint side-effect classification: unknown endpoints default to a single
+# attempt so a newly added write can never be auto-retried accidentally.
+_WRITE_ENDPOINTS = {
+    "/v3/product/import",
+    "/v1/product/attributes/update",
+    "/v1/product/archive",
+    "/v1/product/unarchive",
+    "/v1/product/import/prices",
+    "/v2/products/stocks",
+    "/v4/posting/fbs/ship",
+    "/v2/posting/fbs/cancel",
+}
+_READ_ENDPOINTS = {
+    "/v1/description-category/tree",
+    "/v1/description-category/attribute",
+    "/v1/description-category/attribute/values",
+    "/v1/description-category/attribute/values/search",
+    "/v1/product/import/info",
+    "/v3/product/info/list",
+    "/v4/product/info/attributes",
+    "/v1/product/info/description",
+    "/v1/product/rating-by-sku",
+    "/v5/product/info/prices",
+    "/v4/product/info/stocks",
+    "/v4/product/info/limit",
+    "/v3/product/list",
+    "/v2/warehouse/list",
+    "/v1/roles",
+    "/v1/finance/cash-flow-statement/list",
+    "/v3/posting/fbs/list",
+    "/v3/posting/fbs/get",
+}
+_READ_RETRY_STATUSES = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+
+
+def endpoint_mode(endpoint: str) -> str:
+    path = str(endpoint or "").split("?", 1)[0].rstrip("/")
+    if path in _WRITE_ENDPOINTS:
+        return "write"
+    if path in _READ_ENDPOINTS:
+        return "read"
+    return "unknown"
 
 CACHE_TTL = {
     "category_tree": 3600 * 24,
@@ -86,56 +132,89 @@ def _call_ozon_api(
     }
 
     url = f"{OZON_API_BASE}{endpoint}"
+    mode = endpoint_mode(endpoint)
     last_error: str | None = None
-    attempts = max(1, int(max_attempts))
-    for attempt in range(attempts):
-        try:
-            # 显式禁用环境代理（HTTP_PROXY/HTTPS_PROXY）。本机 Clash 的 7897
-            # 端口能连 Google，但对 api-seller.ozon.ru 会在 TLS 握手阶段被断开；
-            # 直连 Ozon 反而正常。Ozon OpenAPI 必须走直连，不能继承系统代理。
-            resp = requests.post(
-                url,
-                json=body,
-                headers=headers,
-                timeout=timeout,
-                proxies={"http": None, "https": None},
-            )
-            try:
-                data = resp.json()
-            except ValueError:
-                # 响应不是 JSON（网关错误页/空响应/被中间层改写）：保留原始文本便于定位，
-                # 并给出可读错误，避免笼统的“请求异常: Extra data ...”。
-                snippet = (resp.text or "")[:300]
-                raise OzonAPIError(
-                    f"Ozon 返回非 JSON 响应（HTTP {resp.status_code}）：{snippet}", resp.status_code or 502
-                ) from None
-            if resp.status_code != 200:
-                raise OzonAPIError(f"Ozon API 错误: {data.get('message', resp.text)}", resp.status_code)
-            return data
-        except requests.exceptions.Timeout:
-            last_error = "Ozon API 请求超时"
-        except requests.exceptions.ConnectionError:
-            last_error = "无法连接 Ozon API 服务器"
-        except OzonAPIError:
-            raise
-        except requests.exceptions.RequestException as exc:
-            raise OzonAPIError(f"请求异常: {exc}") from None
-        if attempt < attempts - 1:
-            time.sleep(1.5 if attempt == 0 else 4.0)
-    if attempts == 1:
-        raise OzonAPIError(f"{last_error}（未自动重试）") from None
-    raise OzonAPIError(f"{last_error}（已重试 {attempts} 次）") from None
+    # Writes and unknown endpoints are sent exactly once; only explicit READ
+    # endpoints use the caller's retry budget for 429/5xx backoff.
+    attempts = max(1, int(max_attempts)) if mode == "read" else 1
+    limits = _concurrency.limits()
+    store_key = str(client_id or "default")
+    slots: list[tuple[str, Any | None, int]] = [
+        ("ozon_global", None, int(limits["ozonGlobal"])),
+    ]
+    if mode == "read":
+        slots.append(("ozon_read", store_key, int(limits["ozonStoreRead"])))
+    elif mode == "write":
+        slots.append(("ozon_write", store_key, int(limits["ozonStoreWrite"])))
+
+    try:
+        with _concurrency.multi_slots(slots):
+            for attempt in range(attempts):
+                try:
+                    # 显式禁用环境代理（HTTP_PROXY/HTTPS_PROXY）。本机 Clash 的 7897
+                    # 端口能连 Google，但对 api-seller.ozon.ru 会在 TLS 握手阶段被断开；
+                    # 直连 Ozon 反而正常。Ozon OpenAPI 必须走直连，不能继承系统代理。
+                    resp = requests.post(
+                        url,
+                        json=body,
+                        headers=headers,
+                        timeout=timeout,
+                        proxies={"http": None, "https": None},
+                    )
+                    if resp.status_code != 200:
+                        retryable_status = resp.status_code in _READ_RETRY_STATUSES
+                        if mode == "read" and retryable_status and attempt < attempts - 1:
+                            headers_obj = getattr(resp, "headers", None) or {}
+                            retry_after = _concurrency.retry_after_seconds(
+                                headers_obj.get("Retry-After") if hasattr(headers_obj, "get") else None
+                            )
+                            time.sleep(_concurrency.adaptive_backoff(
+                                attempt, retry_after, base=1.0, cap=8.0
+                            ))
+                            continue
+                        try:
+                            data = resp.json()
+                        except ValueError:
+                            data = {}
+                        message = data.get("message", resp.text) if isinstance(data, dict) else resp.text
+                        raise OzonAPIError(f"Ozon API 错误: {message}", resp.status_code)
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        # 响应不是 JSON（网关错误页/空响应/被中间层改写）：保留原始文本便于定位，
+                        # 并给出可读错误，避免笼统的“请求异常: Extra data ...”。
+                        snippet = (resp.text or "")[:300]
+                        raise OzonAPIError(
+                            f"Ozon 返回非 JSON 响应（HTTP {resp.status_code}）：{snippet}", resp.status_code or 502
+                        ) from None
+                    return data
+                except requests.exceptions.Timeout:
+                    last_error = "Ozon API 请求超时"
+                except requests.exceptions.ConnectionError:
+                    last_error = "无法连接 Ozon API 服务器"
+                except OzonAPIError:
+                    raise
+                except requests.exceptions.RequestException as exc:
+                    raise OzonAPIError(f"请求异常: {exc}") from None
+                if attempt < attempts - 1:
+                    time.sleep(1.5 if attempt == 0 else 4.0)
+            if attempts == 1:
+                raise OzonAPIError(f"{last_error}（未自动重试）") from None
+            raise OzonAPIError(f"{last_error}（已重试 {attempts} 次）") from None
+    except _concurrency.GateTimeoutError as exc:
+        raise OzonAPIError(f"Ozon 并发闸门等待超时：{exc}", 503) from exc
 
 
 # ========== 内存 + 文件双级缓存 ==========
 
 
 def _cache_get(key: str, ttl: int | None = None) -> Any | None:
-    entry = _memory_cache.get(key)
-    if entry:
-        if entry["expire_at"] > time.time():
-            return entry["data"]
-        del _memory_cache[key]
+    with _memory_cache_lock:
+        entry = _memory_cache.get(key)
+        if entry:
+            if entry["expire_at"] > time.time():
+                return entry["data"]
+            _memory_cache.pop(key, None)
 
     path = CACHE_DIR / f"{key}.json"
     if path.exists():
@@ -143,25 +222,34 @@ def _cache_get(key: str, ttl: int | None = None) -> Any | None:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and "expire_at" in loaded:
                 if loaded["expire_at"] > time.time():
-                    _memory_cache[key] = loaded
+                    with _memory_cache_lock:
+                        _memory_cache[key] = loaded
                     return loaded["data"]
                 path.unlink(missing_ok=True)
                 return None
-            _memory_cache[key] = {"data": loaded, "expire_at": time.time() + (ttl or 3600)}
+            with _memory_cache_lock:
+                _memory_cache[key] = {"data": loaded, "expire_at": time.time() + (ttl or 3600)}
             return loaded
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             return None
     return None
 
 
 def _cache_set(key: str, data: Any, ttl: int | None = None) -> None:
     entry = {"data": data, "expire_at": time.time() + (ttl or 3600)}
-    _memory_cache[key] = entry
+    with _memory_cache_lock:
+        _memory_cache[key] = entry
     path = CACHE_DIR / f"{key}.json"
+    tmp_path = CACHE_DIR / f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        path.write_text(json.dumps(entry, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.write_text(json.dumps(entry, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, path)
     except Exception:
-        pass  # 文件写入失败不影响功能
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        # 文件写入失败不影响功能
 
 
 def _cache_get_with_language_alias(cache_key: str, language: str, ttl: int | None = None) -> Any | None:
@@ -184,7 +272,8 @@ def _cache_get_with_language_alias(cache_key: str, language: str, ttl: int | Non
 
 
 def clear_memory_cache() -> None:
-    _memory_cache.clear()
+    with _memory_cache_lock:
+        _memory_cache.clear()
 
 
 # ========== 类目 / 属性 / 字典值 ==========

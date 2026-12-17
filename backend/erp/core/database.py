@@ -13,7 +13,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from .config import SCHEMA_NAME, database_url
+from .config import SCHEMA_NAME, database_url, db_max_overflow, db_pool_size
 
 
 class Base(DeclarativeBase):
@@ -22,12 +22,16 @@ class Base(DeclarativeBase):
 
 @lru_cache(maxsize=4)
 def _engine(url: str) -> Engine:
-    return create_engine(
-        url,
-        pool_pre_ping=True,
-        pool_recycle=1800,
-        connect_args={"options": f"-csearch_path={SCHEMA_NAME},public"},
-    )
+    kwargs: dict = {
+        "pool_pre_ping": True,
+        "pool_recycle": 1800,
+        "connect_args": {"options": f"-csearch_path={SCHEMA_NAME},public"},
+    }
+    # PostgreSQL only: size the pool for parallel optimizer workers + polling.
+    if str(url).startswith("postgresql"):
+        kwargs["pool_size"] = db_pool_size()
+        kwargs["max_overflow"] = db_max_overflow()
+    return create_engine(url, **kwargs)
 
 
 def engine(url: str | None = None) -> Engine:

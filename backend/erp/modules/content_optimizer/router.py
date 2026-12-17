@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+from contextlib import ExitStack
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -9,6 +10,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ...core.database import get_session
+from ...shared import concurrency
+from ...shared.concurrency import GateTimeoutError
 from ...shared.ozon_client import OzonAPIError
 from ..online_products import attribute_edits, service as op_service
 from . import attribute_review, autofill, batch, media_plan, service
@@ -405,9 +408,35 @@ def optimize_one(body: OptimizeBody, session: Session = Depends(get_session)) ->
     item = op_service.find_by_id(session, body.id)
     if not item:
         raise HTTPException(404, "在线商品不存在")
-    result = service.optimize_one(session, item, body.flags)
-    session.commit()
-    return result
+    limits = concurrency.limits()
+    store_key = str(batch._lock_store_id(item.get("storeId")) or 0)  # noqa: SLF001
+    keys = batch.product_lock_keys(item)
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(concurrency.named_slot("content_optimizer_global", limits["batchGlobal"]))
+            stack.enter_context(concurrency.keyed_slot(
+                "content_optimizer_store", store_key, limits["batchPerStore"]
+            ))
+            if not batch.acquire_product_locks(session, keys, group_id="single", item_id=None):
+                raise HTTPException(409, detail={
+                    "message": "同商品/同 SKU 正在其他任务中处理，请等待完成或刷新历史后重试。",
+                    "duplicates": [{
+                        "id": int(item["id"]), "sku": str(item.get("sku") or ""),
+                        "offerId": str(item.get("ozonOfferId") or ""),
+                        "reason": "同商品或同 SKU 正在其他任务中处理",
+                    }],
+                })
+            try:
+                result = service.optimize_one(session, item, body.flags)
+                session.commit()
+                return result
+            finally:
+                try:
+                    batch.release_product_locks(session, keys, group_id="single", item_id=None)
+                except Exception:  # noqa: BLE001 - lease TTL is fallback
+                    session.rollback()
+    except GateTimeoutError as exc:
+        raise HTTPException(503, detail={"message": str(exc)}) from exc
 
 
 @router.post("/api/content-optimizer/batch", summary="批量优化（持久化后台编排）")
@@ -442,6 +471,11 @@ def start_batch(body: BatchBody, session: Session = Depends(get_session)) -> dic
     factory = _sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     try:
         started = batch.start_batch(factory, relevant_items, body.flags, item_flags=item_flags_map)
+    except batch.DuplicateActiveItemsError as exc:
+        raise HTTPException(409, detail={
+            "message": str(exc),
+            "duplicates": exc.duplicates,
+        }) from exc
     except batch.BatchDispatchError as exc:
         raise HTTPException(503, detail={
             "message": f"任务组已创建但后台执行启动失败：{exc}",
@@ -497,7 +531,19 @@ def ai_image_set(body: AiImageSetBody, session: Session = Depends(get_session)) 
         raise HTTPException(409, detail={"message": "套图生成前置条件未就绪", "checks": checks})
     from sqlalchemy.orm import sessionmaker as _sessionmaker
     factory = _sessionmaker(bind=session.get_bind(), expire_on_commit=False)
-    started = batch.start_batch(factory, items, flags)
+    try:
+        started = batch.start_batch(factory, items, flags)
+    except batch.DuplicateActiveItemsError as exc:
+        raise HTTPException(409, detail={
+            "message": str(exc),
+            "duplicates": exc.duplicates,
+        }) from exc
+    except batch.BatchDispatchError as exc:
+        raise HTTPException(503, detail={
+            "message": f"任务组已创建但后台执行启动失败：{exc}",
+            "groupId": exc.group_id,
+            "groupIds": [exc.group_id],
+        }) from exc
     started["templateId"] = template_id
     return started
 

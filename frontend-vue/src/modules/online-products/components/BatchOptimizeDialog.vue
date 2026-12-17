@@ -298,6 +298,9 @@ const hasTaskView = computed(() => {
 })
 const progressItems = computed<BatchProgressItem[]>(() => flow.progressList.value.flatMap((group) => group.items ?? []))
 const isRunning = computed(() => flow.isRunning.value)
+const runningCount = computed(() =>
+  flow.progressList.value.reduce((sum, group) => sum + num(group.running), 0),
+)
 const aggregateTotal = computed(() => flow.aggregateTotal.value || itemCount.value)
 const interrupted = computed(() => progressItems.value.filter((item) => item.status === 'interrupted').length)
 const pendingPlatform = computed(() => flow.progressList.value.reduce((sum, group) => sum + num(group.pending_submission), 0))
@@ -463,8 +466,28 @@ async function start() {
     })
     if (result?.partialError) startError.value = result.partialError
   } catch (error) {
-    const err = error as Error & { checks?: PreflightCheck[]; missingIds?: number[]; extraIds?: number[] }
+    const err = error as Error & {
+      checks?: PreflightCheck[]
+      missingIds?: number[]
+      extraIds?: number[]
+      duplicates?: Array<{ id: number; sku?: string; offerId?: string; reason?: string; groupId?: string }>
+    }
     if (err.checks) checks.value = err.checks
+    if (err.duplicates?.length) {
+      const detail = err.duplicates
+        .map((row) => row.offerId || row.sku || `#${row.id}`)
+        .join(', ')
+      checks.value = [
+        ...checks.value,
+        {
+          key: 'duplicate_active',
+          label: `${err.duplicates.length} 件正在其他任务中处理`,
+          ok: false,
+          required: true,
+          message: `请等待其他任务完成后再提交：${detail}`,
+        },
+      ]
+    }
     if (err.missingIds?.length || err.extraIds?.length) {
       checks.value = [
         ...checks.value,
@@ -718,7 +741,7 @@ onMounted(async () => {
             <div title="仍在排队或执行中的商品，全部结束后归零"><b>{{ pendingCount ?? '—' }}</b><span>待优化</span></div>
           </div>
           <div class="progress-card">
-            <div class="progress-line"><span>批量处理进度</span><span>{{ progressLabel }}</span></div>
+            <div class="progress-line"><span>批量处理进度</span><span>{{ progressLabel }}<template v-if="isRunning && runningCount > 0"> · 并行处理中 {{ runningCount }} 件</template></span></div>
             <div class="progress-bar" role="progressbar" aria-label="批量处理进度" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100">
               <span :style="{ width: `${percent}%` }"></span>
             </div>

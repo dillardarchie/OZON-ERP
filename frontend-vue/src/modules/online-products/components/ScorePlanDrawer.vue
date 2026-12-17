@@ -147,7 +147,8 @@ const flowProgressText = computed(() => {
   const done = groups.reduce((sum, item) => sum + num(item.done) + num(item.partial), 0)
   const total = groups.reduce((sum, item) => sum + num(item.total), 0)
   const failed = groups.reduce((sum, item) => sum + num(item.failed), 0)
-  return `${done}/${total} 完成 · 失败 ${failed}`
+  const running = groups.reduce((sum, item) => sum + num(item.running), 0)
+  return `${done}/${total} 完成 · 失败 ${failed}${running > 0 ? ` · 并行处理中 ${running} 件` : ''}`
 })
 
 const recheckRows = computed(() =>
