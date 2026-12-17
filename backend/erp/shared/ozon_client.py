@@ -401,6 +401,16 @@ def list_cash_flow(date_from: str, date_to: str, client_id=None, api_key=None):
     return _call_ozon_api("/v1/finance/cash-flow-statement/list", body, client_id, api_key)
 
 
+def get_finance_balance(date_from: str, date_to: str, client_id=None, api_key=None):
+    """/v1/finance/balance 余额（date_from/date_to 为 YYYY-MM-DD，窗口 <= 30 天）。
+
+    保留给后续从已废弃的 cash-flow-statement 接口迁移/容错使用；当前余额同步
+    仍走 list_cash_flow，以便沿用已实测确认的 currency_code/end_balance_amount 结构。
+    """
+    body = {"date_from": date_from, "date_to": date_to}
+    return _call_ozon_api("/v1/finance/balance", body, client_id, api_key)
+
+
 def update_prices(prices_items, client_id=None, api_key=None):
     """通过官方端点更新价格。若 /v1/product/import/prices 可用则优先使用，回退兼容。"""
     normalized_prices = []

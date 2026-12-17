@@ -149,20 +149,15 @@ def update_config(body: dict[str, Any], session: Session = Depends(get_session))
 
 @router.get("/exchange-rate", summary="当前 CNY→RUB 汇率")
 def get_exchange_rate(session: Session = Depends(get_session)) -> dict[str, Any]:
-    config = service.get_config_dict(session)
-    return {
-        "currencyFrom": "CNY",
-        "currencyTo": "RUB",
-        "rate": float(config.get("exchange_rate_cny_to_rub") or 12.5),
-    }
+    return service.get_exchange_rate_context(session)
 
 
 @router.post("/exchange-rate", summary="更新 CNY→RUB 汇率")
 def update_exchange_rate(
     body: ExchangeRateUpdate, session: Session = Depends(get_session)
 ) -> dict[str, Any]:
-    config = service.update_config(session, {"exchange_rate_cny_to_rub": body.rate})
-    return {"currencyFrom": "CNY", "currencyTo": "RUB", "rate": float(config["exchange_rate_cny_to_rub"])}
+    service.update_config(session, {"exchange_rate_cny_to_rub": body.rate})
+    return service.get_exchange_rate_context(session)
 
 
 # ===== 计算 =====
