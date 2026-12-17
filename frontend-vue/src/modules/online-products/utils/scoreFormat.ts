@@ -135,3 +135,60 @@ export function isEstimated(score: { ready?: boolean; source?: string; scoreSour
   if (score.source === 'estimated') return true
   return score.ready === false && score.source !== 'official'
 }
+
+/* ── 预计分自动同步：状态口径与文案纯函数（供列表/悬浮/进度/历史/测试共用） ── */
+
+export type ScoreSyncDisplayState = 'pending' | 'failed' | 'synced' | 'unchanged' | 'none'
+
+export interface ScoreSyncStatusLike {
+  scoreSynced?: boolean | null
+  scoreSyncState?: string | null
+  scoreExpected?: number | null
+  scoreActual?: number | null
+}
+
+export function scoreSyncStateOf(status: ScoreSyncStatusLike | undefined | null): ScoreSyncDisplayState {
+  if (!status) return 'none'
+  const raw = status.scoreSyncState
+  if (raw === 'synced' || raw === 'unchanged' || raw === 'failed') return raw
+  if (raw === 'pending' || raw === 'checking') return 'pending'
+  if (status.scoreSynced === true) return 'synced'
+  if (status.scoreExpected != null) return 'pending'
+  return 'none'
+}
+
+/** 预计值是否仍在等待/失败待重试（落定后不得再显示预计）。 */
+export function isProjectedSyncState(state: ScoreSyncDisplayState): boolean {
+  return state === 'pending' || state === 'failed'
+}
+
+export function scoreSyncLabel(state: ScoreSyncDisplayState): string {
+  if (state === 'pending') return '预计'
+  if (state === 'failed') return '同步失败'
+  if (state === 'synced') return '已同步'
+  if (state === 'unchanged') return '官方未变化'
+  return ''
+}
+
+/** 历史/进度里的同步状态说明；空串表示旧记录无同步状态。 */
+export function scoreSyncNote(state: ScoreSyncDisplayState): string {
+  if (state === 'pending') return '待同步'
+  if (state === 'failed') return '同步失败'
+  if (state === 'synced') return '已同步官方'
+  if (state === 'unchanged') return '官方未变化'
+  return ''
+}
+
+/** 从 "YYYY-MM-DD HH:MM:SS" 或 ISO 字符串提取 HH:mm（后端时间为本地 naive 时间，避免时区偏移）。 */
+export function formatSyncClock(value?: string | null): string {
+  if (!value) return ''
+  const match = String(value).match(/(\d{1,2}):(\d{2})/)
+  return match ? `${match[1].padStart(2, '0')}:${match[2]}` : ''
+}
+
+/** 解析后端 naive 本地时间字符串为毫秒时间戳；无效返回 null。 */
+export function parseSyncTime(value?: string | null): number | null {
+  if (!value) return null
+  const parsed = new Date(String(value).replace(' ', 'T')).getTime()
+  return Number.isNaN(parsed) ? null : parsed
+}

@@ -17,7 +17,7 @@ import AttributeCompletionDetails, { type AttributeCompletionReport } from './At
 import AttributeGroupRating, { type AttributeGroupResult, type AttributeWriteResult } from './AttributeGroupRating.vue'
 import MediaOptimizationDetails, { type MediaResults, type ScoreGroups } from './MediaOptimizationDetails.vue'
 import RichContentDraftDialog from './RichContentDraftDialog.vue'
-import { refreshHistoryOzonResult, type PreflightCheck } from '../api/contentOptimizer'
+import { refreshHistoryOzonResult, type HistoryRefreshResult, type PreflightCheck } from '../api/contentOptimizer'
 import { useScoreOptimizeFlow } from '../composables/useScoreOptimizeFlow'
 import { extractRichDraftRef, isRichDraftPending } from '../utils/richDraft'
 import {
@@ -32,7 +32,7 @@ import type {
   BatchProgressItem,
   OptimizeScopeItem,
 } from '../types'
-import { formatPoints, num } from '../utils/scoreFormat'
+import { formatPoints, num, scoreSyncStateOf } from '../utils/scoreFormat'
 
 const props = withDefaults(defineProps<{
   ids?: number[]
@@ -48,6 +48,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'finished', taskId?: string): void
+  (e: 'refreshed', payload: HistoryRefreshResult): void
   (e: 'draft-confirmed', payload: { draftId: number; status: string; taskId: string }): void
 }>()
 
@@ -413,13 +414,29 @@ async function refreshItem(item: BatchProgressItem) {
   if (id == null || refreshing.has(id)) return
   refreshing.add(id)
   try {
-    await refreshHistoryOzonResult(id)
+    const result = await refreshHistoryOzonResult(id)
+    emit('refreshed', result)
     await flow.pollOnce()
   } catch (error) {
     toast('刷新失败：' + ((error as Error)?.message || String(error)), 'error')
   } finally {
     refreshing.delete(id)
   }
+}
+
+function itemSyncState(it: BatchProgressItem) {
+  return scoreSyncStateOf({
+    scoreSynced: it.scoreSynced,
+    scoreSyncState: it.scoreSyncState,
+    scoreExpected: it.scoreExpected,
+    scoreActual: it.scoreActual,
+  })
+}
+
+function officialAfterScore(it: BatchProgressItem): number | null {
+  if (it.scoreSyncState === 'unchanged') return null
+  const value = it.ratingAfter ?? it.platformRating?.value ?? it.scoreActual
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
 function buildRequestBody(): { ids: number[]; flags: BatchOptimizeFlags; items: BatchItemAction[] } {
@@ -740,8 +757,15 @@ onMounted(async () => {
                     <td class="sku" :title="it.sku ? `SKU: ${it.sku}` : ''">{{ it.offerId || '—' }}</td>
                     <td><span class="ititle" :title="it.title">{{ it.title || '—' }}</span></td>
                     <td class="score">
-                      {{ it.ratingBefore ?? it.scoreBefore ?? '—' }}<template v-if="(it.ratingAfter ?? it.platformRating?.value) != null"> → {{ it.ratingAfter ?? it.platformRating?.value }}</template>
-                      <template v-else-if="it.scoreExpected != null"> → <em class="expect" title="约 5 分钟后同步官方内容评级">预计 {{ formatPoints(it.scoreExpected) }}</em></template>
+                      {{ it.ratingBefore ?? it.scoreBefore ?? '—' }}
+                      <template v-if="itemSyncState(it) === 'unchanged'">
+                        <em class="sync-note unchanged" title="已确认 Ozon 官方评分未变化">官方未变化</em>
+                      </template>
+                      <template v-else-if="officialAfterScore(it) != null"> → {{ formatPoints(officialAfterScore(it)) }}</template>
+                      <template v-else-if="it.scoreExpected != null && !it.scoreSynced">
+                        → <em class="expect" title="约 5 分钟后同步官方内容评级">预计 {{ formatPoints(it.scoreExpected) }}</em>
+                        <em v-if="itemSyncState(it) === 'failed'" class="sync-note failed" :title="it.scoreSyncError || '官方评分同步失败，可点击下方刷新重试'">同步失败</em>
+                      </template>
                     </td>
                     <td class="row-status"><span class="badge" :class="STATUS_META[displayStatusOf(it)]?.cls"><Loader2 v-if="it.status === 'running'" :size="11" class="spin" />{{ displayStatusOf(it) === 'pending_review' ? '富内容草稿待确认' : (displayStatusOf(it) === 'done' && (it.attributes as AttributeWriteResult | undefined)?.verifiedCount ? '写入已确认' : STATUS_META[displayStatusOf(it)]?.label || displayStatusOf(it)) }}</span></td>
                     <td class="inote">
@@ -894,6 +918,8 @@ onMounted(async () => {
 .done-banner b{display:block;font-size:13px;line-height:18px}
 .done-banner p{margin:2px 0 0;font-size:12px;line-height:17px;color:inherit;opacity:.85}
 .result-table .score .expect{font-style:normal;color:#8a5308;font-weight:700}
+.result-table .score .sync-note{display:block;font-style:normal;font-size:11px;font-weight:600;color:#257b46}
+.result-table .score .sync-note.failed{color:#a82b2b}
 .selection-summary>div{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}.selection-summary>div+div{border-left:1px solid #e1e9f3}.selection-summary b{font-size:21px;line-height:24px}.selection-summary>div:nth-child(2) b{color:#637993}.selection-summary>div:last-child b{color:#245fff}.selection-summary span,.stat span{font-size:11px;color:#8599b7;line-height:16px}
 .progress-card{padding:12px 14px 10px;border:1px solid #e1e9f3;background:#fff;border-radius:9px;margin-bottom:14px;min-height:74px}.progress-line{display:flex;justify-content:space-between;color:#344766;font-size:12px;margin-bottom:7px}.progress-line span:last-child{color:#7286a7}.progress-bar{height:5px;background:#e6edf6;border-radius:8px;overflow:hidden}.progress-bar span{display:block;background:#235fff;height:100%;border-radius:8px;transition:width .22s ease}.pct{color:#2464ff;text-align:right;font-size:11px;margin-top:4px;line-height:15px}
 .stats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:11px}.stat{min-width:64px;padding:6px 9px;min-height:57px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;border:1px solid #e1e9f3;border-radius:9px;background:#fff}.stat b{font-size:17px;line-height:21px}.ok{color:#008d63}.running,.warn{color:#c27100}.err{color:#be3434}.muted{color:#6f819a}

@@ -598,14 +598,25 @@ def sync_content_scores(session: Session = Depends(get_session)) -> dict[str, in
                     payload = service.content_rating_payload(
                         info.get("sku"), score, (rating_row or {}).get("groups")
                     )
-                    service.upsert(
+                    service.apply_official_rating(
                         session,
-                        {
-                            "ozon_product_id": product.get("ozonProductId") or product.get("productId"),
-                            "content_score": float(payload["rating"]),
-                            "content_groups": payload,
-                            "last_synced_at": payload["syncedAt"],
-                        },
+                        store_id=product.get("storeId"),
+                        ozon_product_id=product.get("ozonProductId") or product.get("productId"),
+                        offer_id=product.get("ozonOfferId"),
+                        sku=info.get("sku"),
+                        rating_payload=payload,
+                    )
+                    # Settle the latest pending projection for this product so list/ring and
+                    # official cache never diverge after a global score sync.
+                    from ..content_optimizer import score_sync
+                    score_sync.settle_latest_with_payload(
+                        session,
+                        store_id=product.get("storeId"),
+                        ozon_product_id=product.get("ozonProductId") or product.get("productId"),
+                        offer_id=product.get("ozonOfferId"),
+                        rating_payload=payload,
+                        official=float(payload["rating"]),
+                        manual=True,
                     )
                     updated += 1
             except (OzonAPIError, ValueError, TypeError) as exc:
@@ -657,15 +668,35 @@ def get_content_rating(
             raise ValueError("Ozon 未返回内容评级")
         row = rows[0] or {}
         payload = service.content_rating_payload(sku, row.get("rating"), row.get("groups"))
-        service.upsert(
+        service.apply_official_rating(
             session,
-            {
-                "ozon_product_id": item.get("ozonProductId") or item.get("productId"),
-                "content_score": float(payload["rating"]),
-                "content_groups": payload,
-                "last_synced_at": payload["syncedAt"],
-            },
+            store_id=item.get("storeId"),
+            ozon_product_id=item.get("ozonProductId") or item.get("productId"),
+            offer_id=item.get("ozonOfferId"),
+            sku=sku,
+            rating_payload=payload,
         )
+        if refresh:
+            from ..content_optimizer import listing_status, score_sync
+            from ..content_optimizer import rating as rating_module
+            official = rating_module.score(row)
+            record = score_sync.settle_latest_with_payload(
+                session,
+                store_id=item.get("storeId"),
+                ozon_product_id=item.get("ozonProductId") or item.get("productId"),
+                offer_id=item.get("ozonOfferId"),
+                rating_payload=payload,
+                official=round(float(official), 1) if official is not None else None,
+                manual=True,
+            )
+            latest = record or score_sync.latest_record_for_identity(
+                session,
+                store_id=item.get("storeId"),
+                ozon_product_id=item.get("ozonProductId") or item.get("productId"),
+                offer_id=item.get("ozonOfferId"),
+            )
+            if latest is not None:
+                payload["optimizationStatus"] = listing_status.record_status(latest)
         return payload
     except OzonAPIError as exc:
         raise _ozon_error(exc, "Ozon 内容评级读取失败") from exc

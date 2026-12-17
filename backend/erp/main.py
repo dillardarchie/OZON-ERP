@@ -63,6 +63,39 @@ def _reconcile_content_optimizer_batches() -> None:
 
 
 @app.on_event("startup")
+def _start_content_score_sync_poller() -> None:
+    """Persistent expected-score readback daemon: catch up after restart, then scan due tasks."""
+    import threading
+    import time
+
+    def _loop() -> None:
+        try:
+            from .modules.content_optimizer import score_sync
+
+            with session_scope() as session:
+                recovered = score_sync.recover_checking(session)
+            if recovered:
+                print(f"[评分同步] 启动恢复：{recovered} 条遗留 checking 任务回退 pending")
+        except Exception as exc:  # noqa: BLE001 - old DBs may not have the migration yet
+            print(f"[评分同步] 启动恢复跳过: {exc}")
+        # Short delay so startup still catches due tasks almost immediately.
+        time.sleep(3)
+        while True:
+            try:
+                from .modules.content_optimizer import score_sync
+
+                with session_scope() as session:
+                    score_sync.run_due(session)
+                interval = score_sync.poll_interval_seconds()
+            except Exception as exc:  # noqa: BLE001 - daemon thread must survive single failures
+                print(f"[评分同步] 本轮扫描失败: {exc}")
+                interval = 30
+            time.sleep(interval)
+
+    threading.Thread(target=_loop, name="content-score-sync-poller", daemon=True).start()
+
+
+@app.on_event("startup")
 def _start_publish_poller() -> None:
     """后台定时轮询处理中的发布任务。
 
