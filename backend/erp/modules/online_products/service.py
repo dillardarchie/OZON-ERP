@@ -9,16 +9,15 @@ Ozon HTTP 调用走 erp.shared.ozon_client。
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from ...shared.ozon_client import map_ozon_status_to_frontend
 from ..store import service as store_service
-from . import category_label
-from .models import OnlineProduct
+from . import category_label, status_issues
+from .models import OnlineProduct, OnlineStatusSyncRun
 
 # DB 列名 → 前端字段名（仅列名不同的字段）
 _DB_TO_FRONTEND = {
@@ -36,6 +35,12 @@ _DB_TO_FRONTEND = {
     "ozon_offer_id": "ozonOfferId",
     "ozon_status": "ozonStatus",
     "last_synced_at": "lastSyncedAt",
+    "status_checked_at": "statusCheckedAt",
+    "status_snapshot": "statusSnapshot",
+    "issues_json": "issues",
+    "issue_level": "issueLevel",
+    "issue_count": "issueCount",
+    "status_sync_error": "statusSyncError",
     "content_score": "contentScore",
     "content_groups": "contentGroups",
     "price_detail": "priceDetail",
@@ -45,13 +50,17 @@ _DB_TO_FRONTEND = {
 }
 _FRONTEND_TO_DB = {v: k for k, v in _DB_TO_FRONTEND.items()}
 
+# 只读状态字段不进入 EDITABLE_FIELDS，防止手改快照/问题/同步时间。
 EDITABLE_FIELDS = {
     "group", "rating", "status", "price", "originalPrice", "stock",
     "note", "publisher", "category", "stocks", "priceDetail",
 }
 BATCH_EDITABLE_FIELDS = {"group", "rating", "status", "note", "publisher"}
 
-STATUS_ORDER = ["onsale", "ready", "reviewing", "rejected", "offline", "archived"]
+STATUS_ORDER = [
+    "onsale", "ready", "reviewing", "error", "rejected", "offline", "archived", "not_updated",
+]
+STATUS_LABELS = status_issues.STATUS_LABELS
 
 # 列表排序白名单：前端参数名（sortBy）→ ORM 列。含任务约定的 total_stock /
 # content_rating 与方案 v2 的 stock / content_score 两种命名，全部指向同一列。
@@ -89,9 +98,39 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _status_ttl_seconds() -> int:
+    from ...core import config
+
+    return status_issues.ttl_seconds_from_env(getattr(config, "ONLINE_STATUS_TTL_SECONDS", 3600))
+
+
 def row_dict(row: OnlineProduct) -> dict[str, Any]:
     data = {c.name: getattr(row, c.name) for c in row.__table__.columns}
-    return {_DB_TO_FRONTEND.get(key, key): value for key, value in data.items()}
+    item = {_DB_TO_FRONTEND.get(key, key): value for key, value in data.items()}
+    status = str(item.get("status") or "")
+    checked_at = item.get("statusCheckedAt")
+    stale, stale_reason = status_issues.compute_stale(checked_at, ttl_seconds=_status_ttl_seconds())
+    issues = item.get("issues")
+    if not isinstance(issues, list):
+        issues = []
+    item["issues"] = issues
+    item["issueLevel"] = str(item.get("issueLevel") or "")
+    item["issueCount"] = int(item.get("issueCount") or 0)
+    item["statusSyncError"] = str(item.get("statusSyncError") or "")
+    item["statusLabel"] = STATUS_LABELS.get(status, status)
+    item["statusStale"] = stale
+    item["staleReason"] = stale_reason
+    item["statusDetail"] = status_issues.build_status_detail(
+        item.get("statusSnapshot") if isinstance(item.get("statusSnapshot"), dict) else None,
+        checked_at=checked_at,
+        stale=stale,
+        stale_reason=stale_reason,
+        sync_error=item["statusSyncError"],
+        issues=issues,
+        raw_status=str(item.get("ozonStatus") or ""),
+        status=status,
+    )
+    return item
 
 
 def _parse_price(value: Any) -> float:
@@ -200,25 +239,12 @@ def from_ozon_info(
     sources = ozon_info.get("sources", []) or []
     sales = sum(int(s.get("count", 0) or 0) for s in sources if isinstance(s, dict))
 
-    if ozon_info.get("is_archived") or ozon_info.get("archived"):
-        raw_status = "archived"
-    elif ozon_info.get("errors"):
-        raw_status = "failed"
-    elif ozon_info.get("is_fbo_visible") or ozon_info.get("is_fbs_visible"):
-        raw_status = "visible"
-    else:
-        raw_status = ozon_info.get("status", "") or ozon_info.get("visibility", "") or ""
-    if isinstance(raw_status, dict):
-        raw_status = raw_status.get("state") or raw_status.get("status") or raw_status.get("name") or ""
-    ozon_status = raw_status
-    if not ozon_status:
-        if ozon_info.get("is_archived"):
-            ozon_status = "archived"
-        elif ozon_info.get("errors"):
-            ozon_status = "failed"
-        else:
-            ozon_status = "active"
-    frontend_status = map_ozon_status_to_frontend(ozon_status)
+    # 统一状态/问题解析：v3 statuses/errors/availabilities/visibility_details，
+    # 并兼容旧顶层 status:active fixture（derive_status 兜底 onsale）。
+    checked_at = _now()
+    status_payload = status_issues.build_status_payload(ozon_info, checked_at)
+    frontend_status = status_payload["status"]
+    ozon_status = status_payload["ozonStatus"]
 
     ozon_product_id = str(ozon_info.get("id", "") or "")
     offer_id = str(ozon_info.get("offer_id", "") or "")
@@ -255,8 +281,14 @@ def from_ozon_info(
         "sku_id": (str(ozon_info.get("sku")) if ozon_info.get("sku") not in (None, "") else None),
         "store_id": store_id,
         "ozon_status": ozon_status,
+        "status_checked_at": status_payload["statusCheckedAt"],
+        "status_snapshot": status_payload["statusSnapshot"],
+        "issues_json": status_payload["issues"],
+        "issue_level": status_payload["issueLevel"],
+        "issue_count": status_payload["issueCount"],
+        "status_sync_error": "",
         "content_score": _extract_content_score(ozon_info),
-        "last_synced_at": _now(),
+        "last_synced_at": checked_at,
     }
 
 
@@ -270,8 +302,15 @@ def apply_filters(
 ) -> Any:
     """统一筛选谓词：列表与状态计数共用同一份语义（除 status 外的口径可控）。"""
     filters = filters or {}
-    if filters.get("status"):
-        stmt = stmt.where(OnlineProduct.status == filters["status"])
+    status_value = filters.get("status")
+    if status_value:
+        if str(status_value) == "needs_fix":
+            # 页签“待修改”别名：只按 issueLevel=warning 过滤，不改变主状态。
+            stmt = stmt.where(OnlineProduct.issue_level == "warning")
+        else:
+            stmt = stmt.where(OnlineProduct.status == filters["status"])
+    if filters.get("issueLevel"):
+        stmt = stmt.where(OnlineProduct.issue_level == str(filters["issueLevel"]))
     if filters.get("group"):
         stmt = stmt.where(OnlineProduct.grp == filters["group"])
     if filters.get("rating"):
@@ -358,16 +397,99 @@ def find_by_ozon_product_id(session: Session, ozon_product_id: str) -> OnlinePro
     )
 
 
+def describe_ozon_error(exc: Any) -> str:
+    """Ozon 异常 → 中文错误摘要（不含任何凭据信息）。"""
+    status = getattr(exc, "status_code", None)
+    if status == 401:
+        return "Ozon 凭证无效或未授权（HTTP 401），请在店铺管理检查 Client ID 与 API Key"
+    if status == 403:
+        return "Ozon API Key 无该接口权限（HTTP 403），请确认角色包含 ProductAPI（可用 /v1/roles 核对）"
+    if status == 429:
+        return "Ozon 请求被限流（HTTP 429），请稍后重试"
+    message = getattr(exc, "message", None) or str(exc)
+    return f"Ozon 调用失败：{message}"
+
+
+def apply_status_snapshot(
+    session: Session,
+    row: OnlineProduct,
+    ozon_info: dict[str, Any],
+    checked_at: str | None = None,
+) -> dict[str, Any]:
+    """写入一次成功状态快照（仅状态问题只读字段，不动价格/库存/本地编辑字段）。"""
+    checked = checked_at or _now()
+    payload = status_issues.build_status_payload(ozon_info, checked)
+    row.status = payload["status"]
+    row.ozon_status = payload["ozonStatus"]
+    row.status_checked_at = payload["statusCheckedAt"]
+    row.status_snapshot = payload["statusSnapshot"]
+    row.issues_json = payload["issues"]
+    row.issue_level = payload["issueLevel"]
+    row.issue_count = payload["issueCount"]
+    row.status_sync_error = ""
+    session.flush()
+    return row_dict(row)
+
+
+def record_status_sync_failure(session: Session, row: OnlineProduct, message: str) -> dict[str, Any]:
+    """记录状态同步失败：保留旧快照/旧问题；从未成功同步过的行标为 not_updated。"""
+    row.status_sync_error = str(message or "状态同步失败")[:2000]
+    if not row.status_checked_at:
+        row.status = "not_updated"
+    session.flush()
+    return row_dict(row)
+
+
+def apply_archive_snapshot(session: Session, row: OnlineProduct, checked_at: str | None = None) -> dict[str, Any]:
+    """归档成功后写入 archived 快照（归档优先，旧问题保留）。"""
+    checked = checked_at or _now()
+    payload = status_issues.build_archived_payload(row.status_snapshot, checked)
+    row.status = "archived"
+    row.ozon_status = "archived"
+    row.status_checked_at = payload["statusCheckedAt"]
+    row.status_snapshot = payload["statusSnapshot"]
+    row.status_sync_error = ""
+    session.flush()
+    return row_dict(row)
+
+
 def _status_buckets(session: Session, filters: dict[str, Any] | None, keyword: str) -> tuple[dict[str, int], int]:
-    """按当前筛选（不含 status 桶本身）分组计数；未知状态原样保留在桶里并计入 total。"""
-    bucket_filters = {k: v for k, v in (filters or {}).items() if k != "status" and v not in (None, "")}
+    """按当前筛选（不含 status/issueLevel 桶本身）分组计数。
+
+    保留旧 6 桶键，新增 error/not_updated 主状态桶与 needs_fix（issueLevel=warning）、stale 计数；
+    未知状态原样保留在桶里并计入 total；total 独立计数，避免 needs_fix/stale 重叠导致重复相加。
+    """
+    bucket_filters = {
+        k: v
+        for k, v in (filters or {}).items()
+        if k not in ("status", "issueLevel") and v not in (None, "")
+    }
     stmt = apply_filters(select(OnlineProduct.status, func.count()), bucket_filters, keyword)
     rows = session.execute(stmt.group_by(OnlineProduct.status)).all()
     stats = {key: 0 for key in STATUS_ORDER}
     for status, cnt in rows:
         key = str(status or "")
         stats[key] = stats.get(key, 0) + int(cnt or 0)
-    return stats, sum(stats.values())
+    total_stmt = apply_filters(select(func.count()).select_from(OnlineProduct), bucket_filters, keyword)
+    total = int(session.scalar(total_stmt) or 0)
+
+    needs_fix_stmt = apply_filters(
+        select(func.count()).select_from(OnlineProduct), bucket_filters, keyword
+    ).where(OnlineProduct.issue_level == "warning")
+    stats["needs_fix"] = int(session.scalar(needs_fix_stmt) or 0)
+
+    cutoff = (datetime.now() - timedelta(seconds=_status_ttl_seconds())).strftime("%Y-%m-%d %H:%M:%S")
+    stale_stmt = apply_filters(
+        select(func.count()).select_from(OnlineProduct), bucket_filters, keyword
+    ).where(
+        or_(
+            OnlineProduct.status_checked_at.is_(None),
+            OnlineProduct.status_checked_at == "",
+            OnlineProduct.status_checked_at < cutoff,
+        )
+    )
+    stats["stale"] = int(session.scalar(stale_stmt) or 0)
+    return stats, total
 
 
 def get_stats(session: Session) -> dict[str, Any]:
@@ -395,7 +517,13 @@ def get_count_by_filter(
     applied = dict(filters)
     if keyword:
         applied["keyword"] = keyword
-    return {"stats": stats, "total": total, "filteredTotal": total, "appliedFilters": applied}
+    return {
+        "stats": stats,
+        "total": total,
+        "filteredTotal": total,
+        "staleCount": stats.get("stale", 0),
+        "appliedFilters": applied,
+    }
 
 
 def get_overview(session: Session) -> dict[str, Any]:
@@ -536,17 +664,25 @@ def batch_delete(session: Session, ids: list[int]) -> int:
 def cleanup_orphans(
     session: Session, valid_ozon_ids: list[str], store_id: int | None = None
 ) -> int:
-    """删除已不在 Ozon 店铺中的本地残留（仅限同一店铺范围）。"""
+    """删除已不在 Ozon 店铺中的本地残留（仅限同一店铺范围）。
+
+    Ozon `/v3/product/list` 的 visibility=ALL 不返回归档商品，因此本地归档行
+    永不参与孤儿清理，避免被误删。
+    """
     if not valid_ozon_ids:
         if store_id:
             result = session.execute(
-                delete(OnlineProduct).where(OnlineProduct.store_id == store_id)
+                delete(OnlineProduct).where(
+                    OnlineProduct.store_id == store_id,
+                    OnlineProduct.status != "archived",
+                )
             )
             return result.rowcount or 0
         return 0
 
     stmt = delete(OnlineProduct).where(
         OnlineProduct.ozon_product_id != "",
+        OnlineProduct.status != "archived",
         ~OnlineProduct.ozon_product_id.in_([str(x) for x in valid_ozon_ids]),
     )
     if store_id:

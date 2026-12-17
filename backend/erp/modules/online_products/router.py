@@ -6,6 +6,7 @@ builder，保证与发布引擎同一套组装逻辑。
 """
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,15 +20,74 @@ from ...core.database import get_session
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
 from ..content_optimizer.listing_status import list_statuses
+from ..store import service as store_service
 from . import attribute_edits, reverse, service
+from .models import OnlineProduct, OnlineStatusSyncRun
 
 router = APIRouter(prefix="/api/online-products", tags=["online-products"])
+
+# 同店状态同步进程内锁（非阻塞）：避免同一店铺并发批量同步互相覆盖/浪费限流额度。
+_STORE_SYNC_LOCKS: set[str] = set()
+_STORE_SYNC_LOCKS_GUARD = threading.Lock()
+
+
+def _try_acquire_store_lock(key: Any) -> bool:
+    lock_key = str(key)
+    with _STORE_SYNC_LOCKS_GUARD:
+        if lock_key in _STORE_SYNC_LOCKS:
+            return False
+        _STORE_SYNC_LOCKS.add(lock_key)
+        return True
+
+
+def _release_store_lock(key: Any) -> None:
+    lock_key = str(key)
+    with _STORE_SYNC_LOCKS_GUARD:
+        _STORE_SYNC_LOCKS.discard(lock_key)
+
+
+def _record_sync_run(
+    session: Session,
+    *,
+    store_id: int | None,
+    trigger: str,
+    status: str,
+    requested: int,
+    succeeded: int,
+    failed: int,
+    skipped: int,
+    error_message: str,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+) -> None:
+    session.add(
+        OnlineStatusSyncRun(
+            store_id=store_id,
+            trigger=trigger,
+            status=status,
+            requested=requested,
+            succeeded=succeeded,
+            failed=failed,
+            skipped=skipped,
+            error_message=(error_message or "")[:2000],
+            started_at=started_at or datetime.now(),
+            finished_at=finished_at or datetime.now(),
+        )
+    )
+    session.flush()
 
 
 class SyncRequest(BaseModel):
     storeId: str | None = None
     statusFilter: str | None = None
+    visibilityFilter: str | None = None
     limit: int | None = Field(default=None, ge=1, le=10000)
+
+
+class SyncStatusRequest(BaseModel):
+    storeId: str | None = None
+    ids: list[int] | None = None
+    limit: int | None = Field(default=None, ge=1)
 
 
 class ProductUpdate(BaseModel):
@@ -82,6 +142,7 @@ def list_online_products(
     rating: str = "",
     store: str = "",
     storeId: str = "",
+    issueLevel: str = "",
     keyword: str = "",
     # 排序白名单（方案 v2 M8）：stock/content_score/listed_at(+别名)，非法值 422；
     # 不传时仍按 updated_at desc，向后兼容。
@@ -91,7 +152,7 @@ def list_online_products(
 ) -> dict[str, Any]:
     items, total = service.find_all(
         session,
-        filters={"status": status, "group": group, "rating": rating, "store": store, "storeId": storeId},
+        filters={"status": status, "issueLevel": issueLevel, "group": group, "rating": rating, "store": store, "storeId": storeId},
         page=page,
         page_size=pageSize,
         keyword=keyword,
@@ -346,8 +407,265 @@ def _sync_price_details(session: Session, client_id: str, api_key: str, infos: l
             continue
 
 
+def _sync_status_store(
+    session: Session,
+    store_key: Any,
+    store_rows: list[OnlineProduct],
+    *,
+    trigger: str = "manual",
+) -> dict[str, Any]:
+    """单店状态批量解析：只调用 /v3/product/info/list，失败不抛到其它店。"""
+    started_at = datetime.now()
+    resolved_store = None
+    if store_key is not None:
+        try:
+            resolved_store = store_service.find_by_id(session, int(store_key))
+        except (TypeError, ValueError):
+            resolved_store = None
+    client_id, api_key, store_name, store_pk = service.get_store_info(session, store_key)
+    if resolved_store is not None:
+        store_name = store_name or (resolved_store.alias or resolved_store.store_id or "")
+    summary_store_id = str(store_pk if store_pk is not None else (store_key if store_key is not None else ""))
+    summary_name = store_name or (f"店铺 {summary_store_id}" if summary_store_id else "未知店铺")
+
+    def _summary(status: str, checked: int, updated: int, failed: int, skipped: int, message: str) -> dict[str, Any]:
+        return {
+            "storeId": summary_store_id,
+            "storeName": summary_name,
+            "status": status,
+            "checked": checked,
+            "updated": updated,
+            "failed": failed,
+            "skipped": skipped,
+            "message": message,
+            "storePk": store_pk,
+        }
+
+    lock_key = store_pk if store_pk is not None else f"store:{store_key}"
+    if not _try_acquire_store_lock(lock_key):
+        msg = "该店铺正在同步，请稍后重试"
+        _record_sync_run(
+            session, store_id=store_pk, trigger=trigger, status="skipped",
+            requested=len(store_rows), succeeded=0, failed=0, skipped=len(store_rows),
+            error_message=msg, started_at=started_at,
+        )
+        return _summary("skipped", 0, 0, 0, len(store_rows), msg)
+
+    try:
+        if not client_id or not api_key:
+            msg = "未配置 Ozon API 凭证：请在店铺管理填写 Client ID 与 API Key"
+            for row in store_rows:
+                service.record_status_sync_failure(session, row, msg)
+            _record_sync_run(
+                session, store_id=store_pk, trigger=trigger, status="skipped",
+                requested=len(store_rows), succeeded=0, failed=0, skipped=len(store_rows),
+                error_message=msg, started_at=started_at,
+            )
+            return _summary("skipped", 0, 0, 0, len(store_rows), msg)
+
+        updated = 0
+        failed = 0
+        checked = 0
+        error_messages: list[str] = []
+
+        def _fail_rows(rows: list[OnlineProduct], msg: str) -> None:
+            nonlocal failed, checked
+            if msg not in error_messages:
+                error_messages.append(msg)
+            for row in rows:
+                service.record_status_sync_failure(session, row, msg)
+                failed += 1
+                checked += 1
+
+        def _process_batches(rows: list[OnlineProduct], *, use_offer: bool) -> None:
+            nonlocal updated, failed, checked
+            batch_size = 500
+            index = 0
+            while index < len(rows):
+                batch = rows[index:index + batch_size]
+                index += batch_size
+                if use_offer:
+                    keys = [str(r.ozon_offer_id or r.sku or "").strip() for r in batch]
+                    call_kwargs: dict[str, Any] = {"offer_ids": keys}
+                else:
+                    keys = [str(r.ozon_product_id or r.product_id or "").strip() for r in batch]
+                    call_kwargs = {}
+                try:
+                    info_rows = ozon_client.get_product_info_list(
+                        [] if use_offer else keys,
+                        client_id=client_id,
+                        api_key=api_key,
+                        max_ids=batch_size,
+                        **call_kwargs,
+                    )
+                except OzonAPIError as exc:
+                    msg = service.describe_ozon_error(exc)
+                    _fail_rows(batch, msg)
+                    if exc.status_code in (401, 403, 429) and index < len(rows):
+                        _fail_rows(rows[index:], msg)
+                        index = len(rows)
+                    continue
+                by_id = {str(it.get("id")): it for it in info_rows if isinstance(it, dict) and it.get("id") not in (None, "")}
+                by_offer = {str(it.get("offer_id")): it for it in info_rows if isinstance(it, dict) and it.get("offer_id") not in (None, "")}
+                for row, key in zip(batch, keys):
+                    item = (by_offer.get(key) if use_offer else by_id.get(key))
+                    if item is None:
+                        msg = "Ozon 未返回该商品（可能已删除或不可见）"
+                        _fail_rows([row], msg)
+                        continue
+                    service.apply_status_snapshot(session, row, item, service._now())
+                    updated += 1
+                    checked += 1
+
+        pid_rows: list[OnlineProduct] = []
+        offer_rows: list[OnlineProduct] = []
+        missing_rows: list[OnlineProduct] = []
+        for row in store_rows:
+            pid = str(row.ozon_product_id or row.product_id or "").strip()
+            offer = str(row.ozon_offer_id or row.sku or "").strip()
+            if pid:
+                pid_rows.append(row)
+            elif offer:
+                offer_rows.append(row)
+            else:
+                missing_rows.append(row)
+        if missing_rows:
+            _fail_rows(missing_rows, "商品缺少 Ozon 商品 ID/offer_id，无法同步状态")
+        _process_batches(pid_rows, use_offer=False)
+        _process_batches(offer_rows, use_offer=True)
+
+        if failed and updated:
+            status = "partial"
+        elif failed:
+            status = "failed"
+        else:
+            status = "ok"
+        message = "；".join(error_messages)[:500]
+        _record_sync_run(
+            session, store_id=store_pk, trigger=trigger, status=status,
+            requested=len(store_rows), succeeded=updated, failed=failed, skipped=0,
+            error_message=message, started_at=started_at,
+        )
+        return _summary(status, checked, updated, failed, 0, message)
+    finally:
+        _release_store_lock(lock_key)
+
+
+@router.post("/sync-status", summary="批量同步商品状态与问题（多店，轻量）")
+def sync_status_online_products(body: SyncStatusRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+    if body.ids is not None and len(body.ids) > 5000:
+        raise HTTPException(status_code=422, detail="ids 数量不能超过 5000，请分批同步商品状态")
+    stmt = select(OnlineProduct).order_by(OnlineProduct.id.asc())
+    if body.ids:
+        stmt = stmt.where(OnlineProduct.id.in_([int(i) for i in body.ids]))
+    if body.storeId not in (None, ""):
+        store_obj = store_service.resolve_store(session, body.storeId)
+        if store_obj is None:
+            raise HTTPException(status_code=401, detail="未找到指定店铺：请检查店铺 ID 或店铺管理配置")
+        stmt = stmt.where(OnlineProduct.store_id == store_obj.id)
+    rows = list(session.scalars(stmt).all())
+    if body.limit:
+        rows = rows[: body.limit]
+
+    groups: dict[Any, list[OnlineProduct]] = {}
+    for row in rows:
+        groups.setdefault(row.store_id, []).append(row)
+
+    total_checked = total_updated = total_failed = total_skipped = 0
+    summaries: list[dict[str, Any]] = []
+    for store_key, store_rows in groups.items():
+        summary = _sync_status_store(session, store_key, store_rows, trigger="manual")
+        summaries.append({k: v for k, v in summary.items() if k != "storePk"})
+        total_checked += int(summary["checked"])
+        total_updated += int(summary["updated"])
+        total_failed += int(summary["failed"])
+        total_skipped += int(summary["skipped"])
+    return {
+        "checked": total_checked,
+        "updated": total_updated,
+        "failed": total_failed,
+        "skipped": total_skipped,
+        "finishedAt": service._now(),
+        "storeSummary": summaries,
+    }
+
+
+@router.post("/{item_id}/sync-status", summary="同步单个商品状态与问题")
+def sync_single_status(item_id: int, session: Session = Depends(get_session)) -> dict[str, Any]:
+    row = session.get(OnlineProduct, item_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="在线商品不存在")
+    product_id = str(row.ozon_product_id or row.product_id or "").strip()
+    offer_id = str(row.ozon_offer_id or row.sku or "").strip()
+    if not product_id and not offer_id:
+        raise HTTPException(status_code=400, detail="该商品无 Ozon 商品 ID，无法同步状态")
+
+    client_id, api_key, _store_name, store_pk = service.get_store_info(session, row.store_id)
+    if not client_id or not api_key:
+        msg = "未配置 Ozon API 凭证：请在店铺管理填写 Client ID 与 API Key"
+        service.record_status_sync_failure(session, row, msg)
+        session.commit()
+        raise HTTPException(status_code=401, detail=msg)
+
+    lock_key = store_pk if store_pk is not None else f"store:{row.store_id}"
+    if not _try_acquire_store_lock(lock_key):
+        raise HTTPException(status_code=409, detail="该店铺正在同步，请稍后重试")
+    started_at = datetime.now()
+    try:
+        try:
+            if product_id:
+                info_rows = ozon_client.get_product_info_list(
+                    [product_id], client_id=client_id, api_key=api_key, max_ids=100
+                )
+            else:
+                info_rows = ozon_client.get_product_info_list(
+                    [], client_id=client_id, api_key=api_key, max_ids=100, offer_ids=[offer_id]
+                )
+        except OzonAPIError as exc:
+            msg = service.describe_ozon_error(exc)
+            service.record_status_sync_failure(session, row, msg)
+            _record_sync_run(
+                session, store_id=store_pk, trigger="single", status="failed",
+                requested=1, succeeded=0, failed=1, skipped=0, error_message=msg, started_at=started_at,
+            )
+            session.commit()
+            status_code = 401 if exc.status_code == 401 else 502
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+
+        info: dict[str, Any] | None = None
+        for candidate in info_rows or []:
+            if not isinstance(candidate, dict):
+                continue
+            if product_id and str(candidate.get("id")) == product_id:
+                info = candidate
+                break
+            if offer_id and str(candidate.get("offer_id")) == offer_id:
+                info = candidate
+                break
+        if info is None and len(info_rows or []) == 1 and isinstance(info_rows[0], dict):
+            info = info_rows[0]
+        if info is None:
+            msg = "Ozon 未返回该商品状态信息"
+            service.record_status_sync_failure(session, row, msg)
+            _record_sync_run(
+                session, store_id=store_pk, trigger="single", status="failed",
+                requested=1, succeeded=0, failed=1, skipped=0, error_message=msg, started_at=started_at,
+            )
+            session.commit()
+            raise HTTPException(status_code=502, detail=msg)
+        updated = service.apply_status_snapshot(session, row, info, service._now())
+        _record_sync_run(
+            session, store_id=store_pk, trigger="single", status="ok",
+            requested=1, succeeded=1, failed=0, skipped=0, error_message="", started_at=started_at,
+        )
+        return updated
+    finally:
+        _release_store_lock(lock_key)
+
+
 @router.post("/sync", summary="全量同步店铺商品")
 def sync_online_products(body: SyncRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+    started_at = datetime.now()
     client_id, api_key, store_name, store_pk = service.get_store_info(session, body.storeId)
     if not client_id:
         raise HTTPException(
@@ -357,8 +675,25 @@ def sync_online_products(body: SyncRequest, session: Session = Depends(get_sessi
 
     try:
         all_items = ozon_client.list_all_products(
-            client_id=client_id, api_key=api_key, status_filter=body.statusFilter
+            client_id=client_id,
+            api_key=api_key,
+            status_filter=body.statusFilter,
+            visibility=body.visibilityFilter,
         )
+        # 全量 ALL 不返回归档商品：额外拉取 ARCHIVED 合并，避免本地已有归档行被当成孤儿。
+        if not body.statusFilter and not body.visibilityFilter:
+            try:
+                archived_items = ozon_client.list_all_products(
+                    client_id=client_id, api_key=api_key, visibility="ARCHIVED"
+                )
+                seen_pids = {str(i.get("product_id")) for i in all_items if i.get("product_id")}
+                for archived_item in archived_items or []:
+                    pid = str(archived_item.get("product_id") or "")
+                    if pid and pid not in seen_pids:
+                        all_items.append(archived_item)
+                        seen_pids.add(pid)
+            except OzonAPIError:
+                pass  # 归档补充拉取失败不阻断主同步
     except OzonAPIError as exc:
         raise _ozon_error(exc, "拉取商品列表失败") from exc
 
@@ -368,8 +703,12 @@ def sync_online_products(body: SyncRequest, session: Session = Depends(get_sessi
 
     if total == 0:
         orphan_deleted = 0
-        if not body.statusFilter:
+        if not body.statusFilter and not body.visibilityFilter:
             orphan_deleted = service.cleanup_orphans(session, [], store_id=store_pk)
+        _record_sync_run(
+            session, store_id=store_pk, trigger="full", status="ok",
+            requested=0, succeeded=0, failed=0, skipped=0, error_message="", started_at=started_at,
+        )
         return {
             "total": 0,
             "synced": 0,
@@ -439,12 +778,18 @@ def sync_online_products(body: SyncRequest, session: Session = Depends(get_sessi
 
     valid_ozon_ids = [str(pid) for pid in product_ids if pid]
     orphan_deleted = 0
-    if not body.statusFilter:
+    if not body.statusFilter and not body.visibilityFilter:
         try:
             orphan_deleted = service.cleanup_orphans(session, valid_ozon_ids, store_id=store_pk)
         except Exception as exc:
             print(f"[在线商品同步] 清理残留商品失败（非致命）: {exc}")
 
+    run_status = "ok" if failed == 0 else ("partial" if synced else "failed")
+    _record_sync_run(
+        session, store_id=store_pk, trigger="full", status=run_status,
+        requested=total, succeeded=synced, failed=failed, skipped=0,
+        error_message="" if failed == 0 else f"{failed} 件商品同步失败", started_at=started_at,
+    )
     return {
         "total": total,
         "synced": synced,
@@ -503,7 +848,16 @@ def sync_single_online_product(item_id: int, session: Session = Depends(get_sess
     for key in ["publisher", "note", "group", "rating", "sourceId", "sourceLink", "sourceName", "mergeNo", "platformSku"]:
         if item.get(key):
             local_data[key] = item[key]
-    return service.upsert(session, local_data)
+    result = service.upsert(session, local_data)
+    try:
+        run_store_id = int(store_pk or item.get("storeId"))
+    except (TypeError, ValueError):
+        run_store_id = None
+    _record_sync_run(
+        session, store_id=run_store_id, trigger="single", status="ok",
+        requested=1, succeeded=1, failed=0, skipped=0, error_message="",
+    )
+    return result
 
 
 @router.put("/{item_id}", summary="更新本地商品字段")
@@ -976,15 +1330,61 @@ def archive_online_product(
                 detail=f"Ozon 拒绝{'归档' if archived else '取消归档'}: {reasons}",
             )
 
-    updated = service.update_local(
-        session,
-        item_id,
-        {"status": "archived" if archived else "onsale"},
+    row = session.get(OnlineProduct, item_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="在线商品不存在")
+
+    if archived:
+        # 归档成功：写 archived 快照（归档优先，保留旧问题）。
+        updated = service.apply_archive_snapshot(session, row, service._now())
+        return {
+            "item": updated,
+            "archived": True,
+            "message": "已归档并从 Ozon 确认",
+        }
+
+    # 取消归档：不再无条件写 onsale；调用 info/list 获取真实状态写快照。
+    started_at = datetime.now()
+    try:
+        info_rows = ozon_client.get_product_info_list(
+            [product_id], client_id=client_id, api_key=api_key, max_ids=100
+        )
+        info: dict[str, Any] | None = None
+        for candidate in info_rows or []:
+            if isinstance(candidate, dict) and str(candidate.get("id")) == product_id:
+                info = candidate
+                break
+        if info is None and len(info_rows or []) == 1 and isinstance(info_rows[0], dict):
+            info = info_rows[0]
+        if info is not None:
+            updated = service.apply_status_snapshot(session, row, info, service._now())
+        else:
+            msg = "Ozon 未返回该商品状态信息，请稍后同步商品状态"
+            row.status = "not_updated"
+            row.status_sync_error = msg
+            session.flush()
+            updated = service.row_dict(row)
+    except OzonAPIError as exc:
+        msg = service.describe_ozon_error(exc)
+        row.status = "not_updated"
+        row.status_sync_error = msg
+        session.flush()
+        updated = service.row_dict(row)
+    try:
+        run_store_id = int(_store_pk or item.get("storeId"))
+    except (TypeError, ValueError):
+        run_store_id = None
+    _record_sync_run(
+        session, store_id=run_store_id, trigger="single",
+        status="ok" if updated.get("status") != "not_updated" else "failed",
+        requested=1, succeeded=1 if updated.get("status") != "not_updated" else 0,
+        failed=0 if updated.get("status") != "not_updated" else 1,
+        skipped=0, error_message=str(updated.get("statusSyncError") or ""), started_at=started_at,
     )
     return {
         "item": updated,
-        "archived": archived,
-        "message": "已归档并从 Ozon 确认" if archived else "已取消归档并从 Ozon 确认",
+        "archived": False,
+        "message": "已取消归档并从 Ozon 确认",
     }
 
 

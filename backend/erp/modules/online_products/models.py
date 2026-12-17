@@ -50,10 +50,35 @@ class OnlineProduct(Base):
     store_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ozon_status: Mapped[str] = mapped_column(String(32), default="")
     last_synced_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 状态与问题快照（只读，由状态解析器写入，不进入 EDITABLE_FIELDS）
+    status_checked_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status_snapshot: Mapped[dict | None] = mapped_column(JSONField, nullable=True)
+    issues_json: Mapped[list | None] = mapped_column(JSONField, nullable=True)
+    issue_level: Mapped[str] = mapped_column(String(16), default="")
+    issue_count: Mapped[int] = mapped_column(Integer, default=0)
+    status_sync_error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+
+class OnlineStatusSyncRun(Base):
+    """店铺级状态同步批次记录（失败/未更新店铺解释与审计）。"""
+
+    __tablename__ = "online_status_sync_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    trigger: Mapped[str] = mapped_column(String(16), default="manual")
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    requested: Mapped[int] = mapped_column(Integer, default=0)
+    succeeded: Mapped[int] = mapped_column(Integer, default=0)
+    failed: Mapped[int] = mapped_column(Integer, default=0)
+    skipped: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class OnlineAttributeEdit(Base):

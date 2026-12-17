@@ -69,8 +69,11 @@ def test_count_by_filter_applies_other_filters(api_client, db_session):
     # group 生效
     by_group = api_client.get("/api/online-products/count-by-filter", params={"group": "3C"}).json()
     assert by_group["total"] == 3
-    assert by_group["stats"] == {"onsale": 2, "ready": 0, "reviewing": 0,
-                                  "rejected": 0, "offline": 1, "archived": 0}
+    assert by_group["stats"] == {
+        "onsale": 2, "ready": 0, "reviewing": 0, "error": 0,
+        "rejected": 0, "offline": 1, "archived": 0, "not_updated": 0,
+        "needs_fix": 0, "stale": 3,
+    }
 
     # store 生效
     by_store = api_client.get("/api/online-products/count-by-filter", params={"store": "AI-19"}).json()

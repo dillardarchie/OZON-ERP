@@ -79,7 +79,11 @@ function makeOnlineItem(id: number, overrides: Record<string, unknown> = {}) {
   }
 }
 
-const state: { rows: ReturnType<typeof makeOnlineItem>[]; total: number } = { rows: [], total: 0 }
+const state: { rows: ReturnType<typeof makeOnlineItem>[]; total: number; stats: Record<string, number> } = {
+  rows: [],
+  total: 0,
+  stats: {},
+}
 
 function setupHttp() {
   mocks.http.get.mockImplementation(async (url: string) => {
@@ -87,7 +91,14 @@ function setupHttp() {
       return { data: { list: state.rows, total: state.total } }
     }
     if (url.includes('/count-by-filter')) {
-      return { data: { stats: {}, total: state.total, filteredTotal: state.total } }
+      return {
+        data: {
+          stats: state.stats,
+          total: state.total,
+          filteredTotal: state.total,
+          staleCount: state.stats.stale ?? 0,
+        },
+      }
     }
     if (url.includes('/stats')) return { data: { stats: {}, total: state.total } }
     if (url.includes('/overview')) return { data: {} }
@@ -123,6 +134,7 @@ describe('OnlineProductsView 选择范围与入口', () => {
   beforeEach(() => {
     sessionStorage.clear()
     vi.clearAllMocks()
+    state.stats = {}
     setupHttp()
     state.rows = [
       makeOnlineItem(1, { contentScore: 20, store: '店铺甲', storeId: 's1' }),
@@ -275,5 +287,194 @@ describe('OnlineProductsView 选择范围与入口', () => {
     expect(mocks.http.post).not.toHaveBeenCalled()
     // 次入口仍可见
     expect(wrapper.findAll('button').some((item) => item.text().includes('分析已选 1 件 → 评分优化中心'))).toBe(true)
+  })
+})
+
+describe('OnlineProductsView 状态页签、同步商品状态、CSV 与详情内联', () => {
+  let wrapper: ReturnType<typeof mountView> | null = null
+
+  beforeEach(() => {
+    sessionStorage.clear()
+    vi.clearAllMocks()
+    state.stats = {}
+    setupHttp()
+    state.rows = [
+      makeOnlineItem(1, { status: 'onsale', statusLabel: '在售中' }),
+      makeOnlineItem(2, {
+        status: 'error',
+        statusLabel: '错误',
+        issueLevel: 'error',
+        issueCount: 1,
+        issues: [{
+          level: 'error',
+          levelLabel: '错误',
+          code: 'UNKNOWN',
+          field: 'images',
+          titleZh: '图片',
+          descriptionZh: null,
+          suggestionZh: '核对主图/轮播图是否清晰、与商品一致且符合 Ozon 图片规范；修改后重新提交并同步状态',
+          localized: false,
+          original: { message: 'Ошибка изображения', description: '', params: [] },
+        }],
+        statusCheckedAt: '2026-12-17 10:05:00',
+        statusStale: false,
+        statusDetail: {
+          rawStatus: 'failed',
+          statusUpdatedAt: '2026-12-16T12:45:00Z',
+          checkedAt: '2026-12-17 10:05:00',
+          stale: false,
+          availabilities: [],
+          visibility: { hasPrice: true, hasStock: true },
+        },
+      }),
+      makeOnlineItem(3, { status: 'not_updated', statusLabel: '未更新', statusCheckedAt: null, statusStale: true, staleReason: '尚未同步商品状态' }),
+    ]
+    state.total = 3
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    document.body.innerHTML = ''
+  })
+
+  it('新页签显示新桶计数；待修改按 status=needs_fix 筛选、错误按 status=error 筛选', async () => {
+    state.stats = {
+      onsale: 1, reviewing: 1, error: 1, rejected: 0, offline: 1, archived: 1,
+      not_updated: 1, needs_fix: 1, stale: 2, ready: 0,
+    }
+    wrapper = mountView()
+    await flushPromises()
+    const tabTexts = wrapper.findAll('.tabs .tab').map((t) => t.text())
+    for (const label of ['全部', '在售中', '审核中', '错误', '待修改', '已下架', '已归档', '未更新']) {
+      expect(tabTexts.some((text) => text.includes(label))).toBe(true)
+    }
+    expect(tabTexts.find((text) => text.includes('待修改'))).toContain('(1)')
+
+    mocks.http.get.mockClear()
+    const needsFixTab = wrapper.findAll('.tabs .tab').find((t) => t.text().includes('待修改'))
+    await needsFixTab!.trigger('click')
+    await flushPromises()
+    let listCall = mocks.http.get.mock.calls.filter(([url]) => url === '/api/online-products').pop()
+    expect(listCall).toBeTruthy()
+    expect(listCall![1].params.status).toBe('needs_fix')
+
+    mocks.http.get.mockClear()
+    const errorTab = wrapper.findAll('.tabs .tab').find((t) => t.text().trim().startsWith('错误'))
+    await errorTab!.trigger('click')
+    await flushPromises()
+    listCall = mocks.http.get.mock.calls.filter(([url]) => url === '/api/online-products').pop()
+    expect(listCall![1].params.status).toBe('error')
+  })
+
+  it('工具栏「同步商品状态」防重复并 toast 汇总检查/更新/失败/跳过与店铺中文原因，随后刷新列表与计数', async () => {
+    let resolvePost: ((value: unknown) => void) | null = null
+    mocks.http.post.mockImplementation((url: string) => {
+      if (url === '/api/online-products/sync-status') {
+        return new Promise((resolve) => { resolvePost = resolve })
+      }
+      return Promise.resolve({ data: {} })
+    })
+    wrapper = mountView()
+    await flushPromises()
+    const getCallsBefore = mocks.http.get.mock.calls.length
+    const button = wrapper.findAll('.toolbar-left button').find((b) => b.text().includes('同步商品状态'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    await button!.trigger('click')
+    expect(mocks.http.post).toHaveBeenCalledTimes(1)
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/online-products/sync-status', {})
+    expect(button!.attributes('disabled')).toBeDefined()
+
+    resolvePost!({
+      data: {
+        checked: 3,
+        updated: 2,
+        failed: 1,
+        skipped: 1,
+        finishedAt: '2026-12-17 10:10:00',
+        storeSummary: [
+          {
+            storeId: 's1', storeName: '店铺甲', status: 'failed',
+            checked: 1, updated: 0, failed: 1, skipped: 0,
+            message: 'Ozon 凭证无效或未授权（HTTP 401），请在店铺管理检查 Client ID 与 API Key',
+          },
+        ],
+      },
+    })
+    await flushPromises()
+    const toastText = mocks.toast.mock.calls.map(([text]) => String(text)).join('\n')
+    expect(toastText).toContain('检查 3')
+    expect(toastText).toContain('更新 2')
+    expect(toastText).toContain('失败 1')
+    expect(toastText).toContain('跳过 1')
+    expect(toastText).toContain('店铺甲')
+    expect(toastText).toContain('Ozon 凭证无效')
+    const urls = mocks.http.get.mock.calls.map(([url]) => String(url))
+    expect(urls.slice(getCallsBefore)).toContain('/api/online-products')
+    expect(urls.slice(getCallsBefore)).toContain('/api/online-products/count-by-filter')
+    expect(urls.slice(getCallsBefore)).toContain('/api/online-products/overview')
+    expect(wrapper.findAll('.toolbar-left button').find((b) => b.text().includes('同步商品状态'))!.attributes('disabled')).toBeUndefined()
+  })
+
+  it('导出 CSV 状态列输出中文标签并新增问题摘要列', async () => {
+    const captured: string[] = []
+    const OriginalBlob = globalThis.Blob
+    class CaptureBlob {
+      constructor(parts: unknown[]) {
+        captured.push(parts.map((part) => String(part)).join(''))
+      }
+    }
+    vi.stubGlobal('Blob', CaptureBlob as unknown as typeof Blob)
+    const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test')
+    const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    try {
+      wrapper = mountView()
+      await flushPromises()
+      const batchBtn = wrapper.findAll('button').find((b) => b.text().includes('批量操作'))
+      await batchBtn!.trigger('click')
+      const exportBtn = wrapper.findAll('button').find((b) => b.text().includes('导出 CSV'))
+      await exportBtn!.trigger('click')
+      await flushPromises()
+      expect(captured.length).toBe(1)
+      const csv = captured[0]
+      expect(csv).toContain('问题摘要')
+      expect(csv).toContain('错误1: 图片')
+      expect(csv).toContain('错误')
+      expect(csv).toContain('未更新')
+      expect(csv).not.toContain(',error,')
+      expect(createUrl).toHaveBeenCalled()
+      expect(revokeUrl).toHaveBeenCalled()
+      expect(clickSpy).toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+      createUrl.mockRestore()
+      revokeUrl.mockRestore()
+      clickSpy.mockRestore()
+      void OriginalBlob
+    }
+  })
+
+  it('详情弹窗展示“状态与问题”内联组件（中文徽章/标题/建议/原文）且不产生 Teleport 气泡', async () => {
+    wrapper = mountView()
+    await flushPromises()
+    const moreBtn = wrapper.findAll('tbody tr')[1].find('.more-btn')
+    await moreBtn.trigger('click')
+    await flushPromises()
+    const detailLink = Array.from(document.querySelectorAll('.more-menu a')).find((a) => a.textContent?.includes('查看详情')) as HTMLElement
+    expect(detailLink).toBeTruthy()
+    detailLink.click()
+    await flushPromises()
+    const dialog = wrapper.find('.dialog')
+    expect(dialog.exists()).toBe(true)
+    const text = dialog.text()
+    expect(text).toContain('状态与问题')
+    expect(text).toContain('错误')
+    expect(text).toContain('图片')
+    expect(text).toContain('核对主图/轮播图')
+    expect(text).toContain('Ошибка изображения')
+    expect(dialog.find('.detail-status-block .product-status-cell.inline-mode').exists()).toBe(true)
+    expect(document.querySelector('.status-issue-pop')).toBeNull()
   })
 })
