@@ -40,9 +40,32 @@ interface StoreItem {
   totalListingRemain: number | null
   warehouseCount: number | null
   balanceAmount: number | null
+  balanceCurrency?: string | null
+  balanceCnyAmount?: number | null
+  balanceExchangeRate?: number | null
+  balanceRateUpdatedAt?: string | null
+  balanceRateSource?: string | null
+  balanceConvertible?: boolean
   balancePeriod: string | null
   metricsFetchedAt: string | null
   metricsError: string | null
+}
+
+interface ExchangeRateInfo {
+  currencyFrom: string
+  currencyTo: string
+  rate: number | null
+  updatedAt: string | null
+  source?: string
+}
+
+interface RefreshAllResult {
+  storeId: string
+  alias: string
+  ok: boolean
+  error: string
+  balanceOk?: boolean
+  balanceError?: string
 }
 
 const currentTab = ref<'stores' | 'ck_pool'>('stores')
@@ -752,8 +775,118 @@ const stores = ref<StoreItem[]>([])
 const groups = ref<string[]>([])
 const selected = ref<Set<number>>(new Set())
 const loading = ref(false)
+const refreshFailures = ref<Record<string, string>>({})
+
+// 余额折算汇率（来自定价配置，页面读缓存，不实时请求外部汇率）
+const exchangeRate = ref<ExchangeRateInfo | null>(null)
+const exchangeRateLoading = ref(false)
+const exchangeRateError = ref('')
+const showRateDialog = ref(false)
+const rateInput = ref('')
+const rateSaving = ref(false)
 
 const filters = reactive({ group: '', ckStatus: '', notify: '', keyword: '' })
+
+function formatMoney(value: number): string {
+  const fixed = Number(value).toFixed(2)
+  return fixed === '-0.00' ? '0.00' : fixed
+}
+
+function formatRate(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(Number(value))) return '—'
+  return String(Number(value))
+}
+
+function balanceErrorText(metricsError: string | null): string {
+  if (!metricsError) return ''
+  const segment = metricsError
+    .split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith('balance:'))
+  return segment ? segment.slice('balance:'.length).trim() : ''
+}
+
+function balanceView(store: StoreItem) {
+  const period = store.balancePeriod || '未知账期'
+  const fetched = store.metricsFetchedAt || '未知时间'
+  const rawError = balanceErrorText(store.metricsError)
+  const missingCurrencyWarning = rawError.includes('balance_currency_missing')
+  const metricsFailure = rawError && !missingCurrencyWarning ? rawError : ''
+  const refreshError = metricsFailure || refreshFailures.value[store.storeId] || ''
+  const warnTag = refreshError ? '刷新失败' : ''
+
+  if (store.balanceAmount == null) {
+    const sub = refreshError ? `上次刷新失败：${refreshError}` : ''
+    return {
+      main: '—',
+      sub,
+      tooltip: refreshError ? `余额刷新失败：${refreshError} · 指标获取 ${fetched}` : `账期 ${period}`,
+      tone: 'normal' as const,
+      warnTag,
+    }
+  }
+
+  const raw = formatMoney(store.balanceAmount)
+  const currency = (store.balanceCurrency || '').toUpperCase()
+  const failureSuffix = refreshError ? ` · 上次刷新失败：${refreshError}` : ''
+
+  if (currency === 'CNY') {
+    const cny = formatMoney(store.balanceCnyAmount ?? store.balanceAmount)
+    const failureText = refreshError ? `上次刷新失败，缓存于 ${fetched} · ` : ''
+    return {
+      main: `${cny} CNY`,
+      sub: `${failureText}原币 ${raw} CNY（无需折算）`,
+      tooltip: `账期 ${period} · 原币 CNY（无需折算） · 指标获取 ${fetched}${failureSuffix}`,
+      tone: store.balanceAmount < 0 ? ('negative' as const) : ('normal' as const),
+      warnTag,
+    }
+  }
+
+  if (!currency) {
+    const failureText = refreshError ? ` · 上次刷新失败，缓存于 ${fetched}` : ''
+    return {
+      main: `${raw} 原币未知`,
+      sub: `原币未知，请点击刷新${failureText}`,
+      tooltip: `账期 ${period} · 原币未知，请刷新同步余额币种 · 指标获取 ${fetched}${failureSuffix}`,
+      tone: 'warning' as const,
+      warnTag,
+    }
+  }
+
+  if (store.balanceConvertible && store.balanceCnyAmount != null) {
+    const cny = formatMoney(store.balanceCnyAmount)
+    const rateText = store.balanceExchangeRate != null
+      ? `汇率 1 CNY = ${formatRate(store.balanceExchangeRate)} ${currency}`
+      : ''
+    const failureText = refreshError ? `上次刷新失败，缓存于 ${fetched} · ` : ''
+    return {
+      main: `${cny} CNY`,
+      sub: `${failureText}原币 ${raw} ${currency}`,
+      tooltip: [
+        `账期 ${period}`,
+        `原币 ${raw} ${currency}`,
+        rateText,
+        `更新于 ${store.balanceRateUpdatedAt || '未知'}`,
+        `指标获取 ${fetched}`,
+        `来源 ${store.balanceRateSource || 'unavailable'}`,
+      ].filter(Boolean).join(' · ') + failureSuffix,
+      tone: store.balanceAmount < 0 ? ('negative' as const) : ('normal' as const),
+      warnTag,
+    }
+  }
+
+  const degradeText = currency === 'RUB'
+    ? '汇率不可用，暂未折算人民币'
+    : `暂不支持 ${currency} 折算`
+  const failureText = refreshError ? ` · 上次刷新失败，缓存于 ${fetched}` : ''
+  return {
+    main: `${raw} ${currency}`,
+    sub: `${degradeText}${failureText}`,
+    tooltip: `账期 ${period} · ${degradeText} · 指标获取 ${fetched}${failureSuffix}`,
+    tone: 'warning' as const,
+    warnTag,
+  }
+}
 
 const showEditor = ref(false)
 const editorTitle = ref('添加店铺')
@@ -928,6 +1061,46 @@ async function removeStore(store: StoreItem) {
   notifyStoresChanged()
 }
 
+async function loadExchangeRate() {
+  exchangeRateLoading.value = true
+  exchangeRateError.value = ''
+  try {
+    const response = await http.get<ExchangeRateInfo>('/api/pricing/exchange-rate')
+    exchangeRate.value = response.data
+  } catch (error) {
+    exchangeRate.value = null
+    exchangeRateError.value = (error as Error).message || '汇率加载失败'
+  } finally {
+    exchangeRateLoading.value = false
+  }
+}
+
+function openRateDialog() {
+  rateInput.value = exchangeRate.value?.rate != null ? String(exchangeRate.value.rate) : ''
+  showRateDialog.value = true
+}
+
+async function saveExchangeRate() {
+  const parsed = Number(rateInput.value)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    toast('请输入大于 0 的汇率', 'error')
+    return
+  }
+  rateSaving.value = true
+  try {
+    const response = await http.post<ExchangeRateInfo>('/api/pricing/exchange-rate', { rate: parsed })
+    exchangeRate.value = response.data
+    exchangeRateError.value = ''
+    showRateDialog.value = false
+    toast('汇率已更新，余额折算已同步刷新', 'success')
+    await load()
+  } catch (error) {
+    toast((error as Error).message, 'error')
+  } finally {
+    rateSaving.value = false
+  }
+}
+
 // 店铺指标：用店铺自己的 api_key 直连 Ozon 官方接口（密钥过期/上品额度/仓库数/余额）。
 const refreshingId = ref<number | null>(null)
 const refreshingAll = ref(false)
@@ -936,9 +1109,17 @@ async function refreshMetrics(store: StoreItem) {
   try {
     const response = await http.post<StoreItem>(`/api/stores/${store.id}/metrics`)
     Object.assign(store, response.data)
+    if (refreshFailures.value[store.storeId]) {
+      const next = { ...refreshFailures.value }
+      delete next[store.storeId]
+      refreshFailures.value = next
+    }
     toast(response.data.metricsError ? `部分指标获取失败：${response.data.metricsError}` : '指标已刷新', response.data.metricsError ? 'error' : 'success')
+    await loadExchangeRate()
   } catch (error) {
-    toast((error as Error).message, 'error')
+    const message = (error as Error).message || '刷新失败'
+    refreshFailures.value = { ...refreshFailures.value, [store.storeId]: message }
+    toast(`刷新失败（${store.alias}）：${message}`, 'error')
   } finally {
     refreshingId.value = null
   }
@@ -946,10 +1127,20 @@ async function refreshMetrics(store: StoreItem) {
 async function refreshAllStores() {
   refreshingAll.value = true
   try {
-    const response = await http.post<{ total: number; succeeded: number; results: { alias: string; ok: boolean; error: string }[] }>('/api/stores/refresh-all-metrics')
+    const response = await http.post<{ total: number; succeeded: number; failed?: number; results: RefreshAllResult[] }>('/api/stores/refresh-all-metrics')
     const failed = response.data.results.filter((item) => !item.ok)
-    toast(`刷新完成：成功 ${response.data.succeeded}/${response.data.total}${failed.length ? `，失败 ${failed.length} 家` : ''}`, failed.length ? 'info' : 'success')
-    await load()
+    const failures: Record<string, string> = {}
+    for (const item of failed) {
+      failures[item.storeId] = item.balanceError || item.error || '未知原因'
+    }
+    refreshFailures.value = failures
+    const failedCount = response.data.failed ?? failed.length
+    const detail = failed
+      .map((item) => `${item.alias}：${item.balanceError || item.error || '未知原因'}`)
+      .join('；')
+    const summary = `刷新完成：成功 ${response.data.succeeded}/${response.data.total}${failedCount ? `，失败 ${failedCount} 家（${detail}）` : ''}`
+    toast(summary, failed.length ? 'error' : 'success')
+    await Promise.all([load(), loadExchangeRate()])
   } catch (error) {
     toast((error as Error).message, 'error')
   } finally {
@@ -1052,7 +1243,10 @@ async function batchDelete() {
   notifyStoresChanged()
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  loadExchangeRate()
+})
 </script>
 
 <template>
@@ -1128,6 +1322,19 @@ onMounted(load)
         </div>
       </div>
 
+      <div class="rate-bar">
+        <template v-if="exchangeRate && exchangeRate.rate != null">
+          <span class="rate-text">
+            余额汇率：1 {{ exchangeRate.currencyFrom || 'CNY' }} = {{ formatRate(exchangeRate.rate) }} {{ exchangeRate.currencyTo || 'RUB' }}
+            <template v-if="exchangeRate.updatedAt"> · 更新于 {{ exchangeRate.updatedAt }}</template>
+          </span>
+        </template>
+        <span v-else-if="exchangeRateLoading" class="rate-text">余额汇率加载中...</span>
+        <span v-else class="rate-warning">汇率不可用，余额将按原币展示{{ exchangeRateError ? `（${exchangeRateError}）` : '' }}</span>
+        <button class="btn btn-sm btn-ghost rate-update-btn" @click="openRateDialog"><Pencil :size="12" /> 更新汇率</button>
+        <span class="rate-hint">影响余额折算与定价，不自动修改历史数据</span>
+      </div>
+
       <div class="store-table-wrap">
         <table v-if="stores.length" class="collect-table">
           <thead>
@@ -1138,8 +1345,8 @@ onMounted(load)
               <th>API Key 时效</th>
               <th>上架额度（今日/总）</th>
               <th>仓库数</th>
-              <th>余额</th>
-              <th>币种</th>
+              <th title="按 Ozon 财务接口返回的余额原币折算为人民币">余额（折合人民币）</th>
+              <th title="刊登/定价合同币种，非余额原币">合同币种</th>
               <th>分组</th>
               <th>CK 状态</th>
               <th>操作</th>
@@ -1166,11 +1373,26 @@ onMounted(load)
                 <span v-else class="muted-cell">—</span>
               </td>
               <td><span class="quota-cell">{{ store.warehouseCount ?? '—' }}</span></td>
-              <td>
-                <span v-if="store.balanceAmount != null" class="quota-cell" :title="store.balancePeriod || ''">{{ store.balanceAmount.toFixed(2) }}</span>
-                <span v-else class="muted-cell">—</span>
+              <td class="balance-cell">
+                <span
+                  class="balance-main"
+                  :class="`balance-${balanceView(store).tone}`"
+                  :title="balanceView(store).tooltip"
+                >{{ balanceView(store).main }}</span>
+                <span
+                  v-if="balanceView(store).sub"
+                  class="balance-sub"
+                  :class="{ 'balance-sub-warning': balanceView(store).tone === 'warning' }"
+                >{{ balanceView(store).sub }}</span>
+                <span
+                  v-if="balanceView(store).warnTag"
+                  class="balance-error-tag"
+                  :title="balanceView(store).tooltip"
+                >{{ balanceView(store).warnTag }}</span>
               </td>
-              <td><span class="currency-badge">{{ store.currency }}</span></td>
+              <td>
+                <span class="currency-badge" title="刊登/定价合同币种，非余额原币">{{ store.currency }}</span>
+              </td>
               <td><span class="group-badge">{{ store.storeGroup }}</span></td>
               <td>
                 <span
@@ -1206,7 +1428,7 @@ onMounted(load)
         <div class="store-footer-left">
           <span class="select-info">已选 <strong>{{ selected.size }}</strong> 条</span>
           <button class="btn btn-sm btn-ghost" @click="openBatch('group')">批量设分组</button>
-          <button class="btn btn-sm btn-ghost" @click="openBatch('currency')">批量设币种</button>
+          <button class="btn btn-sm btn-ghost" @click="openBatch('currency')">批量设合同币种</button>
           <button class="btn btn-sm btn-ghost danger" @click="batchDelete">批量删除</button>
         </div>
         <div class="store-footer-right">
@@ -1649,12 +1871,12 @@ onMounted(load)
     <div v-if="showBatchDialog" class="modal-overlay" @click.self="showBatchDialog = false">
       <div class="modal-dialog modal-xs">
         <div class="modal-header">
-          <h2>{{ batchMode === 'group' ? '批量设置分组' : '批量设置币种' }}</h2>
+          <h2>{{ batchMode === 'group' ? '批量设置分组' : '批量设置合同币种' }}</h2>
           <button class="modal-close" @click="showBatchDialog = false">×</button>
         </div>
         <div class="modal-body">
           <div class="form-group">
-            <label class="form-label">{{ batchMode === 'group' ? '分组名称' : '币种' }}</label>
+            <label class="form-label">{{ batchMode === 'group' ? '分组名称' : '合同币种（刊登/定价，非余额原币）' }}</label>
             <select v-if="batchMode === 'group'" v-model="batchValue" class="form-select">
               <option v-for="group in groups" :key="group" :value="group">{{ group }}</option>
             </select>
@@ -1669,6 +1891,39 @@ onMounted(load)
         <div class="modal-footer">
           <button class="btn btn-ghost" @click="showBatchDialog = false">取消</button>
           <button class="btn btn-primary" @click="confirmBatch"><FolderPlus :size="14" /> 确认</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 更新余额折算汇率（复用定价配置 CNY→RUB 汇率） -->
+    <div v-if="showRateDialog" class="modal-overlay" @click.self="!rateSaving && (showRateDialog = false)">
+      <div class="modal-dialog modal-xs">
+        <div class="modal-header">
+          <h2>更新余额折算汇率</h2>
+          <button class="modal-close" :disabled="rateSaving" @click="showRateDialog = false">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="rate-dialog-hint">
+            该汇率与定价配置共用（1 CNY = ? RUB），保存后余额人民币折算立即按新汇率重算，并会影响后续定价计算；不会自动改写历史数据。
+          </p>
+          <div class="form-group">
+            <label class="form-label">1 CNY = ? RUB</label>
+            <input
+              v-model="rateInput"
+              type="number"
+              min="0.0001"
+              step="0.01"
+              class="form-input"
+              placeholder="例如 12.5"
+              @keydown.enter="saveExchangeRate"
+            />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" :disabled="rateSaving" @click="showRateDialog = false">取消</button>
+          <button class="btn btn-primary" :disabled="rateSaving" @click="saveExchangeRate">
+            {{ rateSaving ? '保存中...' : '保存并刷新折算' }}
+          </button>
         </div>
       </div>
     </div>
@@ -1883,6 +2138,23 @@ onMounted(load)
 /* 店铺指标列（密钥过期 / 上架额度 / 仓库数 / 余额） */
 .muted-cell { color: var(--text-tertiary); }
 .quota-cell { font-variant-numeric: tabular-nums; color: var(--text-primary); }
+
+/* 余额折算展示 */
+.balance-cell { min-width: 170px; line-height: 1.35; }
+.balance-main { display: block; font-variant-numeric: tabular-nums; font-weight: 600; font-size: 13px; color: var(--text-primary); white-space: nowrap; }
+.balance-main.balance-negative { color: #dc2626; }
+.balance-main.balance-warning { color: #d97706; }
+.balance-sub { display: block; margin-top: 2px; font-size: 11px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.balance-sub.balance-sub-warning { color: #b45309; }
+.balance-error-tag { display: inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; }
+
+/* 余额汇率条 */
+.rate-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; padding: 8px 12px; border: 1px solid var(--border-color-light); border-radius: 8px; background: var(--bg-card); font-size: 12px; }
+.rate-text { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.rate-warning { color: #b45309; font-weight: 600; }
+.rate-update-btn { padding: 3px 9px; font-size: 12px; }
+.rate-hint { color: var(--text-tertiary); font-size: 11px; }
+.rate-dialog-hint { margin: 0 0 12px; font-size: 12px; line-height: 1.6; color: var(--text-secondary); }
 .key-expiry-cell { display: flex; flex-direction: column; gap: 3px; white-space: nowrap; font-size: 11px; color: var(--text-tertiary); }
 .key-expiry-cell strong { font-size: 13px; color: #15803d; }
 .key-expiry-cell .key-days-soon { color: #d97706; }

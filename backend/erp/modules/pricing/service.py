@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import math
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -87,13 +89,51 @@ def get_config_dict(session: Session) -> dict[str, Any]:
 def update_config(session: Session, updates: dict[str, Any]) -> dict[str, Any]:
     """按白名单更新配置；返回更新后的完整配置。"""
     row = get_config_row(session)
+    changed = False
     for key, value in updates.items():
         if key in CONFIG_FLOAT_FIELDS:
             setattr(row, key, float(value))
+            changed = True
         elif key == "default_currency" and value:
             row.default_currency = str(value)
+            changed = True
+    if changed:
+        # 显式刷新时间：同一秒内的连续更新也要让 updatedAt 变化（余额折算展示依赖它）。
+        row.updated_at = datetime.now()
     session.flush()
     return get_config_dict(session)
+
+
+def _valid_rate(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(rate) or rate <= 0:
+        return None
+    return rate
+
+
+def get_exchange_rate_context(session: Session) -> dict[str, Any]:
+    """Return the CNY->RUB exchange-rate context shared by pricing/store modules.
+
+    ``rate`` is ``None`` when the stored configuration is missing or invalid,
+    so callers degrade to showing the original currency instead of guessing.
+    """
+    row = get_config_row(session)
+    rate = _valid_rate(row.exchange_rate_cny_to_rub)
+    updated_at = (
+        row.updated_at.isoformat(sep=" ", timespec="seconds") if row.updated_at else None
+    )
+    return {
+        "currencyFrom": "CNY",
+        "currencyTo": "RUB",
+        "rate": rate,
+        "updatedAt": updated_at,
+        "source": "pricing_config" if rate is not None else "unavailable",
+    }
 
 
 # ===== 类目佣金 =====
