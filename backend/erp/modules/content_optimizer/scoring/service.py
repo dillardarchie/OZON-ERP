@@ -41,6 +41,16 @@ def _cache_key(item: dict[str, Any]) -> str:
     return f"item:{item.get('id')}"
 
 
+def invalidate_item_cache(item_id: Any) -> None:
+    """清除单个商品的评分卡短缓存（官方分更新后调用）。"""
+    try:
+        key = f"item:{int(item_id)}"
+    except (TypeError, ValueError):
+        return
+    with _CACHE_LOCK:
+        _CACHE.pop(key, None)
+
+
 def _cache_get(key: str) -> dict[str, Any] | None:
     now = time.monotonic()
     with _CACHE_LOCK:

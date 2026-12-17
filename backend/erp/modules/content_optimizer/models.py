@@ -16,7 +16,10 @@ class ContentOptimizeRecord(Base):
     """One durable report per optimization attempt."""
 
     __tablename__ = "content_optimize_records"
-    __table_args__ = (Index("ix_content_optimize_records_store_sku", "store_id", "sku"),)
+    __table_args__ = (
+        Index("ix_content_optimize_records_store_sku", "store_id", "sku"),
+        Index("ix_content_optimize_records_score_sync", "score_sync_state", "score_sync_due_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     store_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -29,6 +32,14 @@ class ContentOptimizeRecord(Base):
     report_after: Mapped[str] = mapped_column(Text, default="")
     rating_before: Mapped[float | None] = mapped_column(Float, nullable=True)
     rating_after: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # 预计优化后分及官方评级自动回读状态（独立于 rating_after 原有语义）。
+    score_expected: Mapped[float | None] = mapped_column(Float, nullable=True)
+    score_sync_state: Mapped[str] = mapped_column(String(24), default="", server_default="")
+    score_sync_due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    score_sync_last_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    score_sync_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    score_sync_error: Mapped[str] = mapped_column(Text, default="", server_default="")
+    score_sync_settled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending")
     result_note: Mapped[str] = mapped_column(Text, default="")
     session_id: Mapped[str] = mapped_column(String(64), default="")

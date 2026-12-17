@@ -20,6 +20,11 @@ class ListingStatus(TypedDict):
     scoreBefore: NotRequired[float | None]
     scoreExpected: NotRequired[float | None]
     scoreSynced: NotRequired[bool]
+    scoreActual: NotRequired[float | None]
+    scoreSyncState: NotRequired[str]
+    scoreSyncDueAt: NotRequired[str | None]
+    scoreSyncLastAt: NotRequired[str | None]
+    scoreSyncError: NotRequired[str]
 
 
 _RECORD_ACTIVE = {"pending": "queued", "checking": "running", "ai_running": "running", "writing": "running"}
@@ -28,6 +33,8 @@ _RECORD_SETTLED = {"done", "partial", "skipped", "failed", "pending_submission",
 _BATCH_ACTIVE = ("pending", "running", "cancelling")
 _ABORTED = ("cancelled", "interrupted", "failed")
 _PAGE_CHUNK = 250  # Bound the number of SQL parameters even when legacy clients ask for 5,000 rows.
+_SYNC_COLUMNS = ("score_expected", "score_sync_state", "score_sync_due_at", "score_sync_last_at",
+                 "score_sync_error")
 
 
 def _status(status: str, at: datetime | None = None, record_id: int | None = None,
@@ -40,8 +47,23 @@ def _status(status: str, at: datetime | None = None, record_id: int | None = Non
     return payload
 
 
-def _score_fields(rating_before: Any, rating_after: Any, report_after: Any) -> dict[str, Any]:
-    """Projection is a promise, not a score: only the official readback clears scoreSynced."""
+def _format_at(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ", timespec="seconds")
+    if isinstance(value, str) and value:
+        return value.replace("T", " ")[:19]
+    return None
+
+
+def _score_fields(rating_before: Any, rating_after: Any, report_after: Any,
+                  score_expected: Any = None, score_sync_state: Any = "",
+                  due_at: Any = None, last_at: Any = None, error: Any = "") -> dict[str, Any]:
+    """Project the expected-score sync state onto the listing/history contract.
+
+    pending/failed/checking carry the projection and clear `scoreSynced`; synced/unchanged
+    settle with `scoreSynced=true` and no `scoreExpected`. Legacy records (created before the
+    sync columns existed) remain compatible: a stored scorePlan is still shown as pending.
+    """
     plan: dict[str, Any] = {}
     if isinstance(report_after, str) and report_after:
         try:
@@ -54,22 +76,65 @@ def _score_fields(rating_before: Any, rating_after: Any, report_after: Any) -> d
     if before is None:
         before = _as_score(plan.get("before"))
     after = _as_score(rating_after)
-    expected = after if after is not None else _as_score(plan.get("expected"))
-    if before is None and expected is None:
-        return {}
-    payload: dict[str, Any] = {}
-    if before is not None:
-        payload["scoreBefore"] = before
-    if expected is not None:
+    expected_col = _as_score(score_expected)
+    plan_expected = _as_score(plan.get("expected"))
+    state = str(score_sync_state or "")
+    if after is not None and state not in {"unchanged", "superseded"}:
+        state = "synced"
+    if not state:
+        if after is not None:
+            state = "synced"
+        elif expected_col is None and plan_expected is not None:
+            state = "pending"
+    if state == "superseded":
+        return {"scoreBefore": before} if before is not None else {}
+    if state in {"pending", "checking", "failed"}:
+        expected = expected_col if expected_col is not None else plan_expected
+        if before is None and expected is None:
+            return {}
+        payload: dict[str, Any] = {}
+        if before is not None:
+            payload["scoreBefore"] = before
         payload["scoreExpected"] = expected
-        payload["scoreSynced"] = after is not None
-    return payload
+        payload["scoreSynced"] = False
+        payload["scoreSyncState"] = "failed" if state == "failed" else "pending"
+        payload["scoreSyncDueAt"] = _format_at(due_at)
+        payload["scoreSyncLastAt"] = _format_at(last_at)
+        payload["scoreSyncError"] = str(error or "")
+        return payload
+    if state in {"synced", "unchanged"}:
+        expected = after if after is not None else (plan_expected if state == "synced" else None)
+        actual = after if after is not None else (before if state == "unchanged" else expected)
+        payload = {"scoreSynced": True, "scoreExpected": None, "scoreSyncState": state}
+        if before is not None:
+            payload["scoreBefore"] = before
+        if actual is not None:
+            payload["scoreActual"] = actual
+        return payload
+    # Legacy record without any projection/readback: preserve the old "before only" shape.
+    if before is None:
+        return {}
+    return {"scoreBefore": before}
 
 
 def _as_score(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return round(float(value), 1)
+
+
+def record_status(record: Record) -> ListingStatus:
+    """Listing-shaped optimizationStatus for a single durable record."""
+    status = record.status
+    state = status if status in _RECORD_SETTLED else _RECORD_ACTIVE.get(status, "unavailable")
+    at = record.finished_at or record.started_at or record.created_at
+    scores = _score_fields(
+        record.rating_before, record.rating_after, record.report_after,
+        getattr(record, "score_expected", None), getattr(record, "score_sync_state", ""),
+        getattr(record, "score_sync_due_at", None), getattr(record, "score_sync_last_at", None),
+        getattr(record, "score_sync_error", ""),
+    )
+    return _status(state, at, record.id, scores)
 
 
 def list_statuses(session: Session, rows: list[dict[str, Any]]) -> dict[int, ListingStatus]:
@@ -88,6 +153,8 @@ def list_statuses(session: Session, rows: list[dict[str, Any]]) -> dict[int, Lis
     inspector = inspect(session.connection())
     if not inspector.has_table(Record.__tablename__):
         return result  # An installation without the optimizer should still list online products.
+    record_columns = {column["name"] for column in inspector.get_columns(Record.__tablename__)}
+    has_sync = set(_SYNC_COLUMNS).issubset(record_columns)
     with_batch = inspector.has_table(Item.__tablename__) and inspector.has_table(Group.__tablename__)
     if with_batch:
         with_batch = {"record_id", "offer_id"}.issubset(c["name"] for c in inspector.get_columns(Item.__tablename__))
@@ -100,14 +167,24 @@ def list_statuses(session: Session, rows: list[dict[str, Any]]) -> dict[int, Lis
             result[item_id] = _status("not_run")
         identity = (Record.store_id, Record.ozon_product_id, Record.offer_id)
         latest_ids = select(func.max(Record.id)).where(tuple_(*identity).in_(chunk)).group_by(*identity)
-        attempts = select(*identity, Record.id, Record.status, Record.created_at, Record.started_at,
-                          Record.finished_at, Record.rating_before, Record.rating_after,
-                          Record.report_after).where(Record.id.in_(latest_ids))
-        for (store, product, offer, record_id, status, created, started, finished,
-             rating_before, rating_after, report_after) in session.execute(attempts):
+        columns = [*identity, Record.id, Record.status, Record.created_at, Record.started_at,
+                   Record.finished_at, Record.rating_before, Record.rating_after, Record.report_after]
+        if has_sync:
+            columns.extend((Record.score_expected, Record.score_sync_state, Record.score_sync_due_at,
+                            Record.score_sync_last_at, Record.score_sync_error))
+        attempts = select(*columns).where(Record.id.in_(latest_ids))
+        for values in session.execute(attempts):
+            (store, product, offer, record_id, status, created, started, finished,
+             rating_before, rating_after, report_after, *sync_values) = values
+            score_expected = sync_values[0] if has_sync else None
+            sync_state = sync_values[1] if has_sync else ""
+            due_at = sync_values[2] if has_sync else None
+            last_at = sync_values[3] if has_sync else None
+            sync_error = sync_values[4] if has_sync else ""
             state = status if status in _RECORD_SETTLED else _RECORD_ACTIVE.get(status, "unavailable")
             at = finished or started or created
-            scores = _score_fields(rating_before, rating_after, report_after)
+            scores = _score_fields(rating_before, rating_after, report_after, score_expected,
+                                   sync_state, due_at, last_at, sync_error)
             for item_id in product_keys[(store, product, offer)]:
                 result[item_id] = _status(state, at, record_id, scores)
                 current[item_id] = started or created

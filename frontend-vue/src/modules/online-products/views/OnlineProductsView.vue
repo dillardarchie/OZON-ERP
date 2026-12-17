@@ -42,6 +42,8 @@ import type {
   SkippedStore,
   SyncAllResponse,
 } from '../types'
+import { fetchScoreSyncStatus } from '../api/contentOptimizer'
+import { formatSyncClock, parseSyncTime, scoreSyncStateOf } from '../utils/scoreFormat'
 
 interface WarehouseItem {
   warehouseId: string
@@ -182,15 +184,120 @@ function money(value: number | null | undefined) {
 function scoreColor(score: number) { return score >= 80 ? '#16803c' : score >= 50 ? '#1a73e8' : '#c73535' }
 function scoreLevel(score: number) { return score >= 80 ? '优' : score >= 50 ? '良' : '差' }
 function scoreText(value?: number | null) { return value == null ? '—' : Number(value).toFixed(Number(value) % 1 ? 1 : 0) }
-/** 官方还没回读时，列表先展示预计分并明确标注，不把它当成实时分数。 */
+function rowSyncState(row: OnlineItem) {
+  return scoreSyncStateOf(row.optimizationStatus)
+}
+/** 官方还没回读时（pending/failed），列表先展示预计分并明确标注；落定后不再显示预计。 */
 function projectedScore(row: OnlineItem): number | null {
   const status = row.optimizationStatus
-  if (!status || status.scoreSynced || status.scoreExpected == null) return null
+  const state = rowSyncState(row)
+  if (!status || state === 'synced' || state === 'unchanged' || status.scoreSynced) return null
+  if (status.scoreExpected == null) return null
   return status.scoreExpected
 }
 /** 环上优先显示预计分（与 BCS 一致），官方回读后自然切回官方分。 */
 function ringScore(row: OnlineItem): number | null {
   return projectedScore(row) ?? row.contentScore
+}
+function ringExpectTitle(row: OnlineItem): string {
+  const status = row.optimizationStatus
+  const last = formatSyncClock(status?.scoreSyncLastAt)
+  if (rowSyncState(row) === 'failed') {
+    return `官方评分同步失败${status?.scoreSyncError ? '：' + status.scoreSyncError : ''}；点击刷新可重试，预计 ${scoreText(projectedScore(row))} 保留`
+  }
+  return `Ozon 当前 ${scoreText(row.contentScore)}，ERP 预计优化后 ${scoreText(projectedScore(row))}${last ? `；上次查询 ${last}` : ''}；约 5 分钟同步官方内容评级，可点击刷新提前查询`
+}
+
+/* ── 预计分自动同步：轻量状态轮询（只改状态/官方分，不整页重载、不重置勾选/筛选/滚动） ── */
+const SYNC_POLL_INTERVAL_MS = 30_000
+let syncPollTimer: ReturnType<typeof setTimeout> | undefined
+let syncPolling = false
+
+function needsSyncPolling(row: OnlineItem): boolean {
+  const state = rowSyncState(row)
+  return state === 'pending' || state === 'failed'
+}
+function clearSyncPollTimer() {
+  if (syncPollTimer !== undefined) {
+    clearTimeout(syncPollTimer)
+    syncPollTimer = undefined
+  }
+}
+function scheduleSyncPoll(delayMs?: number) {
+  clearSyncPollTimer()
+  if (typeof document !== 'undefined' && document.hidden) return
+  const targets = rows.value.filter(needsSyncPolling)
+  if (!targets.length) return
+  let delay = delayMs ?? SYNC_POLL_INTERVAL_MS
+  if (delayMs == null) {
+    const dueTimes = targets
+      .map(row => parseSyncTime(row.optimizationStatus?.scoreSyncDueAt))
+      .filter((value): value is number => value != null)
+    if (dueTimes.length) {
+      const untilDue = Math.min(...dueTimes) - Date.now() + 1000
+      if (untilDue > 0 && untilDue < delay) delay = Math.max(1000, untilDue)
+    }
+  }
+  syncPollTimer = setTimeout(() => {
+    syncPollTimer = undefined
+    void pollScoreSyncStatus()
+  }, Math.max(1000, delay))
+}
+async function refreshRowContentCache(id: number) {
+  try {
+    const res = await http.get<{ rating?: number; groups?: unknown[]; syncedAt?: string }>(
+      `/api/online-products/${id}/content-rating`,
+    )
+    const row = rows.value.find(item => item.id === id)
+    if (!row) return
+    if (typeof res.data?.rating === 'number') row.contentScore = res.data.rating
+    if (res.data?.groups?.length) row.contentGroups = res.data as OnlineItem['contentGroups']
+  } catch { /* cached read failure must not break status polling */ }
+}
+async function pollScoreSyncStatus() {
+  if (syncPolling) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    clearSyncPollTimer()
+    return
+  }
+  const targets = rows.value.filter(needsSyncPolling)
+  if (!targets.length) {
+    clearSyncPollTimer()
+    return
+  }
+  syncPolling = true
+  try {
+    const data = await fetchScoreSyncStatus(targets.map(row => row.id))
+    const byId = new Map((data.items ?? []).map(item => [item.id, item]))
+    const cacheRefreshes: Promise<void>[] = []
+    for (const row of rows.value) {
+      const incoming = byId.get(row.id)
+      if (!incoming) continue
+      const previousState = rowSyncState(row)
+      if (incoming.optimizationStatus) row.optimizationStatus = incoming.optimizationStatus as ListingOptimizationStatus
+      if (incoming.contentScore !== undefined) row.contentScore = incoming.contentScore
+      const nextState = rowSyncState(row)
+      if ((previousState === 'pending' || previousState === 'failed')
+        && (nextState === 'synced' || nextState === 'unchanged')) {
+        cacheRefreshes.push(refreshRowContentCache(row.id))
+      }
+      if (ratingItem.value?.id === row.id) ratingItem.value = row
+      if (hoverItem.value?.id === row.id) hoverItem.value = row
+    }
+    if (cacheRefreshes.length) await Promise.allSettled(cacheRefreshes)
+  } catch { /* transient polling failure: keep list usable and retry after interval */ }
+  finally {
+    syncPolling = false
+    scheduleSyncPoll()
+  }
+}
+function onVisibilityChange() {
+  if (document.hidden) {
+    clearSyncPollTimer()
+    return
+  }
+  if (document.visibilityState === 'visible') void loadStoreOptions()
+  if (rows.value.some(needsSyncPolling)) void pollScoreSyncStatus()
 }
 
 const tableViewport = ref<HTMLDivElement | null>(null)
@@ -343,6 +450,7 @@ async function load(preserveSelection = false) {
     rows.value = response.data.list
     total.value = response.data.total
     selected.value = preserveSelection ? new Set(rows.value.filter(row => selected.value.has(row.id)).map(row => row.id)) : new Set()
+    scheduleSyncPoll()
     void loadCounts()
   } catch (e) {
     if (id === requestId) { error.value = (e as Error).message; rows.value = [] }
@@ -975,20 +1083,33 @@ const priceItem = ref<OnlineItem | null>(null)
 const RING_LENGTH = 2 * Math.PI * 18
 const refreshingId = ref<number | null>(null)
 
-/** 环形单元格右侧的小刷新：强制从 Ozon 重拉该商品评级并就地回填 */
+/** 环形单元格右侧的小刷新：强制从 Ozon 重拉该商品评级并就地回填（同时结算最新 pending 优化记录） */
 async function refreshRating(item: OnlineItem) {
   if (refreshingId.value != null) return
   refreshingId.value = item.id
   try {
-    const res = await http.get<{ rating?: number; groups?: unknown[]; syncedAt?: string }>(
+    const res = await http.get<{
+      rating?: number; groups?: unknown[]; syncedAt?: string; optimizationStatus?: ListingOptimizationStatus | null
+    }>(
       `/api/online-products/${item.id}/content-rating`,
       { params: { refresh: true } },
     )
     const data = res.data
+    const nextStatus = data?.optimizationStatus
+    if (nextStatus) item.optimizationStatus = nextStatus
     if (typeof data?.rating === 'number') item.contentScore = data.rating
     if (data?.groups) item.contentGroups = data as OnlineItem['contentGroups']
-    toast(`已刷新内容评级：${item.contentScore != null ? Number(item.contentScore).toFixed(1) : '-'}`, 'success')
-    if (ratingItem.value?.id === item.id) ratingItem.value = { ...item }
+    const state = rowSyncState(item)
+    if (nextStatus && (state === 'pending' || state === 'failed')) {
+      toast('已查询 Ozon，官方分尚未变化，系统将继续自动同步', 'info')
+    } else if (nextStatus && state === 'unchanged') {
+      toast(`已查询 Ozon：官方评分未变化（${item.contentScore != null ? Number(item.contentScore).toFixed(1) : '-'}）`, 'success')
+    } else {
+      toast(`已刷新内容评级：${item.contentScore != null ? Number(item.contentScore).toFixed(1) : '-'}`, 'success')
+    }
+    if (ratingItem.value?.id === item.id) ratingItem.value = item
+    if (hoverItem.value?.id === item.id) hoverItem.value = item
+    scheduleSyncPoll()
   } catch (e: any) {
     toast(e?.message || '刷新内容评级失败', 'error')
   } finally {
@@ -1031,11 +1152,15 @@ function showRatingHover(item: OnlineItem, ev: MouseEvent | FocusEvent) {
   hoverPos.top = Math.max(12, Math.min(rect.top, window.innerHeight - 700))
   hoverItem.value = item
 }
-function updateContentRating(id: number, data: { rating: number; groups: unknown[]; syncedAt: string }) {
+function updateContentRating(id: number, data: { rating: number; groups: unknown[]; syncedAt: string; optimizationStatus?: ListingOptimizationStatus | null }) {
   const item = rows.value.find(row => row.id === id)
   if (item) {
-    item.contentScore = data.rating
+    if (typeof data.rating === 'number') item.contentScore = data.rating
     item.contentGroups = data
+    if (data.optimizationStatus) item.optimizationStatus = data.optimizationStatus
+    if (ratingItem.value?.id === id) ratingItem.value = item
+    if (hoverItem.value?.id === id) hoverItem.value = item
+    scheduleSyncPoll()
   }
 }
 onBeforeUnmount(keepRatingHover)
@@ -1137,6 +1262,22 @@ function openBatchOptimize() {
 function onOptimizeFinished() {
   // 终态后重载当前页；保留列表原有勾选（load(true) 仅保留当前页仍存在的交集）。
   void load(true)
+}
+
+function onOptimizeRefreshed(payload: { optimizationStatus?: ListingOptimizationStatus | null }) {
+  const status = payload?.optimizationStatus
+  if (status) {
+    const row = rows.value.find(item => item.optimizationStatus?.recordId === status.recordId)
+    if (row) {
+      row.optimizationStatus = status
+      if (status.scoreSynced && status.scoreActual != null) row.contentScore = status.scoreActual
+      if (ratingItem.value?.id === row.id) ratingItem.value = row
+      if (hoverItem.value?.id === row.id) hoverItem.value = row
+      void refreshRowContentCache(row.id)
+    }
+  }
+  if (rows.value.some(needsSyncPolling)) void pollScoreSyncStatus()
+  else scheduleSyncPoll()
 }
 
 const taskList = computed(() => {
@@ -1394,9 +1535,6 @@ function onLegacyProductsRefresh() {
 function onStoresChanged() {
   void loadStoreOptions()
 }
-function onVisibilityChange() {
-  if (document.visibilityState === 'visible') void loadStoreOptions()
-}
 onActivated(() => {
   void loadStoreOptions()
 })
@@ -1422,6 +1560,7 @@ onMounted(() => {
   preloadLegacyEditor()
 })
 onBeforeUnmount(() => {
+  clearSyncPollTimer()
   tableResizeObserver?.disconnect()
   document.removeEventListener('click', onDocClickForMore, true)
   document.removeEventListener('keydown', onMoreKeydown)
@@ -1673,16 +1812,16 @@ onBeforeUnmount(() => {
                   </svg>
                 </button>
               </div>
-              <span v-if="projectedScore(row) != null" class="ring-expect"
-                :title="`Ozon 当前 ${scoreText(row.contentScore)}，ERP 预计优化后 ${scoreText(projectedScore(row))}；约 5 分钟后同步官方内容评级`">
-                预计
+              <span v-if="projectedScore(row) != null" class="ring-expect" :class="{ failed: rowSyncState(row) === 'failed' }"
+                :title="ringExpectTitle(row)">
+                {{ rowSyncState(row) === 'failed' ? '同步失败' : '预计' }}
               </span>
               <span v-else-if="ringScore(row) != null" class="ring-level" :title="`${scoreLevel(Number(ringScore(row)))}（${scoreText(ringScore(row))} 分）`">{{ scoreLevel(Number(ringScore(row))) }}</span>
               </div>
             </td>
             <td v-if="visibleColumns.optimization" class="optimization-col">
               <ProductOptimizationStatus :result="row.optimizationStatus" :retry-disabled="busy"
-                @retry="retryOptimization(row)" />
+                @retry="retryOptimization(row)" @refresh="refreshRating(row)" />
             </td>
             <td v-if="visibleColumns.status" class="status-col">
               <span class="status-badge" :class="`s-${row.status}`">{{ STATUS_LABELS[row.status] || row.status }}</span>
@@ -1971,6 +2110,7 @@ onBeforeUnmount(() => {
       :source="optimizeSession.source"
       @close="closeOptimize"
       @finished="onOptimizeFinished"
+      @refreshed="onOptimizeRefreshed"
     />
 
     <!-- 内容评级明细（BCS 同款：三模块分数 + 推荐补充属性） -->
@@ -2127,6 +2267,7 @@ th.actions-col{background:#fafbfc;z-index:3}
 .rating-wrap{display:flex;flex-direction:column;align-items:center;gap:2px}
 .rating-cell{display:flex;align-items:center;gap:2px}
 .ring-expect{color:#d98200;font-size:12px;line-height:1.25;font-variant-numeric:tabular-nums;cursor:default}
+.ring-expect.failed{color:#a82b2b}
 .ring-level{font-size:11px;color:#8492a6;line-height:1.25}
 .ring-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:42px;height:42px;padding:0;border:0;background:transparent;cursor:pointer;border-radius:50%;transition:background .15s}
 .ring-btn:hover{background:#f2f7ff}

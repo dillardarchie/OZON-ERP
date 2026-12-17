@@ -156,6 +156,7 @@ def apply_one(session: Session, item: dict[str, Any], materials: dict[str, Any] 
                                 "attributeCompletion": report, "attributes": {}}
     session.add(record)
     session.flush()
+    service.score_sync.supersede_older(session, record)
     service._checkpoint(record, platform)
     session.commit()
 
