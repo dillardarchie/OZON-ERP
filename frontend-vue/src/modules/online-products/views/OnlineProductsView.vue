@@ -305,6 +305,7 @@ function onVisibilityChange() {
     clearSyncPollTimer()
     return
   }
+  if (document.visibilityState === 'visible') void loadStoreOptions()
   if (rows.value.some(needsSyncPolling)) void pollScoreSyncStatus()
 }
 
@@ -1482,9 +1483,6 @@ function onLegacyProductsRefresh() {
 }
 function onStoresChanged() {
   void loadStoreOptions()
-}
-function onVisibilityChange() {
-  if (document.visibilityState === 'visible') void loadStoreOptions()
 }
 onActivated(() => {
   void loadStoreOptions()
