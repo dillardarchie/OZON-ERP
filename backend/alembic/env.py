@@ -41,6 +41,34 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _ensure_version_table_capacity(connection) -> None:
+    """Alembic 默认 version_num 为 VARCHAR(32)，而 0041 迁移 revision 名长度为 33。
+
+    在 PostgreSQL 上迁移前把版本表扩到 VARCHAR(64)（不存在时按 64 预建），
+    避免更新 alembic_version_geekozon 时触发 StringDataRightTruncation。
+    """
+    if connection.dialect.name != "postgresql":
+        return
+    from sqlalchemy import text
+
+    qualified = f'"{SCHEMA_NAME}"."alembic_version_geekozon"'
+    exists = connection.execute(
+        text("SELECT to_regclass(:name)"), {"name": f"{SCHEMA_NAME}.alembic_version_geekozon"}
+    ).scalar()
+    if exists:
+        connection.execute(
+            text(f"ALTER TABLE {qualified} ALTER COLUMN version_num TYPE VARCHAR(64)")
+        )
+    else:
+        connection.execute(
+            text(
+                f"CREATE TABLE {qualified} ("
+                "version_num VARCHAR(64) NOT NULL, "
+                "CONSTRAINT alembic_version_geekozon_pkc PRIMARY KEY (version_num))"
+            )
+        )
+
+
 def run_migrations_online() -> None:
     connectable = engine()
     with connectable.connect() as connection:
@@ -54,6 +82,7 @@ def run_migrations_online() -> None:
             version_table="alembic_version_geekozon",
         )
         with context.begin_transaction():
+            _ensure_version_table_capacity(connection)
             context.run_migrations()
 
 
