@@ -894,13 +894,13 @@ def test_online_promotion_exits_table_created_in_metadata(db_session):
     }.issubset(columns)
 
 
-def test_migration_0036_upgrade_downgrade():
-    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0036_online_promotion_exits.py"
-    spec = spec_from_file_location("0036_online_promotion_exits", path)
+def test_migration_0037_upgrade_downgrade():
+    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0037_online_promotion_exits.py"
+    spec = spec_from_file_location("0037_online_promotion_exits", path)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.revision == "0036_online_promotion_exits"
-    assert module.down_revision == "0035_content_optimize_drafts"
+    assert module.revision == "0037_online_promotion_exits"
+    assert module.down_revision == "0036_store_balance_currency"
 
     db = create_engine("sqlite://")
     with db.begin() as conn, Operations.context(MigrationContext.configure(conn)):

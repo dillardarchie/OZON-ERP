@@ -1,7 +1,7 @@
 """Add online promotion exit audit/idempotency table.
 
-Revision ID: 0036_online_promotion_exits
-Revises: 0035_content_optimize_drafts
+Revision ID: 0037_online_promotion_exits
+Revises: 0036_store_balance_currency
 Create Date: 2026-12-17
 """
 from __future__ import annotations
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision = "0036_online_promotion_exits"
-down_revision = "0035_content_optimize_drafts"
+revision = "0037_online_promotion_exits"
+down_revision = "0036_store_balance_currency"
 branch_labels = None
 depends_on = None
 
