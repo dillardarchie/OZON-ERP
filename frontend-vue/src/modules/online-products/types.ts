@@ -346,3 +346,137 @@ export interface SyncAllResponse {
   storeResults?: StoreSyncResult[]
   skippedStores?: SkippedStore[]
 }
+
+// ===== 促销活动详情与退出（Ozon Promos） =====
+
+/** v5/product/info/prices -> price_detail.marketingActions 项。 */
+export interface MarketingActionSummary {
+  title?: string
+  value?: number | string | null
+  dateFrom?: string
+  dateTo?: string
+}
+
+/** 在线商品 priceDetail 缓存结构（扩展可选促销字段，兼容旧缓存）。 */
+export interface OnlinePriceDetail {
+  offerId?: string
+  productId?: number | string | null
+  currency?: string
+  salePrice?: number | null
+  oldPrice?: number | null
+  /** 卖家活动后的上限价（marketing_seller_price），不是最终结算价。 */
+  promoPrice?: number | null
+  minPrice?: number | null
+  minPriceValidUntil?: string | null
+  marketingPeriodFrom?: string | null
+  marketingPeriodTo?: string | null
+  marketingActions?: MarketingActionSummary[] | null
+  ozonActionsExist?: boolean
+  autoAddToOzonActionsListEnabled?: boolean
+  commissionPercent?: number | null
+  commissionAmount?: number | null
+  saleSchema?: string
+  competitorPrice?: number | null
+  priceIndexColor?: string | null
+  priceIndexKey?: string | null
+  priceIndexLabel?: string | null
+  ozonIndexPrice?: number | null
+  ozonIndexCurrency?: string | null
+  /** 自动应用活动；不等于已参与促销活动。 */
+  autoActionEnabled?: boolean
+  syncedAt?: string
+}
+
+export interface Promotion {
+  actionId: string | null
+  title: string
+  actionType: string
+  isVoucher: boolean
+  discountType: string
+  discountValue: number | string | null
+  dateFrom: string
+  dateTo: string
+  freezeDate: string
+  status: 'active' | 'planned' | 'ended' | 'frozen' | string
+  addMode: string
+  actionPrice: number | null
+  maxActionPrice: number | null
+  alertMaxActionPrice: number | null
+  alertMaxActionPriceFailed: boolean
+  minSellerPrice: number | null
+  basePrice: number | null
+  oldPrice: number | null
+  currency: string
+  stock: number | null
+  source: string
+  exitMode: 'deactivate' | 'price_raise' | 'unsupported' | string
+  exitable: boolean
+  exitDisabledReason: string
+}
+
+export interface PriceBreakdown {
+  currency: string
+  sale: number | null
+  old: number | null
+  promo: number | null
+  min: number | null
+  minValidUntil: string | null
+  priceIndexColor: string
+  priceIndexKey?: string
+  priceIndexLabel: string
+  commissionPercent: number | null
+  commissionAmount: number | null
+  saleSchema: string
+}
+
+export interface PromotionDetail {
+  itemId: number
+  productId: string
+  offerId: string
+  title: string
+  storeId?: number | string | null
+  currency: string
+  source: 'live' | 'cache' | string
+  stale: boolean
+  degraded: boolean
+  message: string
+  syncedAt: string
+  participating: boolean
+  participatingCount: number
+  promotions: Promotion[]
+  priceBreakdown: PriceBreakdown
+}
+
+export interface ExitPromotionRequest {
+  requestId: string
+  actionId: string
+  expectProductId: string
+  expectActionTitle: string
+  confirmed: boolean
+}
+
+export interface ExitPromotionResponse {
+  requestId: string
+  status: 'succeeded' | 'failed' | 'unknown' | string
+  actionId: string
+  actionTitle: string
+  exitMode: string
+  message: string
+  alreadyExited?: boolean
+  promotions: PromotionDetail | null
+  priceDetail?: OnlinePriceDetail | null
+}
+
+export interface PromotionExitStatus {
+  requestId: string
+  status: string
+  actionId: string
+  actionTitle: string
+  actionType: string
+  exitMode: string
+  errorCode: string
+  errorMessage: string
+  message: string
+  createdAt?: string | null
+  finishedAt?: string | null
+}

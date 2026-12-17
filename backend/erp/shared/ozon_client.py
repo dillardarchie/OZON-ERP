@@ -66,12 +66,13 @@ def _get_store_credentials(store_id: str | None = None) -> tuple[str | None, str
 
 def _call_ozon_api(
     endpoint: str,
-    body: dict[str, Any],
+    body: dict[str, Any] | None = None,
     client_id=None,
     api_key=None,
     *,
     timeout: float = 45,
     max_attempts: int = 3,
+    method: str = "POST",
 ) -> dict[str, Any]:
     if not client_id or not api_key:
         client_id, api_key = _get_store_credentials()
@@ -86,6 +87,7 @@ def _call_ozon_api(
     }
 
     url = f"{OZON_API_BASE}{endpoint}"
+    http_method = str(method or "POST").upper()
     last_error: str | None = None
     attempts = max(1, int(max_attempts))
     for attempt in range(attempts):
@@ -93,13 +95,22 @@ def _call_ozon_api(
             # 显式禁用环境代理（HTTP_PROXY/HTTPS_PROXY）。本机 Clash 的 7897
             # 端口能连 Google，但对 api-seller.ozon.ru 会在 TLS 握手阶段被断开；
             # 直连 Ozon 反而正常。Ozon OpenAPI 必须走直连，不能继承系统代理。
-            resp = requests.post(
-                url,
-                json=body,
-                headers=headers,
-                timeout=timeout,
-                proxies={"http": None, "https": None},
-            )
+            if http_method == "GET":
+                # GET 请求不发送 body（Ozon /v1/actions 等只读接口）。
+                resp = requests.get(
+                    url,
+                    headers=headers,
+                    timeout=timeout,
+                    proxies={"http": None, "https": None},
+                )
+            else:
+                resp = requests.post(
+                    url,
+                    json=body if body is not None else {},
+                    headers=headers,
+                    timeout=timeout,
+                    proxies={"http": None, "https": None},
+                )
             try:
                 data = resp.json()
             except ValueError:
@@ -692,6 +703,190 @@ def get_product_prices(offer_ids=None, product_ids=None, client_id=None, api_key
     if not isinstance(result, dict):
         return []
     return result.get("items") or (result.get("result") or {}).get("items") or []
+
+
+# ========== Ozon Promos 促销活动 ==========
+# 有效接口：GET /v1/actions、POST /v2/actions/products、POST /v2/actions/candidates、
+# POST /v2/actions/products/deactivate、POST /v1/actions/products/update。
+# 旧 v1/actions/products|deactivate|candidates 已 deprecated（2026-10-13），不再调用。
+
+
+def _promo_action_id(action_id: Any) -> int:
+    if isinstance(action_id, bool):
+        raise OzonAPIError("无效的促销活动 ID", 400)
+    if isinstance(action_id, int):
+        if action_id > 0:
+            return action_id
+        raise OzonAPIError("无效的促销活动 ID", 400)
+    text = str(action_id or "").strip()
+    if not text.isdigit() or int(text) <= 0:
+        raise OzonAPIError("无效的促销活动 ID", 400)
+    return int(text)
+
+
+def list_promos(client_id=None, api_key=None, *, max_attempts: int = 3) -> list[dict[str, Any]]:
+    """GET /v1/actions：当前店铺可参与的促销活动列表（返回 result[]）。"""
+    data = _call_ozon_api(
+        "/v1/actions",
+        None,
+        client_id,
+        api_key,
+        max_attempts=max_attempts,
+        method="GET",
+    )
+    if not isinstance(data, dict):
+        return []
+    result = data.get("result")
+    if isinstance(result, list):
+        return [item for item in result if isinstance(item, dict)]
+    actions = data.get("actions")
+    if isinstance(actions, list):
+        return [item for item in actions if isinstance(item, dict)]
+    return []
+
+
+def get_promo_products(
+    action_id,
+    limit: int = 100,
+    last_id: str = "",
+    client_id=None,
+    api_key=None,
+    *,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    """POST /v2/actions/products：某活动已参加商品分页（limit<=100）。"""
+    body: dict[str, Any] = {
+        "action_id": _promo_action_id(action_id),
+        "limit": min(max(int(limit or 100), 1), 100),
+    }
+    if last_id:
+        body["last_id"] = str(last_id)
+    data = _call_ozon_api(
+        "/v2/actions/products",
+        body,
+        client_id,
+        api_key,
+        max_attempts=max_attempts,
+    )
+    if not isinstance(data, dict):
+        return {"products": [], "total": None, "last_id": ""}
+    payload = data.get("result") if isinstance(data.get("result"), dict) else data
+    products = payload.get("products")
+    if not isinstance(products, list):
+        products = []
+    return {
+        "products": [p for p in products if isinstance(p, dict)],
+        "total": payload.get("total"),
+        "last_id": str(payload.get("last_id") or ""),
+    }
+
+
+def get_promo_candidates(
+    action_id,
+    limit: int = 100,
+    last_id: str = "",
+    client_id=None,
+    api_key=None,
+    *,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    """POST /v2/actions/candidates：某活动可参加商品分页（可选能力）。"""
+    body: dict[str, Any] = {
+        "action_id": _promo_action_id(action_id),
+        "limit": min(max(int(limit or 100), 1), 100),
+    }
+    if last_id:
+        body["last_id"] = str(last_id)
+    data = _call_ozon_api(
+        "/v2/actions/candidates",
+        body,
+        client_id,
+        api_key,
+        max_attempts=max_attempts,
+    )
+    if not isinstance(data, dict):
+        return {"products": [], "total": None, "last_id": ""}
+    payload = data.get("result") if isinstance(data.get("result"), dict) else data
+    products = payload.get("products")
+    if not isinstance(products, list):
+        products = []
+    return {
+        "products": [p for p in products if isinstance(p, dict)],
+        "total": payload.get("total"),
+        "last_id": str(payload.get("last_id") or ""),
+    }
+
+
+def deactivate_promo_products(
+    action_id,
+    product_ids,
+    client_id=None,
+    api_key=None,
+    *,
+    max_attempts: int = 1,
+) -> dict[str, Any]:
+    """POST /v2/actions/products/deactivate：退出优惠码等活动（写操作默认单次不重试）。"""
+    ids = [str(pid).strip() for pid in (product_ids or []) if str(pid).strip()]
+    if not ids:
+        raise OzonAPIError("缺少要退出的商品 ID", 400)
+    body = {"action_id": _promo_action_id(action_id), "product_ids": ids[:1000]}
+    return _call_ozon_api(
+        "/v2/actions/products/deactivate",
+        body,
+        client_id,
+        api_key,
+        max_attempts=max(1, int(max_attempts or 1)),
+    )
+
+
+def update_promo_products(
+    action_id,
+    products,
+    client_id=None,
+    api_key=None,
+    *,
+    max_attempts: int = 1,
+) -> dict[str, Any]:
+    """POST /v1/actions/products/update：更新活动商品价格（boosting 调价退出）；单次不重试。"""
+    normalized: list[dict[str, Any]] = []
+    for item in products or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pid = _promo_action_id(item.get("product_id"))
+        except OzonAPIError:
+            continue
+        action_price = item.get("action_price")
+        if isinstance(action_price, dict):
+            amount = action_price.get("amount")
+            currency = action_price.get("currency")
+        else:
+            amount = action_price
+            currency = None
+        text = str(amount if amount is not None else "").strip()
+        if not text:
+            continue
+        currency_text = str(currency or "").strip().upper()
+        entry: dict[str, Any] = {
+            "product_id": pid,
+            "action_price": {"amount": text, "currency": currency_text},
+        }
+        if item.get("stock") is not None:
+            try:
+                entry["stock"] = int(item["stock"])
+            except (TypeError, ValueError):
+                pass
+        normalized.append(entry)
+    if not normalized:
+        raise OzonAPIError("缺少要更新的活动商品", 400)
+    body = {"action_id": _promo_action_id(action_id), "products": normalized[:1000]}
+    return _call_ozon_api(
+        "/v1/actions/products/update",
+        body,
+        client_id,
+        api_key,
+        max_attempts=max(1, int(max_attempts or 1)),
+    )
 
 
 def get_product_stocks(product_ids=None, offer_ids=None, client_id=None, api_key=None, limit: int = 1000):
