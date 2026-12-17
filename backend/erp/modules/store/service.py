@@ -74,8 +74,76 @@ def assess_pasted_ck(ck: str, client_id: str | None = None) -> tuple[bool, str]:
     return True, ""
 
 
-def store_dict(store: Store, mask_key: bool = True, ck_status: str | None = None) -> dict[str, Any]:
+def _decrypt_api_key(raw: str | None) -> str | None:
+    """解密 API Key；加密串无法还原（解密失败）时视为无有效凭证。"""
+    if not raw:
+        return None
+    text = str(raw)
+    value = decrypt_secret(text)
+    if not value:
+        return None
+    if text.startswith("enc$v1$") and value == text:
+        return None
+    return str(value).strip() or None
+
+
+def store_credential_status(
+    session: Session | None,
+    store: Store,
+    ck_status: str | None = None,
+) -> tuple[str, str]:
+    """只读判定店铺商品同步凭证状态：返回 (credentialStatus, 中文 reason)。
+
+    - API 凭证完整（授权 active + client_id/store_id + 可解密 api_key）→ ok（无需 CK 记录）；
+    - Cookie 授权且无 API 凭证：CK 池有效 → no_api_credential，否则 ck_expired；
+    - 其余（未激活 / 缺少 API Key / 解密失败）→ unauthorized。
+    不返回密钥或密文。
+    """
+    api_key = _decrypt_api_key(store.api_key)
+    client_ref = str(store.client_id or store.store_id or "").strip()
+    if store.auth_status == "active" and client_ref and api_key:
+        return "ok", ""
+    if store.auth_status == "active" and store.auth_type == "cookie":
+        effective_ck = ck_status
+        if effective_ck is None:
+            effective_ck = ck_status_for_store(session, store) if session is not None else "已失效"
+        if effective_ck == "有效":
+            return "no_api_credential", "仅 Cookie 授权，未配置 API 凭证，无法同步商品"
+        return "ck_expired", "Cookie 授权已失效，请在店铺管理重新绑定 CK"
+    return "unauthorized", "未授权：缺少 API 凭证或店铺未激活"
+
+
+def is_store_syncable(
+    session: Session | None,
+    store: Store,
+    ck_status: str | None = None,
+) -> bool:
+    return store_credential_status(session, store, ck_status=ck_status)[0] == "ok"
+
+
+def list_syncable_stores(session: Session) -> list[Store]:
+    """全部可同步商品（API 凭证完整且授权 active）的店铺，按 Store.id asc。"""
+    stores = find_all(session)
+    ck_statuses = ck_status_by_client_ids(
+        session, [s.client_id or s.store_id or "" for s in stores]
+    )
+    return [
+        s for s in stores
+        if store_credential_status(
+            session, s, ck_status=ck_statuses.get((s.client_id or "").strip(), "已失效")
+        )[0] == "ok"
+    ]
+
+
+def store_dict(
+    store: Store,
+    mask_key: bool = True,
+    ck_status: str | None = None,
+    credential_status: str | None = None,
+) -> dict[str, Any]:
     """行转前端字典：布尔/驼峰转换 + api_key 掩码（与旧响应结构一致）。"""
+    if credential_status is None:
+        credential_status = store_credential_status(None, store, ck_status=ck_status)[0]
     data = {
         "id": store.id,
         "storeId": store.store_id,
@@ -86,6 +154,7 @@ def store_dict(store: Store, mask_key: bool = True, ck_status: str | None = None
         "authType": "API授权" if store.auth_type == "api" else "Cookie授权",
         "authStatus": store.auth_status,
         "ckStatus": ck_status or "已失效",
+        "credentialStatus": credential_status,
         "authTime": store.auth_time,
         "todayLimit": store.today_limit,
         "keyExpiresAt": store.key_expires_at,
@@ -112,6 +181,18 @@ def store_dict(store: Store, mask_key: bool = True, ck_status: str | None = None
 
 def find_by_id(session: Session, store_pk: int) -> Store | None:
     return session.get(Store, store_pk)
+
+
+def store_id_select():
+    """只读子查询：全部店铺主键（供在线商品判定未关联/已删除店铺的孤儿行）。"""
+    return select(Store.id)
+
+
+def find_by_ids(session: Session, store_pks: list[int]) -> list[Store]:
+    ids = sorted({int(pk) for pk in store_pks if pk is not None})
+    if not ids:
+        return []
+    return list(session.scalars(select(Store).where(Store.id.in_(ids))).all())
 
 
 def find_by_store_id(session: Session, store_id: Any) -> Store | None:
@@ -625,7 +706,8 @@ def fetch_store_metrics(session: Session, store_pk: int) -> dict[str, Any]:
     store.metrics_fetched_at = _dt.now().isoformat(sep=" ", timespec="seconds")
     store.metrics_error = "; ".join(f"{key}: {value}" for key, value in errors.items()) or None
     session.flush()
-    return store_dict(store)
+    cred_status = store_credential_status(session, store)[0]
+    return store_dict(store, credential_status=cred_status)
 
 
 # ============================================================================

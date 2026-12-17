@@ -95,8 +95,13 @@ def list_stores(
     ck_statuses = service.ck_status_by_client_ids(session, [s.client_id for s in stores if s.client_id])
     if ckStatus:
         stores = [s for s in stores if ck_statuses.get(s.client_id or "", "已失效") == ckStatus]
+    items = []
+    for store in stores:
+        ck = ck_statuses.get(store.client_id or "", "已失效")
+        cred, _ = service.store_credential_status(session, store, ck_status=ck)
+        items.append(service.store_dict(store, ck_status=ck, credential_status=cred))
     return {
-        "list": [service.store_dict(s, ck_status=ck_statuses.get(s.client_id or "", "已失效")) for s in stores],
+        "list": items,
         "total": len(stores),
     }
 
@@ -120,7 +125,8 @@ def create_store(body: StoreCreate, session: Session = Depends(get_session)) -> 
         )
     except service.StoreError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return service.store_dict(store)
+    cred, _ = service.store_credential_status(session, store)
+    return service.store_dict(store, credential_status=cred)
 
 
 @router.put("/api/stores/batch/group", summary="批量设置分组")
@@ -208,7 +214,9 @@ def set_cookies(body: SetCookies, session: Session = Depends(get_session)) -> di
 @router.get("/api/stores/{store_pk}", summary="店铺详情")
 def get_store(store_pk: int, session: Session = Depends(get_session)) -> dict[str, Any]:
     store = _get_session_store(session, store_pk)
-    return service.store_dict(store, ck_status=service.ck_status_for_store(session, store))
+    ck = service.ck_status_for_store(session, store)
+    cred, _ = service.store_credential_status(session, store, ck_status=ck)
+    return service.store_dict(store, ck_status=ck, credential_status=cred)
 
 
 @router.put("/api/stores/{store_pk}", summary="更新店铺")
@@ -232,7 +240,9 @@ def update_store(store_pk: int, body: StoreUpdate, session: Session = Depends(ge
         store = service.update_store(session, store_pk, updates)
     except service.StoreError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return service.store_dict(store)
+    ck = service.ck_status_for_store(session, store)
+    cred, _ = service.store_credential_status(session, store, ck_status=ck)
+    return service.store_dict(store, ck_status=ck, credential_status=cred)
 
 
 @router.delete("/api/stores/{store_pk}", summary="删除店铺")

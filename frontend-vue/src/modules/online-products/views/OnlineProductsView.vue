@@ -10,7 +10,7 @@
  * count-by-filter/旧 stats、恒 0 页签折叠、工具栏精简、行操作分级、1024 窄屏降级。
  * 价格统一人民币；库存/价格变更推送 Ozon。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   Download, Loader2, MoreHorizontal, Pencil, Search, Trash2, Wand2,
 } from 'lucide-vue-next'
@@ -31,7 +31,14 @@ import {
   loadTaskRegistry,
   removeTask,
 } from '../composables/scoreTaskStore'
-import type { OptimizeScopeItem } from '../types'
+import type {
+  OptimizeScopeItem,
+  StoreOption,
+  StoreOptionsResponse,
+  StoreSyncResult,
+  SkippedStore,
+  SyncAllResponse,
+} from '../types'
 
 interface WarehouseItem {
   warehouseId: string
@@ -118,9 +125,12 @@ const error = ref('')
 const selected = ref<Set<number>>(new Set())
 const attributeEditIds = ref<number[] | null>(null)
 const activeStatus = ref('')
-const filters = reactive({ keyword: '', group: '', store: '' })
+const filters = reactive({ keyword: '', group: '', storeId: '' })
 const groups = ref<string[]>([])
-const stores = ref<string[]>([])
+const stores = ref<StoreOption[]>([])
+const storeOptionsMeta = reactive({ totalStores: 0, syncableStores: 0, unboundProductCount: 0 })
+const syncReport = ref<{ summary: string; details: string[] } | null>(null)
+let storeOptionsRequestId = 0
 let requestId = 0
 
 /** 页签计数（v2 M8 契约）：优先 WS3 的 count-by-filter 口径；未就绪时兼容旧 /stats（全量分组）；
@@ -131,7 +141,7 @@ const tabCounts = computed<Record<string, number>>(() => {
     const f = filteredCounts.value
     return { ...f.stats, '': f.filteredTotal ?? f.total }
   }
-  const hasFilter = !!(filters.keyword || filters.group || filters.store || activeStatus.value)
+  const hasFilter = !!(filters.keyword || filters.group || filters.storeId || activeStatus.value)
   return { ...stats.value, '': hasFilter ? total.value : (statsTotal.value || total.value) }
 })
 const statsTotal = ref(0)
@@ -323,7 +333,7 @@ async function load(preserveSelection = false) {
     const params: Record<string, string | number> = { page: page.value, pageSize: pageSize.value }
     if (activeStatus.value) params.status = activeStatus.value
     if (filters.group) params.group = filters.group
-    if (filters.store) params.store = filters.store
+    if (filters.storeId) params.storeId = filters.storeId
     if (filters.keyword) params.keyword = filters.keyword
     // 高级筛选 rating 区间为本页过滤（见 sortedRows），不发后端（后端 rating 为文本精确匹配）
     patchSortParams(params)
@@ -352,7 +362,7 @@ async function load(preserveSelection = false) {
 async function loadCounts() {
   const params: Record<string, string> = {}
   if (filters.group) params.group = filters.group
-  if (filters.store) params.store = filters.store
+  if (filters.storeId) params.storeId = filters.storeId
   if (filters.keyword) params.keyword = filters.keyword
   // count-by-filter 暂不带 rating 区间（本页过滤）；WS3 补 ratingMin/ratingMax 后再透传
   try {
@@ -389,9 +399,57 @@ async function loadOptions() {
     const response = await http.get<{ list: OnlineItem[] }>('/api/online-products', { params: { page: 1, pageSize: 1000 } })
     const list = response.data.list || []
     groups.value = [...new Set(list.map(item => item.group).filter(Boolean))] as string[]
-    stores.value = [...new Set(list.map(item => item.store).filter(Boolean))] as string[]
   } catch { /* 忽略：筛选下拉缺失不阻断页面 */ }
 }
+/** 店铺选项来自店铺表聚合接口（含零商品/未授权店铺），不再从商品行反推。 */
+async function loadStoreOptions() {
+  const id = ++storeOptionsRequestId
+  try {
+    const response = await http.get<StoreOptionsResponse>('/api/online-products/store-options')
+    if (id !== storeOptionsRequestId) return
+    const data = response.data || ({} as Partial<StoreOptionsResponse>)
+    stores.value = Array.isArray(data.list) ? data.list : []
+    storeOptionsMeta.totalStores = data.totalStores ?? stores.value.length
+    storeOptionsMeta.syncableStores = data.syncableStores ?? stores.value.filter(s => s.syncable).length
+    storeOptionsMeta.unboundProductCount = data.unboundProductCount ?? 0
+  } catch { /* 忽略：筛选下拉缺失不阻断页面 */ }
+}
+const unboundOption = computed(() => storeOptionsMeta.unboundProductCount > 0)
+const selectedStore = computed<StoreOption | null>(() => {
+  if (!filters.storeId || filters.storeId === 'unbound') return null
+  return stores.value.find(s => String(s.id) === String(filters.storeId)) || null
+})
+function storeStatusLabel(option: StoreOption): string {
+  if (!option.syncable) {
+    if (option.credentialStatus === 'unauthorized') return '未授权'
+    if (option.credentialStatus === 'ck_expired') return 'CK 已失效'
+    if (option.credentialStatus === 'no_api_credential') return '无 API 凭证'
+    return '不可同步'
+  }
+  return option.productCount === 0 ? '待同步' : ''
+}
+function storeOptionLabel(option: StoreOption): string {
+  const status = storeStatusLabel(option)
+  const base = `${option.alias || option.ozonStoreId}（${option.ozonStoreId}）· ${option.productCount} 件`
+  return status ? `${base} · ${status}` : base
+}
+const selectedStoreNotice = computed(() => {
+  const store = selectedStore.value
+  if (!store) return ''
+  if (store.credentialStatus === 'unauthorized') {
+    return `店铺「${store.alias}」未授权：缺少 API Key 或店铺未激活，请到「店铺管理」补充 Client ID 与 API Key。`
+  }
+  if (store.credentialStatus === 'ck_expired') {
+    return `店铺「${store.alias}」Cookie 授权已失效，请到「店铺管理」重新绑定或保活 CK。`
+  }
+  if (store.credentialStatus === 'no_api_credential') {
+    return `店铺「${store.alias}」为 Cookie 授权，未配置 API 凭证，无法通过 API 同步商品。`
+  }
+  if (store.productCount === 0) {
+    return `店铺「${store.alias}」已授权，但尚未同步商品。点击「同步该店」或顶部「同步产品」拉取商品。`
+  }
+  return `店铺「${store.alias}」已授权，当前本地共 ${store.productCount} 件商品。`
+})
 function applyStatus(value: string) { activeStatus.value = value; moreStatusOpen.value = false; apply() }
 function apply() {
   clearSelectionWithNotice('筛选/分页/店铺变化')
@@ -400,14 +458,14 @@ function apply() {
   void load()
 }
 function reset() {
-  filters.keyword = ''; filters.group = ''; filters.store = ''
+  filters.keyword = ''; filters.group = ''; filters.storeId = ''
   advanced.rating = ''
   activeStatus.value = ''
   apply()
 }
 function clearFilters() { reset() }
 function isFiltered() {
-  return !!(filters.keyword || filters.group || filters.store || advanced.rating || activeStatus.value)
+  return !!(filters.keyword || filters.group || filters.storeId || advanced.rating || activeStatus.value)
 }
 function toggleAll() {
   selected.value = allSelected.value ? new Set() : new Set(sortedRows.value.map((row) => row.id))
@@ -1129,17 +1187,63 @@ async function syncContentScores() {
   } catch (e) { toast('内容评分同步失败：' + (e as Error).message, 'error') }
   finally { syncing.value = false }
 }
+async function syncStore(store: StoreOption) {
+  if (syncing.value) return
+  syncing.value = true
+  syncStartedAt = Date.now()
+  toast(`正在同步店铺「${store.alias}」商品，请稍候…`, 'info')
+  try {
+    const response = await http.post<{
+      total: number; synced?: number; inserted: number; updated: number; failed: number; orphanDeleted?: number
+    }>('/api/online-products/sync', { storeId: store.id })
+    const d = response.data || {}
+    toast(`店铺「${store.alias}」同步完成：共 ${d.total || 0}，新增 ${d.inserted || 0}，更新 ${d.updated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
+    await Promise.all([load(), loadStoreOptions()])
+  } catch (e) { toast('同步失败：' + (e as Error).message, 'error') }
+  finally { syncing.value = false }
+}
+function syncSelectedStore() {
+  if (selectedStore.value) return syncStore(selectedStore.value)
+}
 async function syncAll() {
   if (syncing.value) return
   syncing.value = true
   syncStartedAt = Date.now()
-  // 全量同步要遍历 Ozon 所有商品，可能持续数十秒；先给即时反馈，避免用户以为没反应。
-  toast('正在从 Ozon 全量同步商品，请稍候…（可能持续数十秒）', 'info')
+  const storeCount = stores.value.length
+  // 全量同步遍历所有可同步店铺，可能持续较久；先给即时反馈，避免用户以为没反应。
+  toast(
+    storeCount > 0
+      ? `正在依次同步 ${storeCount} 家店铺商品，请稍候…`
+      : '正在从 Ozon 全量同步商品，请稍候…（可能持续数十秒）',
+    'info',
+  )
   try {
-    const response = await http.post<{ total: number; inserted: number; updated: number; failed: number }>('/api/online-products/sync', {})
+    const response = await http.post<SyncAllResponse>('/api/online-products/sync', {})
     const d = response.data || {}
-    toast(`同步完成：共 ${d.total || 0}，新增 ${d.inserted || 0}，更新 ${d.updated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
-    await load()
+    const results: StoreSyncResult[] = d.storeResults || []
+    const skipped: SkippedStore[] = d.skippedStores || []
+    if (results.length || skipped.length) {
+      const okStores = results.filter(r => r.ok)
+      const failedStores = results.filter(r => !r.ok)
+      const summary = `同步完成：成功 ${okStores.length} 家，失败 ${failedStores.length} 家，跳过 ${skipped.length} 家${syncElapsed()}`
+      toast(summary, failedStores.length || skipped.length ? 'info' : 'success')
+      syncReport.value = {
+        summary,
+        details: [
+          ...results.map(r => (
+            r.ok
+              ? `${r.alias}：成功（拉取 ${r.total}，新增 ${r.inserted}，更新 ${r.updated}，失败 ${r.failed}）`
+              : `${r.alias}：失败（${r.error || '未知错误'}）`
+          )),
+          ...skipped.map(s => `${s.alias}：跳过（${s.reason}）`),
+        ],
+      }
+    } else {
+      // 兼容旧后端响应（无 storeResults/skippedStores）
+      toast(`同步完成：共 ${d.total || 0}，新增 ${d.inserted || 0}，更新 ${d.updated || 0}，失败 ${d.failed || 0}${syncElapsed()}`, 'success')
+      syncReport.value = null
+    }
+    await Promise.all([load(), loadStoreOptions()])
   } catch (e) { toast('同步失败：' + (e as Error).message, 'error') }
   finally { syncing.value = false }
 }
@@ -1153,7 +1257,7 @@ async function exportCsv() {
     const params: Record<string, string | number> = { page: 1, pageSize: 5000 }
     if (activeStatus.value) params.status = activeStatus.value
     if (filters.group) params.group = filters.group
-    if (filters.store) params.store = filters.store
+    if (filters.storeId) params.storeId = filters.storeId
     if (filters.keyword) params.keyword = filters.keyword
     const response = await http.get<{ list: OnlineItem[]; total: number }>('/api/online-products', { params })
     const all = response.data.list || []
@@ -1234,7 +1338,17 @@ function openZoom(item: OnlineItem) {
 
 function onLegacyProductsRefresh() {
   void load()
+  void loadStoreOptions()
 }
+function onStoresChanged() {
+  void loadStoreOptions()
+}
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') void loadStoreOptions()
+}
+onActivated(() => {
+  void loadStoreOptions()
+})
 onMounted(() => {
   try {
     const saved = localStorage.getItem('geekozon.online-products.visibleColumns')
@@ -1247,17 +1361,22 @@ onMounted(() => {
   measureHorizontalRail()
   void load()
   void loadOptions()
+  void loadStoreOptions()
   void loadOverview()
   document.addEventListener('click', onDocClickForMore, true)
   document.addEventListener('keydown', onMoreKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('online-products:refresh', onLegacyProductsRefresh)
+  window.addEventListener('stores:changed', onStoresChanged)
   preloadLegacyEditor()
 })
 onBeforeUnmount(() => {
   tableResizeObserver?.disconnect()
   document.removeEventListener('click', onDocClickForMore, true)
   document.removeEventListener('keydown', onMoreKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('online-products:refresh', onLegacyProductsRefresh)
+  window.removeEventListener('stores:changed', onStoresChanged)
   keepRatingHover()
 })
 </script>
@@ -1323,11 +1442,41 @@ onBeforeUnmount(() => {
       <div class="toolbar-right">
         <label class="search"><Search :size="14" /><input v-model="filters.keyword" placeholder="搜索标题 / SKU / 备注" @keydown.enter="apply" /></label>
         <select v-model="filters.group" @change="apply"><option value="">全部分组</option><option v-for="g in groups" :key="g" :value="g">{{ g }}</option></select>
-        <select v-model="filters.store" @change="apply"><option value="">全部店铺</option><option v-for="s in stores" :key="s" :value="s">{{ s }}</option></select>
+        <select v-model="filters.storeId" aria-label="店铺筛选" @change="apply">
+          <option value="">全部店铺</option>
+          <option v-for="s in stores" :key="s.id" :value="String(s.id)">{{ storeOptionLabel(s) }}</option>
+          <option v-if="unboundOption" value="unbound">未关联/已删除店铺 · {{ storeOptionsMeta.unboundProductCount }} 件</option>
+        </select>
         <button class="btn" @click="apply">搜索</button>
         <button class="btn" @click="reset">重置</button>
         <button class="btn" :aria-expanded="showAdvanced" :title="hasAdvanced ? '已启用高级筛选' : '高级筛选（评分区间）'" @click="showAdvanced = !showAdvanced">高级筛选 {{ showAdvanced ? '收起' : '展开' }}{{ hasAdvanced ? '（已启用）' : '' }}</button>
       </div>
+    </div>
+
+    <div v-if="filters.storeId === 'unbound' && unboundOption" class="store-notice" role="status">
+      <span>已选「未关联/已删除店铺」：共 {{ storeOptionsMeta.unboundProductCount }} 件商品未关联当前店铺表。</span>
+    </div>
+    <div v-else-if="selectedStore" class="store-notice" :class="{ 'store-notice-warn': !selectedStore.syncable }" role="status">
+      <span>{{ selectedStoreNotice }}</span>
+      <button
+        v-if="selectedStore.syncable"
+        class="btn"
+        :disabled="syncing"
+        title="仅同步该店铺商品"
+        @click="syncSelectedStore"
+      >
+        <Loader2 v-if="syncing" :size="13" class="spin" /> 同步该店
+      </button>
+    </div>
+
+    <div v-if="syncReport" class="sync-report" role="status">
+      <div class="sync-report-head">
+        <strong>{{ syncReport.summary }}</strong>
+        <button class="action-link" type="button" @click="syncReport = null">关闭</button>
+      </div>
+      <ul>
+        <li v-for="(line, idx) in syncReport.details" :key="idx">{{ line }}</li>
+      </ul>
     </div>
 
     <div class="overview-strip" role="status" aria-label="概览统计">
@@ -2088,4 +2237,9 @@ th.stock-col{padding-left:10px;padding-right:10px;text-align:center}
 .bcs-stock-edit-table .bcs-stock-unit{flex:0 0 34px;font-size:13px;color:#333}
 .bcs-stock-edit-table .bcs-stock-total-cell{text-align:center;font-weight:700}
 .bcs-stock-edit-table .empty{text-align:center;color:#86909c}
+.store-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;margin-bottom:10px;border:1px solid #bfe3c6;background:#f0f9eb;color:#2f6b3a;border-radius:6px;font-size:13px}
+.store-notice-warn{border-color:#f5dab1;background:#fdf6ec;color:#8a5a12}
+.sync-report{padding:8px 12px;margin-bottom:10px;border:1px solid #d9dee6;background:#f7f8fa;border-radius:6px;font-size:12px;color:#333}
+.sync-report-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px}
+.sync-report ul{margin:0;padding-left:18px;line-height:1.7}
 </style>

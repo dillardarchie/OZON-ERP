@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -19,13 +19,14 @@ from ...core.database import get_session
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
 from ..content_optimizer.listing_status import list_statuses
+from ..store import service as store_service
 from . import attribute_edits, reverse, service
 
 router = APIRouter(prefix="/api/online-products", tags=["online-products"])
 
 
 class SyncRequest(BaseModel):
-    storeId: str | None = None
+    storeId: str | int | None = None
     statusFilter: str | None = None
     limit: int | None = Field(default=None, ge=1, le=10000)
 
@@ -72,6 +73,15 @@ def _ozon_error(exc: OzonAPIError, prefix: str = "Ozon 调用失败") -> HTTPExc
     return HTTPException(status_code=exc.status_code or 502, detail=f"{prefix}: {exc.message}")
 
 
+# 同步/仓库辅助逻辑与单店同步 helper 已下沉到 service，保留别名避免改动既有调用点。
+_warehouse_rows = service.warehouse_rows
+_warehouse_name = service.warehouse_name
+_warehouse_lookup = service.warehouse_lookup
+_warehouse_mode = service.warehouse_mode
+_stocks_by_type = service.stocks_by_type
+_sync_price_details = service.sync_price_details
+
+
 @router.get("", summary="在线商品列表")
 def list_online_products(
     page: int = Query(default=1, ge=1),
@@ -89,15 +99,18 @@ def list_online_products(
     sortDir: str = Query(default="", pattern=r"^(asc|desc)?$"),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    items, total = service.find_all(
-        session,
-        filters={"status": status, "group": group, "rating": rating, "store": store, "storeId": storeId},
-        page=page,
-        page_size=pageSize,
-        keyword=keyword,
-        sort_by=sortBy or None,
-        sort_dir=sortDir or None,
-    )
+    try:
+        items, total = service.find_all(
+            session,
+            filters={"status": status, "group": group, "rating": rating, "store": store, "storeId": storeId},
+            page=page,
+            page_size=pageSize,
+            keyword=keyword,
+            sort_by=sortBy or None,
+            sort_dir=sortDir or None,
+        )
+    except service.OnlineProductError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     optimization = list_statuses(session, items)
     for item in items:
         item["optimizationStatus"] = optimization[item["id"]]
@@ -119,15 +132,25 @@ def count_by_filter(
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """页签徽标计数：除 status 外筛选全生效（含 keyword）。不传筛选时与 /stats 等价。"""
-    return service.get_count_by_filter(
-        session, keyword=keyword, group=group, store=store, store_id=storeId, rating=rating,
-    )
+    try:
+        return service.get_count_by_filter(
+            session, keyword=keyword, group=group, store=store, store_id=storeId, rating=rating,
+        )
+    except service.OnlineProductError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/overview", summary="在线商品概览统计")
 def overview(session: Session = Depends(get_session)) -> dict[str, Any]:
     """{onsale, lowScore, lowScoreThreshold, pendingOptimize, addedThisMonth}（见 service.get_overview）。"""
     return service.get_overview(session)
+
+
+@router.get("/store-options", summary="在线商品店铺筛选选项（店铺表全量 + 商品计数）")
+def store_options(response: Response, session: Session = Depends(get_session)) -> dict[str, Any]:
+    """必须在 GET /{item_id} 之前注册；实时查库，禁止缓存。"""
+    response.headers["Cache-Control"] = "no-store"
+    return service.list_store_options(session)
 
 
 def _attribute_edit_http_error(exc: attribute_edits.AttributeEditError | OzonAPIError) -> HTTPException:
@@ -185,275 +208,111 @@ def get_online_product(item_id: int, session: Session = Depends(get_session)) ->
     return item
 
 
-def _warehouse_rows(raw: Any) -> list[dict[str, Any]]:
-    """Ozon /v2/warehouse/list 兼容顶层 warehouses 与 result.warehouses 两种包裹。"""
-    rows: Any = []
-    if isinstance(raw, dict):
-        rows = raw.get("warehouses")
-        if not rows and isinstance(raw.get("result"), dict):
-            rows = raw["result"].get("warehouses")
-    elif isinstance(raw, list):
-        rows = raw
-    return [w for w in (rows or []) if isinstance(w, dict) and w.get("warehouse_id")]
-
-
-def _warehouse_name(wh: dict[str, Any]) -> str:
-    for key in ("name", "warehouse_name", "warehouseName"):
-        value = wh.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
-
-
-def _warehouse_lookup(warehouses: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """code/id → 仓库对象：warehouse_id、name、warehouse_name 等都可作为映射键。"""
-    lookup: dict[str, dict[str, Any]] = {}
-    for wh in warehouses:
-        wid = str(wh.get("warehouse_id") or "").strip()
-        if wid:
-            lookup[wid] = wh
-        for key in ("name", "warehouse_name", "warehouseName", "code", "warehouse_code", "warehouseCode"):
-            value = wh.get(key)
-            if isinstance(value, str) and value.strip():
-                lookup.setdefault(value.strip().lower(), wh)
-    return lookup
-
-
-def _warehouse_mode(wh: dict[str, Any]) -> str:
-    """仓库行 → BCS 模式：优先 warehouse_type，其次 is_rfbs/is_fbp。"""
-    raw = wh.get("warehouse_type") or ""
-    if raw:
-        return service._normalize_mode(raw)
-    if wh.get("is_rfbs"):
-        return "rFBS"
-    if wh.get("is_fbp"):
-        return "fbp"
-    return ""
-
-
-def _stocks_by_type(session: Session, client_id: str, api_key: str, infos: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """按 /v4/product/info/stocks 聚合 present，并用仓库列表把 code 映射成名称。"""
-    pids = [str(i.get("id")) for i in infos if i.get("id")]
-    offers = [str(i.get("offer_id")) for i in infos if i.get("offer_id")]
-    if not pids and not offers:
-        return {}
-    try:
-        rows = ozon_client.get_product_stocks(product_ids=pids, offer_ids=offers, client_id=client_id, api_key=api_key)
-    except Exception:
-        return {}
-    warehouses: list[dict[str, Any]] = []
-    try:
-        warehouses = _warehouse_rows(ozon_client.list_warehouses(client_id=client_id, api_key=api_key))
-    except Exception:
-        warehouses = []
-    lookup = _warehouse_lookup(warehouses)
-    # type 键 → 模式口径键：fbs/ogl→OGL、rfbs→rFBS、fbp→fbp、fbo→FBO
-    by_type_key: dict[str, list[dict[str, Any]]] = {}
-    for w in warehouses:
-        by_type_key.setdefault(_warehouse_mode(w), []).append(w)
-
-    def _type_key(t: Any) -> str:
-        raw_t = str(t or "").strip().lower()
-        if raw_t in ("fbs", "ogl") or raw_t.startswith("ogl") or raw_t == "":
-            return "OGL"
-        if raw_t == "rfbs":
-            return "rFBS"
-        if raw_t == "fbp":
-            return "fbp"
-        if raw_t == "fbo":
-            return "FBO"
-        return service._normalize_mode(raw_t)
-
-    def _agg(item: dict[str, Any]) -> list[dict[str, Any]]:
-        stocks = item.get("stocks") or []
-        present_by_key: dict[tuple[str, str], int] = {}
-        for s in stocks:
-            if not isinstance(s, dict):
-                continue
-            k = _type_key(s.get("type"))
-            wids = s.get("warehouse_ids") or []
-            wid = str(wids[0]) if wids else ""
-            try:
-                present = int(s.get("present") or s.get("stock") or 0)
-            except (TypeError, ValueError):
-                present = 0
-            key = (k, wid)
-            present_by_key[key] = present_by_key.get(key, 0) + present
-        out: list[dict[str, Any]] = []
-        for (k, wid), pres in present_by_key.items():
-            # warehouse_ids 可能是编码（AI-18）而非数字 id：用 code/name/id 多键映射
-            wh = lookup.get(wid) if wid else None
-            if wh is None:
-                cands = by_type_key.get(k) or []
-                wh = cands[0] if cands else None
-                if wh is not None:
-                    wid = str(wh.get("warehouse_id") or "")
-            name = _warehouse_name(wh) if wh else ""
-            if not name:
-                # 没查到名称时保留原始 code/id，满足“无名称回退编码”。
-                name = wid or k
-            out.append({
-                "warehouseId": wid,
-                "name": name,
-                "mode": k,
-                "stock": pres,
-            })
-        # 仓库列表里有但该类型无库存行时补 0 行（BCS 弹窗会列出全部仓库）
-        seen_modes = {r["mode"] for r in out}
-        for w in warehouses:
-            m = _warehouse_mode(w)
-            if m and m not in seen_modes:
-                out.append({
-                    "warehouseId": str(w.get("warehouse_id") or ""),
-                    "name": _warehouse_name(w) or str(w.get("warehouse_id") or ""),
-                    "mode": m,
-                    "stock": 0,
-                })
-                seen_modes.add(m)
-        return out
-    result: dict[str, list[dict[str, Any]]] = {}
-    for item in rows or []:
-        if not isinstance(item, dict):
-            continue
-        pid = str(item.get("product_id") or item.get("id") or "")
-        offer = str(item.get("offer_id") or "")
-        agg = _agg(item)
-        if pid:
-            result[pid] = agg
-        if offer and offer not in result:
-            result[offer] = agg
-    return result
-
-
-def _sync_price_details(session: Session, client_id: str, api_key: str, infos: list[dict[str, Any]]) -> None:
-    """同步后批量回填价格明细（v5 prices：促销价/对手价/最低价/指数颜色），失败不影响主同步。"""
-    offer_ids = [str(i.get("offer_id")) for i in infos if i.get("offer_id")]
-    if not offer_ids:
-        return
-    try:
-        rows = ozon_client.get_product_prices(offer_ids=offer_ids, client_id=client_id, api_key=api_key)
-    except Exception:
-        return
-    by_offer = {str(r.get("offer_id") or ""): r for r in rows if isinstance(r, dict)}
-    for info in infos:
-        row = by_offer.get(str(info.get("offer_id") or ""))
-        if not row:
-            continue
-        try:
-            payload = service.price_detail_payload(row, "")
-            service.upsert(session, {"ozon_product_id": str(info.get("id") or ""), "price_detail": payload})
-        except Exception:
-            continue
-
-
-@router.post("/sync", summary="全量同步店铺商品")
+@router.post("/sync", summary="同步店铺商品（传入 storeId 单店，否则遍历全部可同步店铺）")
 def sync_online_products(body: SyncRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
-    client_id, api_key, store_name, store_pk = service.get_store_info(session, body.storeId)
-    if not client_id:
-        raise HTTPException(
-            status_code=401,
-            detail="未找到可用店铺凭证：请确认已在店铺管理添加店铺并填写 Client ID 与 API Key",
-        )
+    """有 storeId 维持单店兼容响应；无 storeId 逐店同步。
 
-    try:
-        all_items = ozon_client.list_all_products(
-            client_id=client_id, api_key=api_key, status_filter=body.statusFilter
-        )
-    except OzonAPIError as exc:
-        raise _ozon_error(exc, "拉取商品列表失败") from exc
-
-    if body.limit:
-        all_items = all_items[: body.limit]
-    total = len(all_items)
-
-    if total == 0:
-        orphan_deleted = 0
-        if not body.statusFilter:
-            orphan_deleted = service.cleanup_orphans(session, [], store_id=store_pk)
+    limit 在多店遍历时按「每店上限」生效，避免前面的店铺截断后面的店铺数据。
+    """
+    if body.storeId not in (None, ""):
+        client_id, api_key, store_name, store_pk = service.get_store_info(session, body.storeId)
+        if not client_id:
+            raise HTTPException(
+                status_code=401,
+                detail="未找到可用店铺凭证：请确认已在店铺管理添加店铺并填写 Client ID 与 API Key",
+            )
+        try:
+            result = service.sync_store_products(
+                session,
+                client_id=client_id,
+                api_key=api_key,
+                store_name=store_name,
+                store_pk=store_pk,
+                status_filter=body.statusFilter,
+                limit=body.limit,
+            )
+        except OzonAPIError as exc:
+            raise _ozon_error(exc, "拉取商品列表失败") from exc
         return {
-            "total": 0,
-            "synced": 0,
-            "inserted": 0,
-            "updated": 0,
-            "failed": 0,
-            "orphanDeleted": orphan_deleted,
+            **result,
             "storeId": body.storeId,
             "storeName": store_name,
         }
 
-    product_ids = [item.get("product_id") for item in all_items if item.get("product_id")]
-    list_items_by_id = {str(item.get("product_id")): item for item in all_items if item.get("product_id")}
-    synced = inserted = updated = failed = 0
+    stores = store_service.find_all(session)
+    ck_statuses = store_service.ck_status_by_client_ids(
+        session, [store.client_id or store.store_id or "" for store in stores]
+    )
+    store_results: list[dict[str, Any]] = []
+    skipped_stores: list[dict[str, Any]] = []
+    aggregate = {"total": 0, "synced": 0, "inserted": 0, "updated": 0, "failed": 0, "orphanDeleted": 0}
 
-    for start in range(0, len(product_ids), 100):
-        batch = product_ids[start : start + 100]
-        try:
-            info_list = ozon_client.get_product_info_list(batch, client_id=client_id, api_key=api_key)
-        except OzonAPIError as exc:
-            print(f"[在线商品同步] 第 {start}-{start + len(batch)} 批获取详情失败: {exc.message}")
-            failed += len(batch)
+    for store in stores:
+        alias = store.alias or store.store_id or ""
+        ck = ck_statuses.get((store.client_id or "").strip(), "已失效")
+        credential_status, reason = store_service.store_credential_status(session, store, ck_status=ck)
+        if credential_status != "ok":
+            skipped_stores.append({
+                "storeId": store.id,
+                "ozonStoreId": store.store_id,
+                "alias": alias,
+                "credentialStatus": credential_status,
+                "reason": reason,
+            })
             continue
-
-        _sync_price_details(session, client_id, api_key, info_list)
-        stocks_by_pid = _stocks_by_type(session, client_id, api_key, info_list)
-
-        rating_by_sku: dict[str, dict[str, Any]] = {}
+        store_pk = store.id
+        ozon_store_id = store.store_id
+        client_id = str(store.client_id or store.store_id or "").strip()
+        api_key = service._decrypt(store.api_key)
         try:
-            rating_rows = ozon_client.get_product_content_ratings(
-                [info.get("sku") for info in info_list if info.get("sku")],
+            result = service.sync_store_products(
+                session,
                 client_id=client_id,
-                api_key=api_key,
+                api_key=api_key or "",
+                store_name=alias,
+                store_pk=store_pk,
+                status_filter=body.statusFilter,
+                limit=body.limit,
             )
-            rating_by_sku = {str(row.get("sku", "")): row for row in rating_rows}
-        except OzonAPIError as exc:
-            print(f"[在线商品同步] 内容评分拉取失败（不影响商品同步）: {exc.message}")
-
-        for ozon_info in info_list:
-            try:
-                ozon_info = dict(ozon_info)
-                ozon_info.update(
-                    {
-                        k: v
-                        for k, v in list_items_by_id.get(str(ozon_info.get("id")), {}).items()
-                        if k not in ("product_id", "offer_id") and v not in (None, "")
-                    }
-                )
-                if stocks_by_pid.get(str(ozon_info.get("id") or "")):
-                    ozon_info["stocks"] = {"stocks": stocks_by_pid[str(ozon_info.get("id") or "")]}
-                score_row = rating_by_sku.get(str(ozon_info.get("sku", "")))
-                if score_row:
-                    ozon_info["content_rating"] = score_row.get("rating", score_row.get("score"))
-                local_data = service.from_ozon_info(
-                    ozon_info, store_name=store_name, store_id=store_pk, session=session
-                )
-                existing = service.find_by_ozon_product_id(session, local_data.get("ozon_product_id", ""))
-                service.upsert(session, local_data)
-                if existing:
-                    updated += 1
-                else:
-                    inserted += 1
-                synced += 1
-            except Exception as exc:
-                print(f"[在线商品同步] upsert 失败 (product_id={ozon_info.get('id')}): {exc}")
-                failed += 1
-
-    valid_ozon_ids = [str(pid) for pid in product_ids if pid]
-    orphan_deleted = 0
-    if not body.statusFilter:
-        try:
-            orphan_deleted = service.cleanup_orphans(session, valid_ozon_ids, store_id=store_pk)
-        except Exception as exc:
-            print(f"[在线商品同步] 清理残留商品失败（非致命）: {exc}")
+            # 逐店提交：保证已成功店铺落库，同时让下一店失败回滚不影响前面结果。
+            session.commit()
+            store_results.append({
+                "storeId": store_pk,
+                "ozonStoreId": ozon_store_id,
+                "alias": alias,
+                "ok": True,
+                **result,
+                "error": "",
+            })
+            for key in aggregate:
+                aggregate[key] += int(result.get(key) or 0)
+        except Exception as exc:  # noqa: BLE001 - 单店失败隔离，不阻断其它店铺
+            session.rollback()
+            if isinstance(exc, OzonAPIError):
+                status_part = f"Ozon 返回 {exc.status_code} " if exc.status_code else ""
+                message = f"同步失败：{status_part}{exc.message}".strip()
+            else:
+                message = f"同步失败：{exc}"
+            store_results.append({
+                "storeId": store_pk,
+                "ozonStoreId": ozon_store_id,
+                "alias": alias,
+                "ok": False,
+                "total": 0,
+                "synced": 0,
+                "inserted": 0,
+                "updated": 0,
+                "failed": 0,
+                "orphanDeleted": 0,
+                "error": message[:300],
+            })
 
     return {
-        "total": total,
-        "synced": synced,
-        "inserted": inserted,
-        "updated": updated,
-        "failed": failed,
-        "orphanDeleted": orphan_deleted,
-        "storeId": body.storeId,
-        "storeName": store_name,
+        **aggregate,
+        "storeId": None,
+        "storeName": "",
+        "storeResults": store_results,
+        "skippedStores": skipped_stores,
     }
 
 

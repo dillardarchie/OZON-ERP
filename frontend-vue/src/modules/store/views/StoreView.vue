@@ -29,6 +29,7 @@ interface StoreItem {
   authType: string
   authStatus: string
   ckStatus: '有效' | '已失效'
+  credentialStatus?: string
   authTime: string | null
   todayLimit: number
   clientId: string | null
@@ -45,6 +46,11 @@ interface StoreItem {
 }
 
 const currentTab = ref<'stores' | 'ck_pool'>('stores')
+
+/** 通知在线商品页等监听方重新拉取店铺选项（新增/编辑/删除/导入/批量删除后触发）。 */
+function notifyStoresChanged() {
+  window.dispatchEvent(new CustomEvent('stores:changed'))
+}
 
 interface SellerShopItem {
   id: number
@@ -906,6 +912,7 @@ async function save() {
     }
     showEditor.value = false
     await load()
+    notifyStoresChanged()
   } catch (error) {
     toast((error as Error).message, 'error')
   } finally {
@@ -918,6 +925,7 @@ async function removeStore(store: StoreItem) {
   await http.delete(`/api/stores/${store.id}`)
   toast('删除成功', 'success')
   await load()
+  notifyStoresChanged()
 }
 
 // 店铺指标：用店铺自己的 api_key 直连 Ozon 官方接口（密钥过期/上品额度/仓库数/余额）。
@@ -991,6 +999,7 @@ async function onImportFile(event: Event) {
     const summary = `导入完成：新增 ${response.data.added}，更新 ${response.data.updated}，失败 ${response.data.failed.length}`
     toast(summary, response.data.failed.length ? 'info' : 'success')
     await load()
+    notifyStoresChanged()
   } catch (error) {
     toast((error as Error).message, 'error')
   } finally {
@@ -1040,6 +1049,7 @@ async function batchDelete() {
   await http.post('/api/stores/batch/delete', { ids: selectedIds.value })
   toast('批量删除成功', 'success')
   await load()
+  notifyStoresChanged()
 }
 
 onMounted(load)
@@ -1163,7 +1173,12 @@ onMounted(load)
               <td><span class="currency-badge">{{ store.currency }}</span></td>
               <td><span class="group-badge">{{ store.storeGroup }}</span></td>
               <td>
-                <span class="status-badge" :class="`status-${store.ckStatus === '有效' ? 'published' : 'failed'}`">
+                <span
+                  v-if="store.authType === 'API授权'"
+                  class="status-badge status-published"
+                  title="API 授权店铺使用 Client ID + API Key，无需 Cookie 保活"
+                >API 授权（无需 CK）</span>
+                <span v-else class="status-badge" :class="`status-${store.ckStatus === '有效' ? 'published' : 'failed'}`">
                   {{ store.ckStatus }}
                 </span>
               </td>

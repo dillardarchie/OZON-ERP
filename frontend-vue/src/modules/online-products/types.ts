@@ -283,3 +283,66 @@ export interface ScoreRow extends ScoreItem {
   /** 评分请求尚未返回时为 true，界面显示"评分中"。 */
   pending?: boolean
 }
+
+/** 店铺凭证/可同步状态（GET /api/online-products/store-options）。 */
+export type StoreCredentialStatus = 'ok' | 'unauthorized' | 'ck_expired' | 'no_api_credential'
+
+/** 在线商品页店铺筛选选项（来自店铺表 + 商品计数聚合）。 */
+export interface StoreOption {
+  id: number
+  ozonStoreId: string
+  alias: string
+  authType: string
+  authStatus: string
+  credentialStatus: StoreCredentialStatus
+  syncable: boolean
+  reason: string
+  productCount: number
+  lastSyncedAt: string | null
+}
+
+/** GET /api/online-products/store-options 响应。 */
+export interface StoreOptionsResponse {
+  list: StoreOption[]
+  totalStores: number
+  syncableStores: number
+  unboundProductCount: number
+}
+
+/** 全店同步时单个店铺的结果。 */
+export interface StoreSyncResult {
+  storeId: number
+  ozonStoreId?: string
+  alias: string
+  ok: boolean
+  total: number
+  synced?: number
+  inserted: number
+  updated: number
+  failed: number
+  orphanDeleted: number
+  error: string
+}
+
+/** 全店同步时被跳过的店铺及中文原因。 */
+export interface SkippedStore {
+  storeId: number
+  ozonStoreId?: string
+  alias: string
+  credentialStatus?: StoreCredentialStatus
+  reason: string
+}
+
+/** POST /api/online-products/sync（无 storeId）响应：保留旧顶层聚合字段并新增明细。 */
+export interface SyncAllResponse {
+  total: number
+  synced: number
+  inserted: number
+  updated: number
+  failed: number
+  orphanDeleted: number
+  storeId?: string | number | null
+  storeName?: string
+  storeResults?: StoreSyncResult[]
+  skippedStores?: SkippedStore[]
+}
