@@ -27,8 +27,20 @@ if os.path.exists(_env_file):
                     os.environ[key] = val
 
 # Flask 配置
+def _read_app_version():
+    """与 FastAPI 底盘共用仓库根目录 VERSION，避免旧 Flask 入口版本漂移。"""
+    version_path = os.path.join(BASE_DIR, '..', 'VERSION')
+    try:
+        with open(version_path, encoding='utf-8') as f:
+            return f.read().strip() or '0.0.0'
+    except OSError:
+        return '0.0.0'
+
+
 class Config:
     """开发环境配置"""
+    APP_VERSION = _read_app_version()
+
     # DEBUG 默认关闭，通过环境变量 FLASK_DEBUG=1 显式开启
     DEBUG = os.environ.get('FLASK_DEBUG', '0') == '1'
 

@@ -41,7 +41,21 @@ SCHEMA_NAME = "geekozon"
 API_HOST = os.getenv("GEEKOZON_API_HOST", "127.0.0.1")
 API_PORT = int(os.getenv("GEEKOZON_API_PORT", "5001"))
 APP_NAME = "GeekOzon ERP"
-APP_VERSION = "1.0.0-api"
+
+
+def _read_app_version() -> str:
+    """应用版本唯一来源：仓库根目录 VERSION 文件。"""
+    version_path = REPO_ROOT / "VERSION"
+    try:
+        version = version_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"缺少版本文件 {version_path}") from exc
+    if not version:
+        raise RuntimeError(f"版本文件为空: {version_path}")
+    return version
+
+
+APP_VERSION = _read_app_version()
 
 # 在线商品状态快照有效期（秒）：超过后列表标记“未更新/已过期”，但不删除旧快照。
 ONLINE_STATUS_TTL_SECONDS = int(os.getenv("ONLINE_STATUS_TTL_SECONDS", "3600") or 3600)

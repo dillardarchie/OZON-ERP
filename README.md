@@ -1,76 +1,53 @@
 # GeekOzon ERP 系统
 
-面向 Ozon 电商平台的全链路 ERP 管理系统，集成商品采集、AI 智能撰写、自动刊登、选品分析等核心功能。
+面向 Ozon 电商平台的全链路 ERP 管理系统，集成在线商品同步、内容评分与优化、促销/余额联动、商品采集、AI 撰写、自动刊登与选品分析等能力。
 
-## 系统架构
+当前版本：**1.0.0**（唯一来源：[`VERSION`](./VERSION)）
 
-```
-geekozon-erp/
-├── frontend/          # 前端页面 (HTML5/CSS3/原生JS)
-├── backend/           # Python Flask 后端服务
-├── extension/         # Chrome 浏览器扩展 (Manifest V3)
-└── README.md          # 项目说明文档
-```
-
-## 技术栈
+## 当前主线技术栈
 
 | 层级 | 技术 |
-|------|------|
-| 前端 | HTML5 + CSS3 + 原生 JavaScript (ES2020+) |
-| 后端 | Python Flask + SQLite (WAL 模式) |
-| 扩展 | Chrome Extension Manifest V3 |
-| AI | DeepSeek / 通义千问 (OpenAI 兼容接口) |
-| 存储 | 本地文件 / 七牛云对象存储（可选） |
+| --- | --- |
+| 前端 | Vue 3 + TypeScript + Vite + Element Plus（`frontend-vue/`） |
+| 后端 | Python FastAPI + SQLAlchemy 2.0 + PostgreSQL（`backend/erp/`，默认 `127.0.0.1:5001`） |
+| 数据库迁移 | Alembic（`backend/alembic/versions/`，当前最新 `0041_online_product_status_issues`） |
+| 浏览器扩展 | Chrome Extension Manifest V3（`extension/`，当前 `3.0.2`） |
+| 旧版入口 | Flask + SQLite + 静态 HTML（`backend/app.py`、`frontend/`，仅遗留兼容参考） |
 
-## 快速启动
-
-### 1. 启动后端服务
+## 快速启动（当前主线）
 
 ```bash
-cd backend
-pip install flask flask-cors requests
-python app.py
+# 1. 启动后端 API（仓库根 .venv 已安装依赖）
+.venv\Scripts\python.exe run_api.py        # Windows
+# python run_api.py                         # Linux/macOS
+
+# 2. 前端开发（可选；后端已托管 frontend-vue/dist）
+cd frontend-vue && npm install && npm run dev
 ```
 
-> **安全提示**：首次部署请编辑 `backend/.env`，配置 `SECRET_KEY`（生成命令：`python -c "import secrets; print(secrets.token_hex(32))"`）。生产环境保持 `FLASK_DEBUG=0` 并按需收敛 `CORS_ALLOWED_ORIGINS`。
+- API 地址：`http://127.0.0.1:5001`，系统信息：`GET http://127.0.0.1:5001/api/system/info`
+- 首页：`http://127.0.0.1:5001/`
+- 首次部署请配置 `backend/.env`（数据库连接、`GEEKOZON_SECRET_KEY` 等；不入库）
 
-服务地址：`http://localhost:5000`
+## 测试与构建
 
-### 2. 打开前端页面
+```bash
+# 后端
+cd backend && ../.venv/Scripts/python.exe -m pytest
 
-直接在浏览器打开 `frontend/index.html`，或使用 VS Code Live Server 插件。
+# 前端
+cd frontend-vue && npm run build && npm test
+```
 
-### 3. 加载浏览器扩展
+## 版本升级与发布
 
-1. 打开 Chrome，访问 `chrome://extensions/`
-2. 开启右上角「开发者模式」
-3. 点击「加载已解压的扩展程序」
-4. 选择本项目 `extension/` 目录
+- 版本只改根目录 `VERSION`；`python scripts/bump_version.py 1.1.0` 会同步前端 `package.json` / `package-lock.json` 并校验后端版本一致。
+- 完整说明（版本来源、bump 脚本、tag、GitHub Release、验证命令、仓库目录结构与忽略规则）见 [`docs/versioning.md`](./docs/versioning.md)。
+- 目标远端：`fork` → `https://github.com/dillardarchie/OZON-ERP.git`；`origin` 为上游参考，禁止推送。
 
-## 功能模块
+## 文档索引
 
-- **首页仪表盘**：欢迎页、功能卡片快捷入口、系统公告
-- **商品采集**：通过浏览器扩展或 URL 批量采集 Ozon 商品
-- **AI 撰写**：智能生成标题、描述优化、关键词推荐
-- **上架管理**：批量发布到 Ozon、状态同步追踪
-- **选品分析**：数据分析与市场洞察
-- **浏览器扩展**：页面数据抓取、一键采集、快速刊登
-
-## 接口说明
-
-后端 RESTful API 基础地址：`http://localhost:5000/api`（共 8 个 Blueprint 路由模块）
-
-| 方法 | 路径 | 用途 |
-|------|------|------|
-| GET | `/api/notices` | 获取公告列表 |
-| GET | `/api/products` | 获取商品列表（分页/筛选/搜索） |
-| POST | `/api/products` | 新增商品采集 |
-| POST | `/api/publish` | 提交发布任务（异步） |
-| GET | `/api/publish/tasks` | 查询发布任务状态 |
-| POST | `/api/categories/ai-match` | AI 类目匹配 |
-| GET | `/api/stores` | 店铺管理 |
-| POST | `/api/auth/login` | 账户登录 |
-| GET | `/api/ai/models` | AI 模型配置管理 |
-| GET | `/api/health` | 健康检查 |
-
-详细接口文档请参考 `.trae/documents/tech-architecture.md`
+- [`docs/versioning.md`](./docs/versioning.md) — 版本规则、发布步骤、目录结构、清理原则
+- [`docs/能力中枢与采集上架架构规划.md`](./docs/能力中枢与采集上架架构规划.md) — 当前架构基准
+- [`docs/repo-cleanup-2026-12-19.md`](./docs/repo-cleanup-2026-12-19.md) — 2026-12-19 目录清理记录
+- [`AGENTS.md`](./AGENTS.md) — 开发约定与文档层级

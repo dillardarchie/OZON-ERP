@@ -171,7 +171,7 @@ def create_app(config_class=Config):
         return jsonify({
             "code": 200,
             "msg": "GeekOzon ERP 运行正常",
-            "data": {"service": "geekozon-erp-api", "version": "1.0.0"}
+            "data": {"service": "geekozon-erp-api", "version": config_class.APP_VERSION}
         })
 
     # ===== 图片代理接口（解决1688/淘宝等防盗链问题） =====
