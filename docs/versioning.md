@@ -70,7 +70,7 @@ geekozon-erp/
 ├── scripts/                # 维护脚本（bump_version.py 版本升级/校验）
 ├── backend/
 │   ├── erp/                # 当前 FastAPI 底盘：core / capabilities / modules / shared
-│   ├── alembic/versions/   # 数据库迁移（当前最新 0041_online_product_status_issues）
+│   ├── alembic/versions/   # 数据库迁移（当前最新 0042_store_metrics_refresh_jobs）
 │   ├── tests/              # 后端 pytest 测试
 │   ├── data/               # 运行时数据（忽略，不提交）：SQLite、JSON、uploads、cache、ozon_profiles 等
 │   ├── .env                # 本机密钥与数据库连接（忽略，不提交）

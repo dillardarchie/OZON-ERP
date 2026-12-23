@@ -10,7 +10,7 @@
 | --- | --- |
 | 前端 | Vue 3 + TypeScript + Vite + Element Plus（`frontend-vue/`） |
 | 后端 | Python FastAPI + SQLAlchemy 2.0 + PostgreSQL（`backend/erp/`，默认 `127.0.0.1:5001`） |
-| 数据库迁移 | Alembic（`backend/alembic/versions/`，当前最新 `0041_online_product_status_issues`） |
+| 数据库迁移 | Alembic（`backend/alembic/versions/`，当前最新 `0042_store_metrics_refresh_jobs`） |
 | 浏览器扩展 | Chrome Extension Manifest V3（`extension/`，当前 `3.0.2`） |
 | 旧版入口 | Flask + SQLite + 静态 HTML（`backend/app.py`、`frontend/`，仅遗留兼容参考） |
 

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...core.database import get_session
-from . import service
+from . import metrics_jobs, service
 from .keeper import get_shared_profile_dir
 
 router = APIRouter(tags=["stores"])
@@ -24,13 +24,7 @@ def _get_session_store(session: Session, store_pk: int):
 
 def _balance_error_from_metrics(metrics_error: str | None) -> str:
     """Extract the ``balance: ...`` segment from combined metrics_error text."""
-    if not metrics_error:
-        return ""
-    for part in str(metrics_error).split(";"):
-        segment = part.strip()
-        if segment.startswith("balance:"):
-            return segment[len("balance:"):].strip()
-    return ""
+    return metrics_jobs.balance_error_from_metrics(metrics_error)
 
 
 class StoreCreate(BaseModel):
@@ -338,6 +332,67 @@ def refresh_all_metrics(session: Session = Depends(get_session)) -> dict[str, An
         "failed": len(results) - succeeded,
         "results": results,
     }
+
+
+class MetricsRefreshJobCreate(BaseModel):
+    storeId: str | int | None = None
+
+
+@router.post(
+    "/api/stores/metrics-refresh-jobs",
+    status_code=202,
+    summary="创建店铺指标刷新后台任务",
+)
+def create_metrics_refresh_job(
+    body: MetricsRefreshJobCreate | None = None,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """创建单店或全店刷新任务；同范围已有活动任务时幂等返回现有任务。"""
+    try:
+        job, _reused = metrics_jobs.create_job(session, body.storeId if body else None)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return metrics_jobs.job_dict(job)
+
+
+@router.get(
+    "/api/stores/metrics-refresh-jobs/active",
+    summary="当前运行中的店铺指标刷新任务",
+)
+def list_active_metrics_refresh_jobs(session: Session = Depends(get_session)) -> dict[str, Any]:
+    return {"items": [metrics_jobs.job_dict(job) for job in metrics_jobs.active_jobs(session)]}
+
+
+@router.get(
+    "/api/stores/metrics-refresh-jobs/latest",
+    summary="最近一次店铺指标刷新任务",
+)
+def latest_metrics_refresh_job(
+    scope: Literal["", "all", "store"] = Query(default=""),
+    storeId: str = Query(default=""),
+    session: Session = Depends(get_session),
+) -> dict[str, Any] | None:
+    store_pk: int | None = None
+    effective_scope = scope or None
+    if storeId:
+        store = service.resolve_store(session, storeId)
+        if not store:
+            raise HTTPException(status_code=404, detail=f"店铺不存在：{storeId}")
+        store_pk = store.id
+        effective_scope = effective_scope or "store"
+    job = metrics_jobs.latest_job(session, scope=effective_scope, store_pk=store_pk)
+    return metrics_jobs.job_dict(job) if job else None
+
+
+@router.get(
+    "/api/stores/metrics-refresh-jobs/{job_id}",
+    summary="店铺指标刷新任务进度",
+)
+def get_metrics_refresh_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    job = metrics_jobs.get_job(session, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="刷新任务不存在")
+    return metrics_jobs.job_dict(job)
 
 
 @router.post("/api/stores/import", summary="批量导入店铺（CSV/XLSX：店铺名称/Client ID/API Key/货币类型/Cookie）")

@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   http: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() },
@@ -54,20 +54,54 @@ const defaultRate = {
 
 let currentStores: ReturnType<typeof makeStore>[] = []
 let currentRate: Record<string, unknown> = { ...defaultRate }
+let currentActiveJobs: Array<Record<string, unknown>> = []
+type ExtraGetHandler = (url: string) => { data: unknown } | undefined
 
-function setupHttp() {
+function makeMetricsJob(overrides: Record<string, unknown> = {}) {
+  return {
+    jobId: 'job-1',
+    scope: 'all',
+    storePk: null,
+    status: 'running',
+    total: 1,
+    processed: 0,
+    succeeded: 0,
+    failed: 0,
+    percent: 0,
+    error: '',
+    result: { targets: [], results: [] },
+    createdAt: '2026-12-23 10:00:00',
+    startedAt: '2026-12-23 10:00:00',
+    finishedAt: '',
+    updatedAt: '2026-12-23 10:00:01',
+    heartbeatAt: '2026-12-23 10:00:01',
+    ...overrides,
+  }
+}
+
+function setupHttp(extraGet?: ExtraGetHandler) {
   mocks.http.get.mockImplementation(async (url: string) => {
+    const extra = extraGet?.(url)
+    if (extra !== undefined) return extra
     if (url === '/api/stores') return { data: { list: currentStores.map((store) => ({ ...store })) } }
     if (url === '/api/stores/groups') return { data: ['默认'] }
+    if (url === '/api/stores/metrics-refresh-jobs/active') {
+      return { data: { items: currentActiveJobs.map((job) => ({ ...job })) } }
+    }
     if (url === '/api/pricing/exchange-rate') return { data: { ...currentRate } }
     throw new Error(`unexpected GET ${url}`)
   })
 }
 
-async function mountView(stores: ReturnType<typeof makeStore>[], rate: Record<string, unknown> = defaultRate) {
+async function mountView(
+  stores: ReturnType<typeof makeStore>[],
+  rate: Record<string, unknown> = defaultRate,
+  options: { activeJobs?: Array<Record<string, unknown>>; get?: ExtraGetHandler } = {},
+) {
   currentStores = stores
   currentRate = { ...rate }
-  setupHttp()
+  currentActiveJobs = options.activeJobs ?? []
+  setupHttp(options.get)
   const wrapper = mount(StoreView)
   await flushPromises()
   return wrapper
@@ -87,6 +121,10 @@ beforeEach(() => {
   mocks.http.get.mockReset()
   mocks.http.post.mockReset()
   mocks.toast.mockReset()
+})
+
+afterEach(() => {
+  vi.useRealTimers()
 })
 
 describe('StoreView balance currency conversion', () => {
@@ -189,7 +227,8 @@ describe('StoreView balance currency conversion', () => {
     expect(cell.find('.balance-main').attributes('title')).toContain('ozon timeout')
   })
 
-  it('refresh-all reports failed aliases and reasons, keeps all six rows and marks failed row', async () => {
+  it('refresh-all creates and polls a job, reports failed aliases and keeps cached rows', async () => {
+    vi.useFakeTimers()
     const stores = Array.from({ length: 6 }, (_, index) =>
       makeStore({
         id: index + 1,
@@ -199,44 +238,96 @@ describe('StoreView balance currency conversion', () => {
         balanceCnyAmount: index === 5 ? 46.22 : 0,
       }),
     )
-    const wrapper = await mountView(stores)
     const failedAlias = stores[5].alias
-    mocks.http.post.mockImplementation(async (url: string) => {
-      if (url === '/api/stores/refresh-all-metrics') {
-        const results = stores.map((store, index) => {
-          if (index === 5) {
-            return {
-              storeId: store.storeId,
-              alias: store.alias,
-              ok: false,
-              error: 'balance: upstream 500',
-              balanceOk: false,
-              balanceError: 'upstream 500',
-            }
-          }
+    const results = stores.map((store, index) => {
+      if (index === 5) {
+        return {
+          storePk: store.id,
+          storeId: store.storeId,
+          alias: store.alias,
+          ok: false,
+          error: 'balance: upstream 500',
+          balanceOk: false,
+          balanceError: 'upstream 500',
+        }
+      }
+      return {
+        storePk: store.id,
+        storeId: store.storeId,
+        alias: store.alias,
+        ok: true,
+        error: '',
+        balanceOk: true,
+        balanceError: '',
+      }
+    })
+    let pollCount = 0
+    const wrapper = await mountView(stores, defaultRate, {
+      get: (url) => {
+        if (url !== '/api/stores/metrics-refresh-jobs/job-all') return undefined
+        pollCount += 1
+        if (pollCount === 1) {
           return {
-            storeId: store.storeId,
-            alias: store.alias,
-            ok: true,
-            error: '',
-            balanceOk: true,
-            balanceError: '',
+            data: makeMetricsJob({
+              jobId: 'job-all',
+              scope: 'all',
+              status: 'running',
+              total: 6,
+              processed: 2,
+              succeeded: 1,
+              failed: 1,
+              percent: 33,
+            }),
           }
-        })
-        // 刷新失败后后端保留旧缓存并写入 metricsError
+        }
         currentStores = stores.map((store, index) =>
           index === 5
             ? { ...store, metricsError: 'balance: upstream 500', metricsFetchedAt: '2026-12-16 23:47:00' }
             : store,
         )
-        return { data: { total: 6, succeeded: 5, failed: 1, results } }
+        return {
+          data: makeMetricsJob({
+            jobId: 'job-all',
+            scope: 'all',
+            status: 'partial',
+            total: 6,
+            processed: 6,
+            succeeded: 5,
+            failed: 1,
+            percent: 100,
+            error: `${failedAlias}：upstream 500`,
+            result: { results },
+          }),
+        }
+      },
+    })
+    mocks.http.post.mockImplementation(async (url: string) => {
+      if (url === '/api/stores/metrics-refresh-jobs') {
+        return {
+          data: makeMetricsJob({
+            jobId: 'job-all',
+            scope: 'all',
+            status: 'queued',
+            total: 6,
+          }),
+        }
       }
       throw new Error(`unexpected POST ${url}`)
     })
 
-    await buttonByText(wrapper, '同步店铺 API 状态').trigger('click')
+    const refreshAllButton = buttonByText(wrapper, '同步店铺 API 状态')
+    await refreshAllButton.trigger('click')
     await flushPromises()
 
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/stores/metrics-refresh-jobs', {})
+    expect(refreshAllButton.text()).toContain('同步中 2/6（33%）')
+    expect(refreshAllButton.attributes('disabled')).toBeDefined()
+    expect(pollCount).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+
+    expect(pollCount).toBe(2)
     expect(mocks.toast).toHaveBeenCalled()
     const message = String(mocks.toast.mock.calls[0][0])
     expect(message).toContain('成功 5/6')
@@ -248,6 +339,158 @@ describe('StoreView balance currency conversion', () => {
     expect(failedCell.text()).toContain('46.22 CNY')
     expect(failedCell.text()).toContain('上次刷新失败，缓存于 2026-12-16 23:47:00')
     expect(failedCell.find('.balance-error-tag').text()).toBe('刷新失败')
+    const postedUrls = mocks.http.post.mock.calls.map(([url]) => String(url))
+    expect(postedUrls).toEqual(['/api/stores/metrics-refresh-jobs'])
+    expect(postedUrls).not.toContain('/api/stores/refresh-all-metrics')
+    wrapper.unmount()
+  })
+
+  it('refresh AI-15 uses a background job instead of waiting on the legacy metrics endpoint', async () => {
+    vi.useFakeTimers()
+    const store = makeStore({ id: 15, storeId: '580015', alias: 'AI-15' })
+    let pollCount = 0
+    const wrapper = await mountView([store], defaultRate, {
+      get: (url) => {
+        if (url !== '/api/stores/metrics-refresh-jobs/job-ai15') return undefined
+        pollCount += 1
+        if (pollCount === 1) {
+          return {
+            data: makeMetricsJob({
+              jobId: 'job-ai15',
+              scope: 'store',
+              storePk: 15,
+              status: 'running',
+              total: 1,
+              processed: 0,
+              percent: 0,
+            }),
+          }
+        }
+        currentStores = [{ ...store, metricsFetchedAt: '2026-12-23 10:00:05', metricsError: null }]
+        return {
+          data: makeMetricsJob({
+            jobId: 'job-ai15',
+            scope: 'store',
+            storePk: 15,
+            status: 'succeeded',
+            total: 1,
+            processed: 1,
+            succeeded: 1,
+            percent: 100,
+            result: {
+              results: [
+                {
+                  storePk: 15,
+                  storeId: '580015',
+                  alias: 'AI-15',
+                  ok: true,
+                  error: '',
+                  balanceOk: true,
+                  balanceError: '',
+                },
+              ],
+            },
+          }),
+        }
+      },
+    })
+    mocks.http.post.mockImplementation(async (url: string, payload: Record<string, unknown>) => {
+      if (url === '/api/stores/metrics-refresh-jobs' && payload.storeId === 15) {
+        return {
+          data: makeMetricsJob({
+            jobId: 'job-ai15',
+            scope: 'store',
+            storePk: 15,
+            status: 'queued',
+            total: 1,
+          }),
+        }
+      }
+      throw new Error(`unexpected POST ${url}`)
+    })
+
+    const refreshButton = wrapper
+      .find('tbody tr')
+      .findAll('button.action-link')
+      .find((button) => button.text().includes('刷新'))!
+    await refreshButton.trigger('click')
+    await flushPromises()
+
+    expect(mocks.http.post).toHaveBeenCalledWith('/api/stores/metrics-refresh-jobs', { storeId: 15 })
+    expect(refreshButton.text()).toContain('刷新中')
+    expect(refreshButton.attributes('disabled')).toBeDefined()
+    expect(refreshButton.attributes('title')).toContain('已处理 0/1')
+    expect(pollCount).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+
+    expect(pollCount).toBe(2)
+    expect(mocks.toast).toHaveBeenCalledWith('指标已刷新', 'success')
+    const postedUrls = mocks.http.post.mock.calls.map(([url]) => String(url))
+    expect(postedUrls).toEqual(['/api/stores/metrics-refresh-jobs'])
+    expect(postedUrls).not.toContain('/api/stores/15/metrics')
+    wrapper.unmount()
+  })
+
+  it('restores an active refresh job after the page reopens', async () => {
+    vi.useFakeTimers()
+    const store = makeStore({ id: 15, storeId: '580015', alias: 'AI-15' })
+    const activeJob = makeMetricsJob({
+      jobId: 'job-restore',
+      scope: 'store',
+      storePk: 15,
+      status: 'running',
+      total: 1,
+      processed: 0,
+      percent: 0,
+    })
+    let pollCount = 0
+    const wrapper = await mountView([store], defaultRate, {
+      activeJobs: [activeJob],
+      get: (url) => {
+        if (url !== '/api/stores/metrics-refresh-jobs/job-restore') return undefined
+        pollCount += 1
+        if (pollCount === 1) return { data: activeJob }
+        return {
+          data: makeMetricsJob({
+            ...activeJob,
+            status: 'succeeded',
+            processed: 1,
+            succeeded: 1,
+            percent: 100,
+            result: {
+              results: [
+                {
+                  storePk: 15,
+                  storeId: '580015',
+                  alias: 'AI-15',
+                  ok: true,
+                  error: '',
+                  balanceOk: true,
+                  balanceError: '',
+                },
+              ],
+            },
+          }),
+        }
+      },
+    })
+
+    expect(mocks.http.get).toHaveBeenCalledWith('/api/stores/metrics-refresh-jobs/active')
+    expect(pollCount).toBe(1)
+    const refreshButton = wrapper
+      .find('tbody tr')
+      .findAll('button.action-link')
+      .find((button) => button.text().includes('刷新中'))!
+    expect(refreshButton.attributes('disabled')).toBeDefined()
+
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+
+    expect(pollCount).toBe(2)
+    expect(mocks.toast).toHaveBeenCalledWith('指标已刷新', 'success')
+    wrapper.unmount()
   })
 
   it('updates exchange rate through pricing endpoint and reloads conversion', async () => {

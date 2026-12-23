@@ -130,6 +130,22 @@ def _reconcile_online_sync_jobs() -> None:
 
 
 @app.on_event("startup")
+def _reconcile_store_metrics_jobs() -> None:
+    """Mark durable store metrics refresh jobs left active by a restart as interrupted."""
+    try:
+        from sqlalchemy.orm import sessionmaker
+        from .core.database import engine
+        from .modules.store import metrics_jobs
+
+        factory = sessionmaker(bind=engine(), expire_on_commit=False)
+        count = metrics_jobs.mark_interrupted(factory)
+        if count:
+            print(f"[店铺指标刷新] ERP 重启核对：{count} 个后台刷新任务标记为中断")
+    except Exception as exc:  # noqa: BLE001 - old DBs may not have migration yet
+        print(f"[店铺指标刷新] 启动核对跳过: {exc}")
+
+
+@app.on_event("startup")
 def _start_publish_poller() -> None:
     """后台定时轮询处理中的发布任务。
 

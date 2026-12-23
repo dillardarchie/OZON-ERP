@@ -18,6 +18,14 @@ import {
 
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
+import {
+  createMetricsRefreshJob,
+  getActiveMetricsRefreshJobs,
+  getMetricsRefreshJob,
+  isActiveMetricsRefreshJob,
+  METRICS_JOB_POLL_MS,
+  type StoreMetricsRefreshJob,
+} from '../api/metricsJobs'
 
 interface StoreItem {
   id: number
@@ -57,15 +65,6 @@ interface ExchangeRateInfo {
   rate: number | null
   updatedAt: string | null
   source?: string
-}
-
-interface RefreshAllResult {
-  storeId: string
-  alias: string
-  ok: boolean
-  error: string
-  balanceOk?: boolean
-  balanceError?: string
 }
 
 const currentTab = ref<'stores' | 'ck_pool'>('stores')
@@ -334,6 +333,8 @@ async function refreshIdentityBrowserStatus(shop: SellerShopItem) {
 onUnmounted(() => {
   stopIdentityPolling()
   batchSwitchPolling.value = false
+  metricsDisposed = true
+  stopMetricsJobPolling()
 })
 
 // -- 共享账号批量切店 ------------------------------------------------------
@@ -1101,50 +1102,180 @@ async function saveExchangeRate() {
   }
 }
 
-// 店铺指标：用店铺自己的 api_key 直连 Ozon 官方接口（密钥过期/上品额度/仓库数/余额）。
-const refreshingId = ref<number | null>(null)
-const refreshingAll = ref(false)
-async function refreshMetrics(store: StoreItem) {
-  refreshingId.value = store.id
-  try {
-    const response = await http.post<StoreItem>(`/api/stores/${store.id}/metrics`)
-    Object.assign(store, response.data)
-    if (refreshFailures.value[store.storeId]) {
-      const next = { ...refreshFailures.value }
-      delete next[store.storeId]
-      refreshFailures.value = next
-    }
-    toast(response.data.metricsError ? `部分指标获取失败：${response.data.metricsError}` : '指标已刷新', response.data.metricsError ? 'error' : 'success')
-    await loadExchangeRate()
-  } catch (error) {
-    const message = (error as Error).message || '刷新失败'
-    refreshFailures.value = { ...refreshFailures.value, [store.storeId]: message }
-    toast(`刷新失败（${store.alias}）：${message}`, 'error')
-  } finally {
-    refreshingId.value = null
+// 店铺指标：后台持久化任务逐店刷新，前端轮询进度，避免长耗时 Ozon 请求撞上 30s axios 超时。
+const allMetricsJob = ref<StoreMetricsRefreshJob | null>(null)
+const storeMetricsJobs = reactive<Record<number, StoreMetricsRefreshJob>>({})
+const metricsPollTimers = new Map<string, number>()
+const metricsPollErrors = new Map<string, number>()
+const metricsHandledJobs = new Set<string>()
+const metricsNotifiedJobs = new Set<string>()
+let metricsDisposed = false
+
+const refreshingAll = computed(() => isActiveMetricsRefreshJob(allMetricsJob.value))
+
+function updateMetricsJob(job: StoreMetricsRefreshJob) {
+  if (job.scope === 'all') {
+    allMetricsJob.value = job
+  } else if (job.storePk != null) {
+    storeMetricsJobs[job.storePk] = job
   }
 }
-async function refreshAllStores() {
-  refreshingAll.value = true
-  try {
-    const response = await http.post<{ total: number; succeeded: number; failed?: number; results: RefreshAllResult[] }>('/api/stores/refresh-all-metrics')
-    const failed = response.data.results.filter((item) => !item.ok)
-    const failures: Record<string, string> = {}
-    for (const item of failed) {
-      failures[item.storeId] = item.balanceError || item.error || '未知原因'
+
+function findMetricsJob(jobId: string): StoreMetricsRefreshJob | null {
+  if (allMetricsJob.value?.jobId === jobId) return allMetricsJob.value
+  for (const job of Object.values(storeMetricsJobs)) {
+    if (job.jobId === jobId) return job
+  }
+  return null
+}
+
+function storeMetricsJob(storeId: number): StoreMetricsRefreshJob | null {
+  const job = storeMetricsJobs[storeId]
+  return job && isActiveMetricsRefreshJob(job) ? job : null
+}
+
+function isStoreMetricsRefreshing(store: StoreItem): boolean {
+  return refreshingAll.value || storeMetricsJob(store.id) != null
+}
+
+function metricsAllButtonLabel(job: StoreMetricsRefreshJob | null): string {
+  if (!job || !isActiveMetricsRefreshJob(job)) return '同步店铺 API 状态'
+  return `同步中 ${job.processed ?? 0}/${job.total ?? 0}（${Math.max(0, Math.min(100, job.percent ?? 0))}%）`
+}
+
+function metricsJobProgressTitle(job: StoreMetricsRefreshJob): string {
+  const beat = job.heartbeatAt || job.updatedAt
+  const suffix = beat ? `，最后进度时间 ${beat}（等待 Ozon 响应时可能较久，页面重开会继续恢复）` : ''
+  return `已处理 ${job.processed}/${job.total}（${job.percent}%）${suffix}`
+}
+
+function clearMetricsTimer(jobId: string) {
+  const timer = metricsPollTimers.get(jobId)
+  if (timer !== undefined) window.clearTimeout(timer)
+  metricsPollTimers.delete(jobId)
+}
+
+function stopMetricsJobPolling() {
+  for (const timer of metricsPollTimers.values()) window.clearTimeout(timer)
+  metricsPollTimers.clear()
+}
+
+function scheduleMetricsPoll(jobId: string, delay = METRICS_JOB_POLL_MS) {
+  clearMetricsTimer(jobId)
+  const timer = window.setTimeout(() => {
+    metricsPollTimers.delete(jobId)
+    void pollMetricsJob(jobId)
+  }, delay)
+  metricsPollTimers.set(jobId, timer)
+}
+
+function applyMetricsFailures(results: NonNullable<StoreMetricsRefreshJob['result']>['results']) {
+  if (!Array.isArray(results) || results.length === 0) return
+  const next = { ...refreshFailures.value }
+  for (const item of results) {
+    if (item.ok) {
+      delete next[item.storeId]
+    } else {
+      next[item.storeId] = item.balanceError || item.error || '未知原因'
     }
-    refreshFailures.value = failures
-    const failedCount = response.data.failed ?? failed.length
-    const detail = failed
-      .map((item) => `${item.alias}：${item.balanceError || item.error || '未知原因'}`)
-      .join('；')
-    const summary = `刷新完成：成功 ${response.data.succeeded}/${response.data.total}${failedCount ? `，失败 ${failedCount} 家（${detail}）` : ''}`
-    toast(summary, failed.length ? 'error' : 'success')
+  }
+  refreshFailures.value = next
+}
+
+async function handleMetricsJobTerminal(job: StoreMetricsRefreshJob, notify = true) {
+  clearMetricsTimer(job.jobId)
+  if (metricsHandledJobs.has(job.jobId)) return
+  metricsHandledJobs.add(job.jobId)
+  const results = job.result?.results ?? []
+  applyMetricsFailures(results)
+  if (notify && !metricsNotifiedJobs.has(job.jobId)) {
+    metricsNotifiedJobs.add(job.jobId)
+    if (job.scope === 'store') {
+      const item = results[0]
+      const alias = item?.alias || stores.value.find((store) => store.id === job.storePk)?.alias || '店铺'
+      if (job.status === 'succeeded' && item?.ok) {
+        toast('指标已刷新', 'success')
+      } else if (job.status === 'interrupted') {
+        toast(`刷新任务已中断（${alias}），请重新刷新`, 'error')
+      } else {
+        const reason = item?.error || item?.balanceError || job.error || '未知原因'
+        toast(`刷新失败（${alias}）：${reason}`, 'error')
+      }
+    } else {
+      const failed = results.filter((item) => !item.ok)
+      const detail = failed
+        .map((item) => `${item.alias}：${item.balanceError || item.error || '未知原因'}`)
+        .join('；')
+      const failedCount = job.failed ?? failed.length
+      const summary = `刷新完成：成功 ${job.succeeded}/${job.total}${failedCount ? `，失败 ${failedCount} 家${detail ? `（${detail}）` : ''}` : ''}`
+      toast(summary, failed.length || job.status !== 'succeeded' ? 'error' : 'success')
+    }
+  }
+  if (!metricsDisposed) {
     await Promise.all([load(), loadExchangeRate()])
+  }
+}
+
+async function pollMetricsJob(jobId: string) {
+  if (metricsDisposed) return
+  clearMetricsTimer(jobId)
+  const current = findMetricsJob(jobId)
+  if (!current || !isActiveMetricsRefreshJob(current)) return
+  try {
+    const job = await getMetricsRefreshJob(jobId)
+    if (metricsDisposed) return
+    updateMetricsJob(job)
+    metricsPollErrors.delete(jobId)
+    if (isActiveMetricsRefreshJob(job)) {
+      scheduleMetricsPoll(jobId)
+    } else {
+      await handleMetricsJobTerminal(job)
+    }
+  } catch {
+    if (metricsDisposed) return
+    const latest = findMetricsJob(jobId)
+    if (!latest || !isActiveMetricsRefreshJob(latest)) return
+    const errors = (metricsPollErrors.get(jobId) ?? 0) + 1
+    metricsPollErrors.set(jobId, errors)
+    const delay = Math.min(METRICS_JOB_POLL_MS * (2 ** Math.min(errors, 3)), 10000)
+    scheduleMetricsPoll(jobId, delay)
+  }
+}
+
+async function startMetricsJob(store?: StoreItem) {
+  if (store ? isStoreMetricsRefreshing(store) : refreshingAll.value) return
+  const failedPrefix = store ? `刷新失败（${store.alias}）：` : ''
+  try {
+    const job = await createMetricsRefreshJob(store?.id ?? null)
+    updateMetricsJob(job)
+    if (isActiveMetricsRefreshJob(job)) {
+      await pollMetricsJob(job.jobId)
+    } else {
+      await handleMetricsJobTerminal(job)
+    }
   } catch (error) {
-    toast((error as Error).message, 'error')
-  } finally {
-    refreshingAll.value = false
+    toast(`${failedPrefix}${(error as Error).message || '刷新任务启动失败'}`, 'error')
+  }
+}
+
+async function refreshMetrics(store: StoreItem) {
+  await startMetricsJob(store)
+}
+
+async function refreshAllStores() {
+  await startMetricsJob()
+}
+
+async function restoreMetricsJobs() {
+  try {
+    const jobs = await getActiveMetricsRefreshJobs()
+    for (const job of jobs) {
+      if (metricsDisposed) return
+      updateMetricsJob(job)
+      void pollMetricsJob(job.jobId)
+    }
+  } catch {
+    // 任务列表暂时读取失败时保留店铺列表可用，用户仍可重新点击刷新。
   }
 }
 
@@ -1244,8 +1375,10 @@ async function batchDelete() {
 }
 
 onMounted(() => {
+  metricsDisposed = false
   load()
   loadExchangeRate()
+  void restoreMetricsJobs()
 })
 </script>
 
@@ -1261,8 +1394,14 @@ onMounted(() => {
         <button class="btn btn-sm btn-ghost" :disabled="loading" @click="load">
           <Loader2 v-if="loading" :size="14" class="spin" /><RefreshCw v-else :size="14" /> 刷新页面
         </button>
-        <button class="btn btn-sm btn-ghost" :disabled="refreshingAll" @click="refreshAllStores">
-          <Loader2 v-if="refreshingAll" :size="14" class="spin" /><RefreshCw v-else :size="14" /> 同步店铺 API 状态
+        <button
+          class="btn btn-sm btn-ghost"
+          :disabled="refreshingAll"
+          :title="allMetricsJob && refreshingAll ? metricsJobProgressTitle(allMetricsJob) : undefined"
+          @click="refreshAllStores"
+        >
+          <Loader2 v-if="refreshingAll" :size="14" class="spin" /><RefreshCw v-else :size="14" />
+          {{ metricsAllButtonLabel(allMetricsJob) }}
         </button>
         <button class="btn btn-sm btn-ghost" @click="openGroupDialog"><FolderPlus :size="14" /> 新建分组</button>
         <button class="btn btn-sm btn-ghost" :disabled="importing" @click="openImport"><UploadCloud :size="14" /> 批量添加店铺</button>
@@ -1406,8 +1545,14 @@ onMounted(() => {
               </td>
               <td>
                 <div class="action-btns">
-                  <button class="action-link" :disabled="refreshingId === store.id" @click="refreshMetrics(store)">
-                    <Loader2 v-if="refreshingId === store.id" :size="11" class="spin" />刷新
+                  <button
+                    class="action-link"
+                    :disabled="isStoreMetricsRefreshing(store)"
+                    :title="storeMetricsJob(store.id) ? metricsJobProgressTitle(storeMetricsJob(store.id)!) : undefined"
+                    @click="refreshMetrics(store)"
+                  >
+                    <Loader2 v-if="isStoreMetricsRefreshing(store)" :size="11" class="spin" />
+                    {{ isStoreMetricsRefreshing(store) ? '刷新中' : '刷新' }}
                   </button>
                   <button class="action-link" @click="openEdit(store)"><Pencil :size="11" /> 编辑</button>
                   <button class="action-link danger" @click="removeStore(store)">删除</button>
