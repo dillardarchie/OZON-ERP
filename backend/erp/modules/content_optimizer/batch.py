@@ -87,27 +87,25 @@ def _try_insert_lock(db: Session, values: dict[str, Any]) -> bool:
     dialect = db.get_bind().dialect.name
     if dialect == "postgresql":
         from sqlalchemy.dialects.postgresql import insert as dialect_insert
-
-        stmt = dialect_insert(ContentOptimizeProductLock).values(**values).on_conflict_do_nothing(
-            index_elements=["lock_key"]
-        )
-        return int(db.execute(stmt).rowcount or 0) == 1
-    if dialect == "sqlite":
+    elif dialect == "sqlite":
         from sqlalchemy.dialects.sqlite import insert as dialect_insert
-
-        stmt = dialect_insert(ContentOptimizeProductLock).values(**values).on_conflict_do_nothing(
-            index_elements=["lock_key"]
-        )
-        return int(db.execute(stmt).rowcount or 0) == 1
-    try:
-        if db.get(ContentOptimizeProductLock, values["lock_key"]) is not None:
+    else:
+        try:
+            if db.get(ContentOptimizeProductLock, values["lock_key"]) is not None:
+                return False
+            with db.begin_nested():
+                db.add(ContentOptimizeProductLock(**values))
+                db.flush()
+            return True
+        except IntegrityError:
             return False
-        with db.begin_nested():
-            db.add(ContentOptimizeProductLock(**values))
-            db.flush()
-        return True
-    except IntegrityError:
-        return False
+    stmt = (
+        dialect_insert(ContentOptimizeProductLock)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=["lock_key"])
+        .returning(ContentOptimizeProductLock.lock_key)
+    )
+    return db.execute(stmt).scalar_one_or_none() is not None
 
 
 def acquire_product_locks(

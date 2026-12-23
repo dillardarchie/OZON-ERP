@@ -329,6 +329,142 @@ def test_same_store_sku_locks_are_mutually_exclusive_but_other_store_is_not(para
         assert db.query(ContentOptimizeProductLock).count() == 0
 
 
+def test_lock_insert_uses_returning_when_driver_reports_negative_rowcount():
+    """psycopg returns rowcount=-1 for ON CONFLICT DO NOTHING even after insert."""
+    from sqlalchemy.dialects.postgresql import dialect as pg_dialect
+
+    dialect = pg_dialect()
+    bind = SimpleNamespace(dialect=dialect)
+
+    class Result:
+        rowcount = -1
+
+        def __init__(self, value):
+            self.value = value
+
+        def scalar_one_or_none(self):
+            return self.value
+
+    executed = []
+
+    class FakeSession:
+        def get_bind(self):
+            return bind
+
+        def execute(self, statement):
+            executed.append(str(statement.compile(dialect=dialect)))
+            return Result("store:1:sku:LOCK-1" if len(executed) == 1 else None)
+
+    values = {
+        "lock_key": "store:1:sku:LOCK-1",
+        "group_id": "g",
+        "item_id": 1,
+        "acquired_at": datetime.now(),
+        "expires_at": datetime.now() + timedelta(minutes=5),
+    }
+    db = FakeSession()
+    assert batch._try_insert_lock(db, values) is True
+    assert batch._try_insert_lock(db, values) is False
+    assert "RETURNING" in executed[0]
+    assert "lock_key" in executed[0]
+
+
+def test_fifty_same_store_distinct_skus_complete_without_false_lock_conflict(
+    parallel_env, monkeypatch,
+):
+    factory = parallel_env.factory
+    products = _seed_products(factory, [
+        {
+            "sku": f"AI-S-{index:010d}",
+            "storeId": 32,
+            "ozonOfferId": f"AI-S-{index:010d}",
+        }
+        for index in range(50)
+    ])
+    calls: list[str] = []
+
+    def behavior(session, item, flags, *, record=None, on_stage=None, should_cancel=None):
+        time.sleep(0.005)
+        calls.append(str(item["sku"]))
+        return {"status": "done", "note": "ok"}
+
+    _install_fake_optimize(monkeypatch, behavior)
+    started = batch.start_batch(factory, products, {"optimizeTitle": True})
+    state = _wait_group(factory, started["groupId"], timeout=20.0)
+
+    assert state["status"] == "finished"
+    assert state["done"] == 50 and state["failed"] == 0
+    assert {row["status"] for row in state["items"]} == {"done"}
+    assert len(calls) == 50 and len(set(calls)) == 50
+    with factory() as db:
+        assert db.query(ContentOptimizeProductLock).count() == 0
+
+
+def test_real_conflict_item_can_retry_after_owner_finishes(parallel_env, monkeypatch):
+    factory = parallel_env.factory
+    products = _seed_products(factory, [
+        {"sku": "SAME-SKU", "storeId": 1, "ozonOfferId": "OFF-A"},
+        {"sku": "SAME-SKU", "storeId": 1, "ozonOfferId": "OFF-B"},
+    ])
+    _seed_manual_group(factory, "g-owner", [products[0]])
+    gate = threading.Event()
+    started_evt = threading.Event()
+
+    def behavior(session, item, flags, *, record=None, on_stage=None, should_cancel=None):
+        started_evt.set()
+        gate.wait(timeout=5)
+        return {"status": "done", "note": "ok"}
+
+    _install_fake_optimize(monkeypatch, behavior)
+    runner = batch_runner.get_batch_runner()
+    runner.submit_group(factory, "g-owner", {})
+    assert started_evt.wait(timeout=5)
+    try:
+        _seed_manual_group(factory, "g-conflict", [products[1]])
+        runner.submit_group(factory, "g-conflict", {})
+        conflict_state = _wait_group(factory, "g-conflict")
+        assert conflict_state["failed"] == 1
+        assert "同商品/同 SKU" in conflict_state["items"][0]["note"]
+    finally:
+        gate.set()
+    owner_state = _wait_group(factory, "g-owner")
+    assert owner_state["done"] == 1 and owner_state["failed"] == 0
+    with factory() as db:
+        assert db.query(ContentOptimizeProductLock).count() == 0
+
+    retried = batch.start_batch(factory, [products[1]], {"optimizeTitle": True})
+    retry_state = _wait_group(factory, retried["groupId"])
+    assert retry_state["status"] == "finished"
+    assert retry_state["done"] == 1 and retry_state["failed"] == 0
+    assert retry_state["items"][0]["note"] == "ok"
+
+
+def test_failed_item_can_retry_after_group_finishes(parallel_env, monkeypatch):
+    factory = parallel_env.factory
+    products = _seed_products(factory, [
+        {"sku": "RETRY-FAIL", "storeId": 1, "ozonOfferId": "RETRY-FAIL"},
+    ])
+    attempts = {"value": 0}
+
+    def behavior(session, item, flags, *, record=None, on_stage=None, should_cancel=None):
+        attempts["value"] += 1
+        if attempts["value"] == 1:
+            raise RuntimeError("temporary failure")
+        return {"status": "done", "note": "ok"}
+
+    _install_fake_optimize(monkeypatch, behavior)
+    first = batch.start_batch(factory, products, {"optimizeTitle": True})
+    first_state = _wait_group(factory, first["groupId"])
+    assert first_state["failed"] == 1 and first_state["done"] == 0
+    with factory() as db:
+        assert db.query(ContentOptimizeProductLock).count() == 0
+
+    second = batch.start_batch(factory, products, {"optimizeTitle": True})
+    second_state = _wait_group(factory, second["groupId"])
+    assert second_state["done"] == 1 and second_state["failed"] == 0
+    assert attempts["value"] == 2
+
+
 def test_cancel_stops_dispatch_lets_inflight_finish_and_finalizes_cancelled(parallel_env, monkeypatch):
     monkeypatch.setenv("CONTENT_OPTIMIZER_BATCH_GLOBAL_CONCURRENCY", "2")
     monkeypatch.setenv("CONTENT_OPTIMIZER_BATCH_STORE_CONCURRENCY", "2")
@@ -440,6 +576,12 @@ def test_restart_marks_interrupted_without_auto_resend_and_clears_locks(parallel
         assert batch.acquire_product_locks(db, ["store:1:sku:OLD"], group_id="new", item_id=2) is True
         assert batch.acquire_product_locks(db, ["store:1:sku:OLD"], group_id="newer", item_id=3) is False
         assert batch.release_product_locks(db, ["store:1:sku:OLD"], group_id="new", item_id=2) == 1
+
+    retried = batch.start_batch(factory, [products[0]], {"optimizeTitle": True})
+    retry_state = _wait_group(factory, retried["groupId"])
+    assert retry_state["status"] == "finished"
+    assert retry_state["done"] == 1 and retry_state["failed"] == 0
+    assert calls == [1]
 
 
 def test_progress_polling_conserves_counts_and_only_finishes_when_all_terminal(parallel_env, monkeypatch):
