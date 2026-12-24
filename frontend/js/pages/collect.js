@@ -1974,6 +1974,19 @@ async function loadColorDictionary(attributeId, dictionaryId, descCatId, typeId)
   if (window._colorDictCache[cacheKey]) {
     return window._colorDictCache[cacheKey];
   }
+  const attrCacheKey = `${descCatId}_${typeId}_${attributeId}`;
+  const preloaded = (typeof _attrValuesCache !== 'undefined') ? _attrValuesCache[attrCacheKey] : null;
+  if (Array.isArray(preloaded) && preloaded.length > 0) {
+    const values = preloaded.map(v => ({
+      id: v.value_id,
+      value_id: v.value_id,
+      value_zh: v.value_zh || (v.value || '').split(/[（(]/)[0].trim(),
+      value_ru: v.value_ru || '',
+      value: v.value || '',
+    }));
+    window._colorDictCache[cacheKey] = values;
+    return values;
+  }
   try {
     const res = await Api.getAttributeValues(descCatId, typeId, attributeId);
     const values = (res.data || []).map(v => ({
@@ -7899,25 +7912,75 @@ function primeSavedAttributeSelectValues(savedAttrs) {
   }
 }
 
-/** 批量预加载所有 select 的下拉选项 */
+/** 批量预加载所有字典属性选项（select、多选卡片、颜色/SKU 字典属性） */
 async function batchPreloadAttrOptions() {
-  const selects = document.querySelectorAll('#attrList select[data-attr-id], #skuAttrList select[data-attr-id]');
-  if (selects.length === 0) return;
+  const selects = Array.from(document.querySelectorAll('#attrList select[data-attr-id], #skuAttrList select[data-attr-id]'));
+  const multiSelects = Array.from(document.querySelectorAll('#attrList .multi-select-display[data-attr-id], #skuAttrList .multi-select-display[data-attr-id]'));
+  const skuDictAttrs = (Array.isArray(window._skuAttrs) ? window._skuAttrs : []).filter(a =>
+    a && a.attrId && Number(a.dictionaryId) > 0 &&
+    (a.skuType === 'color' || a.skuType === 'select' || a.attrCategory === 'sales')
+  );
+  if (selects.length === 0 && multiSelects.length === 0 && skuDictAttrs.length === 0) return;
 
   const descCatId = window._selectedCategory?.description_category_id;
   const typeId = window._selectedCategory?.type_id;
   if (!descCatId || !typeId) return;
 
-  // 收集需要加载的 attribute_id
-  const attrIds = [];
+  // 收集需要加载的 attribute_id（按 attrId 去重，避免同一属性重复请求）
+  const attrIdSet = new Set();
   selects.forEach(sel => {
     if (sel.dataset.loaded === '1') return;
     const attrId = parseInt(sel.dataset.attrId);
     const dictId = parseInt(sel.dataset.dictionaryId);
-    if (attrId && dictId) attrIds.push(attrId);
+    if (attrId && dictId) attrIdSet.add(attrId);
+  });
+  multiSelects.forEach(displayEl => {
+    if (displayEl.dataset.loaded === '1') return;
+    const attrId = parseInt(displayEl.dataset.attrId);
+    const dictId = parseInt(displayEl.dataset.dictionaryId);
+    if (attrId && dictId) attrIdSet.add(attrId);
+  });
+  skuDictAttrs.forEach(a => {
+    const attrId = parseInt(a.attrId);
+    if (attrId) attrIdSet.add(attrId);
   });
 
+  const attrIds = Array.from(attrIdSet);
   if (attrIds.length === 0) return;
+
+  const cacheColorDict = (dictionaryId, values) => {
+    if (!dictionaryId || !values || values.length === 0) return;
+    window._colorDictCache = window._colorDictCache || {};
+    const key = `${dictionaryId}`;
+    if (!window._colorDictCache[key]) {
+      window._colorDictCache[key] = values.map(v => ({
+        id: v.value_id,
+        value_id: v.value_id,
+        value_zh: v.value_zh || String(v.value || '').split(/[（(]/)[0].trim(),
+        value_ru: v.value_ru || '',
+        value: v.value || '',
+      }));
+    }
+  };
+  const cacheValues = (attrId, values) => {
+    if (!values || values.length === 0) return;
+    _attrValuesCache[`${descCatId}_${typeId}_${attrId}`] = values;
+    const skuAttr = skuDictAttrs.find(a => String(a.attrId) === String(attrId));
+    if (skuAttr && skuAttr.skuType === 'color') cacheColorDict(skuAttr.dictionaryId, values);
+  };
+  const renderMultiLabels = (displayEl, values) => {
+    const ids = String(displayEl.dataset.valueIds || '').split(',').filter(v => v).map(Number);
+    if (ids.length === 0 || !values || values.length === 0) return;
+    const labels = ids.map(vid => {
+      const found = values.find(v => String(v.value_id) === String(vid));
+      return found ? (found.value || found.value_zh || '') : '';
+    }).filter(l => l);
+    if (labels.length > 0) {
+      displayEl.innerHTML = labels.map(label =>
+        `<span style="display:inline-flex;align-items:center;padding:2px 8px;background:rgba(99,102,241,0.1);color:var(--color-primary);border-radius:4px;font-size:12px;gap:4px;">${label}</span>`
+      ).join('');
+    }
+  };
 
   console.log('[batchPreloadAttrOptions] 开始批量加载', attrIds.length, '个属性', { descCatId, typeId, attrIds });
 
@@ -7939,7 +8002,7 @@ async function batchPreloadAttrOptions() {
           ).join('');
           sel.dataset.loaded = '1';
           // 写入内存缓存
-          _attrValuesCache[`${descCatId}_${typeId}_${attrId}`] = values;
+          cacheValues(attrId, values);
           _applySavedValueId(sel);
         } else if (res.syncing) {
           // 该属性正在同步，保持"加载中..."状态，稍后单独重试
@@ -7948,6 +8011,22 @@ async function batchPreloadAttrOptions() {
           sel.innerHTML = '<option value="">无选项</option>';
           sel.dataset.loaded = '1';
         }
+      });
+      // 多选卡片：只写入缓存/渲染已选标签，实际回填由 fillAttributeValues 完成
+      multiSelects.forEach(displayEl => {
+        const attrId = displayEl.dataset.attrId;
+        const values = res.data[attrId];
+        if (values && values.length > 0) {
+          cacheValues(attrId, values);
+          displayEl.dataset.loaded = '1';
+          renderMultiLabels(displayEl, values);
+        }
+      });
+      // 颜色/销售 SKU 字典属性：预热缓存，供 fillAttributeValues / 颜色弹窗直接使用
+      skuDictAttrs.forEach(attr => {
+        const attrId = String(attr.attrId);
+        const values = res.data[attrId];
+        if (values && values.length > 0) cacheValues(attrId, values);
       });
 
       console.log('[batchPreloadAttrOptions] 填充完成，待同步属性', pendingSelects.length, '个');
@@ -8551,7 +8630,7 @@ function normalizeCollectedAttributes(attrs) {
  * @param {string} sourceValue - 源值（如"中国"/"Китай"/"China"）
  * @returns {Promise<{value_id:number, text:string}|null>}
  */
-async function autoMatchAttrValue(selectEl, sourceValue) {
+async function autoMatchAttrValue(selectEl, sourceValue, maxRetries = 5) {
   if (!sourceValue) return null;
   const src = String(sourceValue).trim();
   const srcLower = src.toLowerCase();
@@ -8568,7 +8647,7 @@ async function autoMatchAttrValue(selectEl, sourceValue) {
   // 缓存未命中，从后端拉取（不写入缓存，loadAttrOptions 会自己缓存）
   if (!dictValues) {
     try {
-      const res = await Api.getAttributeValues(descCatId, typeId, attrId, 'ZH_HANS', 5);
+      const res = await Api.getAttributeValues(descCatId, typeId, attrId, 'ZH_HANS', maxRetries);
       if (res.code === 200 && res.data && res.data.length > 0) {
         dictValues = res.data;
         _attrValuesCache[cacheKey] = dictValues;
@@ -8717,7 +8796,7 @@ function fillAttributeValues(savedAttrs) {
     const attr = Object.assign({}, raw);
     attr.id = attr.id || attr.attrId || attr.attribute_id || attr.attributeId;
     const nested = Array.isArray(attr.values) ? attr.values : [];
-    const nestedIds = nested.map(v => v && (v.dictionary_value_id || v.id)).filter(Boolean);
+    const nestedIds = nested.map(v => v && (v.dictionary_value_id || v.value_id || v.id)).filter(Boolean);
     const nestedTexts = nested.map(v => v && v.value).filter(v => v !== undefined && v !== null && v !== '');
     if (!attr.dictionary_value_id && nestedIds.length === 1) attr.dictionary_value_id = nestedIds[0];
     if ((!attr.dictionary_value_ids || attr.dictionary_value_ids.length === 0) && nestedIds.length > 1) {
@@ -8858,20 +8937,28 @@ function fillAttributeValues(savedAttrs) {
     if (targetEl.classList.contains('multi-select-display')) {
       const savedIds = Array.isArray(sa.dictionary_value_ids) ? sa.dictionary_value_ids
         : (sa.dictionary_value_id ? [sa.dictionary_value_id] : []);
+      const displayEl = targetEl;
+      const renderTags = (labels) => {
+        if (!labels || labels.length === 0) return false;
+        displayEl.innerHTML = labels.map(label =>
+          `<span style="display:inline-flex;align-items:center;padding:2px 8px;background:rgba(99,102,241,0.1);color:var(--color-primary);border-radius:4px;font-size:12px;gap:4px;">${label}</span>`
+        ).join('');
+        return true;
+      };
+      const sourceTextLabels = (sa.value !== undefined && sa.value !== null && sa.value !== '')
+        ? String(sa.value).split(/[;,/\n、]+/).map(v => v.trim()).filter(v => v)
+        : [];
       console.log('[fillAttributeValues] 多选属性回填:', { attrId: sa.id, savedIds, sa });
 
       // 没有已保存的字典 ID，但有文本值（采集来的俄文/中文文本，如"женский"）
       // 自动匹配文本值到字典 value_id，再回填到多选显示区
-      if (savedIds.length === 0 && sa.value !== undefined && sa.value !== null && sa.value !== '') {
-        const valueParts = String(sa.value).split(/[;,/\n、]+/).map(v => v.trim()).filter(v => v);
-        if (valueParts.length === 0) return;
-        const displayEl = targetEl;
+      if (savedIds.length === 0 && sourceTextLabels.length > 0) {
         (async () => {
           const matchedIds = [];
           const matchedLabels = [];
-          for (const v of valueParts) {
+          for (const v of sourceTextLabels) {
             try {
-              const matched = await autoMatchAttrValue(displayEl, v);
+              const matched = await autoMatchAttrValue(displayEl, v, 15);
               if (matched && matched.value_id) {
                 matchedIds.push(matched.value_id);
                 matchedLabels.push(matched.text);
@@ -8880,12 +8967,12 @@ function fillAttributeValues(savedAttrs) {
           }
           if (matchedIds.length > 0) {
             displayEl.dataset.valueIds = matchedIds.join(',');
-            displayEl.innerHTML = matchedLabels.map(label =>
-              `<span style="display:inline-flex;align-items:center;padding:2px 8px;background:rgba(99,102,241,0.1);color:var(--color-primary);border-radius:4px;font-size:12px;gap:4px;">${label}</span>`
-            ).join('');
+            renderTags(matchedLabels);
             console.log('[fillAttributeValues] 多选属性自动匹配:', sa.value, '→', matchedIds, matchedLabels);
           } else {
-            console.log('[fillAttributeValues] 多选属性字典值未匹配:', sa.value);
+            // 字典暂不可用或值不在字典中：保留已保存文本回显，不丢值
+            renderTags(sourceTextLabels);
+            console.log('[fillAttributeValues] 多选属性字典值未匹配，按文本回显:', sa.value);
           }
         })();
         return;
@@ -8893,39 +8980,38 @@ function fillAttributeValues(savedAttrs) {
 
       if (savedIds.length === 0) return;
 
-      targetEl.dataset.valueIds = savedIds.join(',');
+      displayEl.dataset.valueIds = savedIds.join(',');
 
       // 尝试从缓存渲染标签
-      const descCatId = targetEl.dataset.descCatId;
-      const typeId = targetEl.dataset.typeId;
-      const attrId = targetEl.dataset.attrId;
+      const descCatId = displayEl.dataset.descCatId;
+      const typeId = displayEl.dataset.typeId;
+      const attrId = displayEl.dataset.attrId;
       const cacheKey = `${descCatId}_${typeId}_${attrId}`;
       const renderLabels = (values) => {
-        if (!values) return;
+        if (!values || values.length === 0) return false;
         const labels = savedIds.map(vid => {
-          const found = values.find(v => v.value_id === vid);
+          const found = values.find(v => String(v.value_id) === String(vid));
           return found ? (found.value || found.value_zh || '') : '';
         }).filter(l => l);
-        if (labels.length > 0) {
-          targetEl.innerHTML = labels.map(label =>
-            `<span style="display:inline-flex;align-items:center;padding:2px 8px;background:rgba(99,102,241,0.1);color:var(--color-primary);border-radius:4px;font-size:12px;gap:4px;">${label}</span>`
-          ).join('');
-        }
+        if (labels.length > 0) return renderTags(labels);
+        return false;
       };
 
-      if (_attrValuesCache[cacheKey]) {
-        renderLabels(_attrValuesCache[cacheKey]);
+      if (_attrValuesCache[cacheKey] && renderLabels(_attrValuesCache[cacheKey])) {
+        // 已从缓存完成回填
       } else {
-        // 显示临时占位，后台加载缓存后渲染
-        targetEl.innerHTML = `<span style="color:var(--text-tertiary);font-size:12px;">已选 ${savedIds.length} 项，加载中...</span>`;
+        // 显示临时占位，后台加载缓存后渲染；失败时用已保存文本兜底，避免空白
+        displayEl.innerHTML = `<span style="color:var(--text-tertiary);font-size:12px;">已选 ${savedIds.length} 项，加载中...</span>`;
         (async () => {
           try {
             const res = await Api.getAttributeValues(descCatId, typeId, attrId, 'ZH_HANS', 15);
-            if (res.code === 200 && res.data) {
+            if (res.code === 200 && res.data && res.data.length > 0) {
               _attrValuesCache[cacheKey] = res.data;
-              renderLabels(res.data);
+              if (renderLabels(res.data)) return;
             }
           } catch (e) { /* 忽略，用户可点击重新选择 */ }
+          if (sourceTextLabels.length > 0) renderTags(sourceTextLabels);
+          else displayEl.innerHTML = `<span class="multi-select-placeholder" style="color:var(--text-tertiary);font-size:12px;">已选 ${savedIds.length} 项</span>`;
         })();
       }
       return;

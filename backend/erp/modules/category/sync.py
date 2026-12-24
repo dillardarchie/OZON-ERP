@@ -380,7 +380,11 @@ def sync_single_attribute_values(
 
     if not force:
         cached = service.find_dict_values(
-            session, dictionary_id, type_id=type_id, description_category_id=description_category_id
+            session,
+            dictionary_id,
+            type_id=type_id,
+            description_category_id=description_category_id,
+            allow_shared_fallback=False,
         )
         if cached:
             return {
@@ -406,12 +410,20 @@ def sync_single_attribute_values(
         vals_ru = (result_ru or {}).get("result", []) or []
         ru_val_map = {v.get("id"): v for v in vals_ru}
 
+        # ZH_HANS 可能返回空列表（部分字典仅 DEFAULT 有值），此时用 DEFAULT 兜底。
+        source_vals = vals_zh if vals_zh else vals_ru
         values = []
-        for v in vals_zh:
+        for v in source_vals:
             val_id = v.get("id")
-            zh_val = v.get("value", "")
+            zh_val = v.get("value", "") if vals_zh else ""
             ru_val = (ru_val_map.get(val_id) or {}).get("value", "")
-            merged_val = f"{zh_val}（{ru_val}）" if ru_val and ru_val != zh_val else zh_val
+            if not ru_val and not vals_zh:
+                ru_val = v.get("value", "")
+            merged_val = (
+                f"{zh_val}（{ru_val}）"
+                if zh_val and ru_val and ru_val != zh_val
+                else (zh_val or ru_val)
+            )
             values.append(
                 {
                     "value_id": val_id,

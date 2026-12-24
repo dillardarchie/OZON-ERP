@@ -567,11 +567,25 @@ def find_attributes_by_ids(
     )
 
 
+def _dedupe_dict_value_rows(rows: list[AttributeDictionaryValue]) -> list[dict[str, Any]]:
+    """同一字典值可能被同 L2 多个 type 上下文各存一份，回退读取时按 value_id 去重。"""
+    seen: set[Any] = set()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        key = row.value_id if row.value_id is not None else (row.value, row.value_zh, row.value_ru)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(row_dict(row))
+    return result
+
+
 def find_dict_values(
     session: Session,
     dictionary_id: int,
     type_id: int = 0,
     description_category_id: int = 0,
+    allow_shared_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     rows = session.scalars(
         select(AttributeDictionaryValue)
@@ -582,7 +596,42 @@ def find_dict_values(
         )
         .order_by(AttributeDictionaryValue.value)
     ).all()
-    return [row_dict(row) for row in rows]
+    if rows or not allow_shared_fallback or not description_category_id:
+        return [row_dict(row) for row in rows]
+    # 共享字典（如材料 1503、颜色 1494、原产国 1935）可能只在同 L2 的其它
+    # type_id 下同步过；精确上下文缺失时回退同 description_category_id 的值，
+    # 避免本地已有数据却还要回退 Ozon API。
+    shared_rows = session.scalars(
+        select(AttributeDictionaryValue)
+        .where(
+            AttributeDictionaryValue.dictionary_id == dictionary_id,
+            AttributeDictionaryValue.description_category_id == description_category_id,
+        )
+        .order_by(AttributeDictionaryValue.type_id, AttributeDictionaryValue.value)
+    ).all()
+    return _dedupe_dict_value_rows(list(shared_rows))
+
+
+def dictionary_ids_with_values(
+    session: Session,
+    dictionary_ids: set[int],
+    type_id: int = 0,
+    description_category_id: int = 0,
+) -> set[int]:
+    """返回在精确类目上下文下已有本地值的 dictionary_id 集合。"""
+    ids = {int(d) for d in dictionary_ids if int(d or 0) > 0}
+    if not ids:
+        return set()
+    rows = session.scalars(
+        select(AttributeDictionaryValue.dictionary_id)
+        .distinct()
+        .where(
+            AttributeDictionaryValue.description_category_id == description_category_id,
+            AttributeDictionaryValue.type_id == type_id,
+            AttributeDictionaryValue.dictionary_id.in_(ids),
+        )
+    ).all()
+    return {int(d) for d in rows}
 
 
 def find_dict_values_by_ids(
