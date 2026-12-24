@@ -56,6 +56,10 @@ _ERROR_TRANSLATION_RULES: list[tuple[re.Pattern, str]] = [
     # 6. 库存与仓库相关
     (re.compile(r"Product is not created|PRODUCT_IS_NOT_CREATED", re.I),
      "商品尚未在 Ozon 审核建卡激活，暂无法同步库存（待审核通过后可点击同步库存）"),
+    (re.compile(r"Product is not moderated|PRODUCT_IS_NOT_MODERATED", re.I),
+     "商品尚未通过 Ozon 审核，审核通过后将自动设置库存"),
+    (re.compile(r"Price is not sent|PRICE_IS_NOT_SENT", re.I),
+     "商品价格尚未同步到 Ozon，待价格生效后将自动设置库存"),
     (re.compile(r"Stock is updated too frequently.*", re.I),
      "库存更新过于频繁，Ozon 正在处理上一轮更新请求，请稍候 1-2 分钟后再试"),
     (re.compile(r"cant find warehouses for companyID.*", re.I),
