@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from ..category import matcher as category_matcher
 from ..category import service as category_service
+from . import attribute_status as attribute_status_module
 from . import normalize
 from .models import Product, ProductFavorite, SelectionRule
 
@@ -135,7 +136,7 @@ def find_by_sku(session: Session, sku: str) -> dict[str, Any] | None:
     return None
 
 
-def list_products(session: Session, *, status: str = "", group: str = "", keyword: str = "", page: int = 1, page_size: int = 50) -> tuple[list[dict[str, Any]], int]:
+def _product_list_stmt(status: str, group: str, keyword: str):
     stmt = select(Product)
     if status:
         stmt = stmt.where(Product.status == status)
@@ -147,9 +148,78 @@ def list_products(session: Session, *, status: str = "", group: str = "", keywor
             (Product.title.ilike(like)) | (Product.source_id.ilike(like)) | (Product.source_name.ilike(like)) |
             (Product.assignee.ilike(like)) | (Product.category.ilike(like)) | (Product.note.ilike(like))
         )
+    return stmt
+
+
+def attach_attribute_status(
+    session: Session,
+    product: dict[str, Any],
+    evaluator: attribute_status_module.AttributeStatusEvaluator | None = None,
+) -> dict[str, Any]:
+    """给商品字典附加只读派生的 attributeStatus/Label/Reasons（不写库）。"""
+    evaluator = evaluator or attribute_status_module.AttributeStatusEvaluator(session)
+    return attribute_status_module.attach_attribute_status(product, evaluator)
+
+
+def get_product_detail(session: Session, product_id: str) -> dict[str, Any] | None:
+    product = find_by_id(session, product_id)
+    if not product:
+        return None
+    evaluator = attribute_status_module.AttributeStatusEvaluator(session)
+    try:
+        return attribute_status_module.attach_attribute_status(product, evaluator)
+    except Exception:  # noqa: BLE001 - 评估异常不应阻断详情读取
+        return _attribute_status_fallback(product, evaluator)
+
+
+def _attribute_status_fallback(
+    product: dict[str, Any], evaluator: attribute_status_module.AttributeStatusEvaluator
+) -> dict[str, Any]:
+    label = (evaluator.rules.get("statuses") or {}).get("supplement", {}).get("label") or "待补充"
+    return {
+        **product,
+        "attributeStatus": "supplement",
+        "attributeStatusLabel": label,
+        "attributeStatusReasons": ["属性状态评估异常，请刷新或检查规则文件"],
+    }
+
+
+def list_products(
+    session: Session,
+    *,
+    status: str = "",
+    group: str = "",
+    keyword: str = "",
+    attribute_status: str = "",
+    page: int = 1,
+    page_size: int = 50,
+) -> tuple[list[dict[str, Any]], int]:
+    """商品列表；attributeStatus 为只读派生值，支持按状态三层过滤并正确分页。"""
+    stmt = _product_list_stmt(status, group, keyword)
+    attribute_status = str(attribute_status or "").strip().lower()
+    evaluator = attribute_status_module.AttributeStatusEvaluator(session)
+
+    def _decorate(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        decorated = []
+        for item in items:
+            try:
+                decorated.append(attach_attribute_status(session, item, evaluator))
+            except Exception:  # noqa: BLE001 - 单行评估异常降级为待补充，不阻断列表
+                decorated.append(_attribute_status_fallback(item, evaluator))
+        return decorated
+
+    if attribute_status:
+        rows = session.scalars(stmt.order_by(Product.created_at.desc())).all()
+        filtered = [
+            item for item in _decorate([_product_to_dict(row) for row in rows])
+            if item.get("attributeStatus") == attribute_status
+        ]
+        start = (page - 1) * page_size
+        return filtered[start:start + page_size], len(filtered)
+
     total = int(session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
     rows = session.scalars(stmt.order_by(Product.created_at.desc()).limit(page_size).offset((page - 1) * page_size)).all()
-    return [_product_to_dict(row) for row in rows], total
+    return _decorate([_product_to_dict(row) for row in rows]), total
 
 
 def product_stats(session: Session) -> dict[str, int]:

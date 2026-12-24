@@ -817,6 +817,17 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
             continue
         try:
             product, _existed = catalog_service.collect_product(session, payload)
+            # 导入即套用与发布链路一致的属性映射并落库：采集箱进入时 attributes 已是
+            # 归一化映射结果（重复导入幂等，不覆盖已有有效属性），属性状态列才有意义。
+            try:
+                from ..publish import backfill_attributes
+                backfill_attributes.backfill_product_attributes(session, product["id"], quiet=True)
+            except Exception as attr_exc:  # noqa: BLE001 - 属性映射失败不阻断入库
+                import logging
+                logging.getLogger("erp.selection").warning(
+                    "[assets_to_catalog] 属性映射失败（非致命） product=%s: %s",
+                    product.get("id"), attr_exc,
+                )
             # 状态更新：标记资产已导入相应平台的采集箱！
             asset.catalog_status = platform
             asset.listing_fail_reason = None

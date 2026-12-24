@@ -22,6 +22,7 @@ interface Product {
   store: string; sourcePrice: number | null; sourceId: string; sourceName: string; sourceLink: string
   assignee: string; claimedAt: string | null; createdAt: string; note: string
   publishStatus: string | null; images: string[]; videos?: string[]; coverVideoUrl?: string
+  attributeStatus?: string; attributeStatusLabel?: string; attributeStatusReasons?: string[]
 }
 
 const TABS = [
@@ -30,6 +31,17 @@ const TABS = [
   { value: 'scheduled', label: '定时发布' },
   { value: 'published', label: '已发布' },
 ]
+const ATTR_STATUS_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: 'complete', label: '已补全' },
+  { value: 'supplement', label: '待补充' },
+  { value: 'action', label: '需处理' },
+]
+const ATTR_STATUS_META: Record<string, { label: string; hint: string }> = {
+  complete: { label: '已补全', hint: '必填项齐全，标准属性均已补入 attributes，可直接发布' },
+  supplement: { label: '待补充', hint: '必填项齐全，但标准属性或来源特征尚未补全' },
+  action: { label: '需处理', hint: '存在阻断项（类目/标题/图片/详情/必填属性等），需先处理' },
+}
 const route = useRoute()
 const rows = ref<Product[]>([])
 const stats = ref<Record<string, number>>({})
@@ -39,11 +51,30 @@ const busy = ref(false)
 const error = ref('')
 const selected = ref<Set<string>>(new Set())
 const activeStatus = ref('')
+const activeAttributeStatus = ref(String(route.query.attributeStatus || ''))
 const keyword = ref(String(route.query.keyword || ''))
 const legacyReady = ref(false)
 
 const allSelected = computed(() => rows.value.length > 0 && rows.value.every(r => selected.value.has(r.id)))
 const tabCounts = computed<Record<string, number>>(() => ({ ...stats.value, '': total.value }))
+
+function attrStatusLabel(row: Product) {
+  if (row.attributeStatusLabel) return row.attributeStatusLabel
+  if (row.attributeStatus && ATTR_STATUS_META[row.attributeStatus]) return ATTR_STATUS_META[row.attributeStatus].label
+  return row.attributeStatus || ''
+}
+function attrStatusTitle(row: Product) {
+  if (!row.attributeStatus) return '属性状态未提供'
+  const meta = ATTR_STATUS_META[row.attributeStatus]
+  const lines: string[] = []
+  if (meta) lines.push(`${meta.label}：${meta.hint}`)
+  else lines.push(row.attributeStatusLabel || row.attributeStatus)
+  const reasons = Array.isArray(row.attributeStatusReasons)
+    ? row.attributeStatusReasons.filter(reason => Boolean(reason))
+    : []
+  lines.push(...reasons)
+  return lines.join('\n')
+}
 
 function money(v: number | null | undefined) {
   return v == null ? '-' : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 })
@@ -69,6 +100,7 @@ async function load() {
   try {
     const params: Record<string, string | number> = { page: 1, pageSize: 200 }
     if (activeStatus.value) params.status = activeStatus.value
+    if (activeAttributeStatus.value) params.attributeStatus = activeAttributeStatus.value
     if (keyword.value.trim()) params.keyword = keyword.value.trim()
     const response = await http.get<{ list: Product[]; total: number }>('/api/products', { params })
     rows.value = response.data.list || []
@@ -82,7 +114,8 @@ async function load() {
   finally { loading.value = false }
 }
 function applyStatus(value: string) { activeStatus.value = value; void load() }
-function reset() { keyword.value = ''; activeStatus.value = ''; void load() }
+function applyAttributeStatus(value: string) { activeAttributeStatus.value = value; void load() }
+function reset() { keyword.value = ''; activeStatus.value = ''; activeAttributeStatus.value = ''; void load() }
 function toggleAll() { selected.value = allSelected.value ? new Set() : new Set(rows.value.map(r => r.id)) }
 function toggle(id: string) {
   const next = new Set(selected.value)
@@ -190,6 +223,16 @@ onBeforeUnmount(() => {
 
     <div class="toolbar">
       <label class="search"><Search :size="14" /><input v-model="keyword" placeholder="搜索标题 / SKU / 备注" @keydown.enter="load" /></label>
+      <label class="attr-filter">
+        <span>属性状态</span>
+        <select
+          :value="activeAttributeStatus"
+          aria-label="按属性状态筛选"
+          @change="applyAttributeStatus(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="option in ATTR_STATUS_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+      </label>
       <button class="btn" @click="load">搜索</button>
       <button class="btn" @click="reset">重置</button>
       <button class="btn" :disabled="loading" @click="load"><RefreshCw :size="13" />刷新</button>
@@ -208,7 +251,7 @@ onBeforeUnmount(() => {
         <colgroup>
           <col style="width:38px" />
           <col style="width:320px" />
-          <col style="width:75px" />
+          <col style="width:100px" />
           <col style="width:110px" />
           <col style="width:90px" />
           <col style="width:85px" />
@@ -216,13 +259,13 @@ onBeforeUnmount(() => {
           <col style="width:80px" />
           <col style="width:140px" />
           <col style="width:80px" />
-          <col style="width:220px" />
+          <col style="width:260px" />
         </colgroup>
         <thead>
           <tr>
             <th class="col-center"><input type="checkbox" :checked="allSelected" aria-label="全选" @change="toggleAll" /></th>
             <th>产品信息</th>
-            <th class="col-center">分组</th>
+            <th class="col-center" title="属性状态：已补全=必填齐全且标准属性已补齐；待补充=必填齐全但有标准属性或来源特征未补齐；需处理=类目、标题、图片、详情或必填属性存在阻断项">属性状态</th>
             <th>类目</th>
             <th class="col-right">售价</th>
             <th class="col-center">发布店铺</th>
@@ -257,7 +300,15 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </td>
-            <td class="col-center"><span class="badge">{{ row.group || '未分组' }}</span></td>
+            <td class="col-center">
+              <span
+                v-if="row.attributeStatus"
+                class="attr-badge"
+                :class="`attr-${row.attributeStatus}`"
+                :title="attrStatusTitle(row)"
+              >{{ attrStatusLabel(row) }}</span>
+              <span v-else class="dim" title="暂无属性状态">-</span>
+            </td>
             <td><span class="cat" :title="row.categoryPath || row.category">{{ (row.categoryPath || row.category || '').split('/').pop() || '未分类' }}</span></td>
             <td class="col-right numeric">¥{{ money(row.price) }}</td>
             <td class="col-center"><span class="badge">{{ row.store || 'Ozon' }}</span></td>
@@ -303,6 +354,8 @@ h1{font-size:22px;font-weight:700;margin:0;color:#1f2d3d}
 .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;flex-shrink:0}
 .search{display:flex;align-items:center;gap:6px;background:white;border:1px solid #dcdfe6;border-radius:4px;padding:0 10px;color:#a3aebd}
 .search input{border:0;width:240px;padding:7px 0;font-size:13px}
+.attr-filter{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#5a6a7d;background:white;border:1px solid #dcdfe6;border-radius:4px;padding:0 8px}
+.attr-filter select{border:0;background:transparent;padding:7px 2px;font-size:13px;color:#1f2d3d;cursor:pointer}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dcdfe6;background:white;border-radius:4px;padding:7px 12px;font-size:13px;color:#5a6a7d;cursor:pointer;white-space:nowrap}
 .btn:hover:not(:disabled){color:#1a73e8;border-color:#b9d4f5}
 .btn:disabled{opacity:.5;cursor:default}
@@ -341,16 +394,21 @@ td{overflow:hidden;text-overflow:ellipsis}
 .numeric{font-variant-numeric:tabular-nums}
 .time{color:#8492a6;font-size:12px}
 .note{color:#8492a6;font-size:12px}
-.actions-col{overflow:visible;min-width:220px}
-.actions{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;white-space:nowrap}
-.link{border:0;background:none;color:#1a73e8;cursor:pointer;font-size:13px;padding:0}
-.link:hover{text-decoration:underline}
+th.actions-col,td.actions-col{text-align:center;overflow:visible;min-width:260px}
+.actions{display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:nowrap;white-space:nowrap}
+.link{border:0;background:none;color:#1a73e8;cursor:pointer;font-size:12.5px;line-height:1.4;padding:2px 5px;border-radius:3px;white-space:nowrap;transition:background-color .15s ease,color .15s ease}
+.link:hover{background:#eef5fe;color:#1558b0;text-decoration:none}
 .link.danger{color:#e64545}
-.pub-badge{display:inline-block;padding:1px 6px;border-radius:8px;font-size:11px;background:#f4f4f5;color:#909399}
+.link.danger:hover{background:#fef0f0;color:#c53030}
+.pub-badge{display:inline-block;flex-shrink:0;padding:1px 6px;border-radius:8px;font-size:11px;line-height:1.5;white-space:nowrap;background:#f4f4f5;color:#909399}
 .pub-published{background:#f0f9eb;color:#4caf50}
 .pub-failed{background:#fef0f0;color:#e64545}
 .pub-processing{background:#ecf5ff;color:#1a73e8}
 .pub-published_with_errors{background:#fdf6ec;color:#e6a23c}
+.attr-badge{display:inline-block;flex-shrink:0;padding:2px 8px;border-radius:8px;font-size:11px;line-height:1.5;white-space:nowrap;background:#f4f4f5;color:#909399;cursor:help}
+.attr-complete{background:#f0f9eb;color:#4caf50}
+.attr-supplement{background:#fdf6ec;color:#e6a23c}
+.attr-action{background:#fef0f0;color:#e64545}
 .empty{text-align:center;padding:55px 20px;color:#909399}
 .footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0 0;flex-shrink:0}
 .footer-left{display:flex;align-items:center;gap:10px}
