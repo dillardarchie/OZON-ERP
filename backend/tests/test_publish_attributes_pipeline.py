@@ -155,13 +155,14 @@ def test_extract_characteristics_merges_structured_and_description():
     assert by_title["Цвет"] == "Рисунок в клетку, 1 шт."
 
 
-def test_split_color_value_extracts_quantity_and_keeps_full_name():
-    full, color, quantity = payload_assembly.split_characteristic_color_value(
+def test_split_color_value_extracts_clean_name_and_quantity():
+    color, quantity = payload_assembly.split_characteristic_color_value(
         "Рисунок в клетку , 1 шт."
     )
-    assert full == "Рисунок в клетку, 1 шт."
     assert color == "Рисунок в клетку"
     assert quantity == 1
+    # 无数量后缀时保持颜色名、quantity 为 None
+    assert payload_assembly.split_characteristic_color_value("черный") == ("черный", None)
 
 
 # ===== 2. 映射 =====
@@ -175,9 +176,13 @@ def test_backfill_maps_characteristics_and_records_diagnostics(api_env, db_sessi
     attrs = {attr["id"]: attr for attr in result["attributes"]}
 
     assert attrs[22576]["dictionary_value_id"] == 971890856
+    assert attrs[22576]["values"] == [{"dictionary_value_id": 971890856}]
     assert attrs[4975]["dictionary_value_ids"] == [61936]
-    assert attrs[10097]["value"] == "Рисунок в клетку, 1 шт."
+    assert attrs[4975]["values"] == [{"dictionary_value_id": 61936}]
+    assert attrs[10097]["value"] == "Рисунок в клетку"
+    assert attrs[10097]["values"] == [{"value": "Рисунок в клетку"}]
     assert attrs[7188]["value"] == "1"
+    assert attrs[7188]["values"] == [{"value": "1"}]
     # 10096 字典 1494 无匹配颜色：不能发送非法值
     assert 10096 not in attrs
     # 8229 类型冲突：保持类目必填 type_id，不被源特征 92811 覆盖
@@ -213,8 +218,11 @@ def test_valid_color_fills_10096_and_quantity_7188(api_env, db_session):
         attrs[10096].get("dictionary_value_id") == 61574
         or attrs[10096].get("dictionary_value_ids") == [61574]
     )
-    assert attrs[10097]["value"] == "черный, 2 шт."
+    assert attrs[10096]["values"] == [{"dictionary_value_id": 61574}]
+    assert attrs[10097]["value"] == "черный"
+    assert attrs[10097]["values"] == [{"value": "черный"}]
     assert attrs[7188]["value"] == "2"
+    assert attrs[7188]["values"] == [{"value": "2"}]
 
 
 def test_existing_valid_attributes_are_preserved(api_env, db_session):
@@ -235,9 +243,12 @@ def test_existing_valid_attributes_are_preserved(api_env, db_session):
     attrs = {attr["id"]: attr for attr in result["attributes"]}
 
     assert attrs[22576]["dictionary_value_id"] == 971890863
+    assert attrs[22576]["values"] == [{"dictionary_value_id": 971890863}]
     assert attrs[10097]["value"] == "人工颜色"
+    assert attrs[10097]["values"] == [{"value": "人工颜色"}]
     # 未提供的 4975 仍从来源补齐
     assert attrs[4975]["dictionary_value_ids"] == [61936]
+    assert attrs[4975]["values"] == [{"dictionary_value_id": 61936}]
 
 
 # ===== 3. payload 与本地回写 =====
@@ -255,7 +266,7 @@ def test_prepare_publish_includes_mapped_attributes_and_persists(api_env, db_ses
     item_attrs = {attr["id"]: attr["values"] for attr in items[0]["attributes"]}
     assert item_attrs[22576] == [{"dictionary_value_id": 971890856}]
     assert item_attrs[4975] == [{"dictionary_value_id": 61936}]
-    assert item_attrs[10097] == [{"value": "Рисунок в клетку, 1 шт."}]
+    assert item_attrs[10097] == [{"value": "Рисунок в клетку"}]
     assert item_attrs[7188] == [{"value": "1"}]
     assert 10096 not in item_attrs
     assert item_attrs[8229] == [{"dictionary_value_id": TYPE_ID}]
@@ -272,11 +283,19 @@ def test_prepare_publish_includes_mapped_attributes_and_persists(api_env, db_ses
     stored = catalog_service.find_by_id(db_session, PRODUCT_ID)
     stored_attrs = {attr["id"]: attr for attr in stored["attributes"]}
     assert stored_attrs[22576]["dictionary_value_id"] == 971890856
+    assert stored_attrs[22576]["values"] == [{"dictionary_value_id": 971890856}]
     assert stored_attrs[4975]["dictionary_value_ids"] == [61936]
-    assert stored_attrs[10097]["value"] == "Рисунок в клетку, 1 шт."
+    assert stored_attrs[4975]["values"] == [{"dictionary_value_id": 61936}]
+    assert stored_attrs[10097]["value"] == "Рисунок в клетку"
+    assert stored_attrs[10097]["values"] == [{"value": "Рисунок в клетку"}]
     assert stored_attrs[7188]["value"] == "1"
+    assert stored_attrs[7188]["values"] == [{"value": "1"}]
     assert 10096 not in stored_attrs
     assert stored_attrs[8229]["dictionary_value_id"] == TYPE_ID
+    assert stored_attrs[8229]["values"] == [{"dictionary_value_id": TYPE_ID}]
+    assert stored_attrs[4389]["values"] == [{"dictionary_value_id": 90296}]
+    assert stored_attrs[4191]["values"] == [{"value": REAL_DESCRIPTION}]
+    assert stored_attrs[9048]["values"] == [{"value": "AI-2739478196"}]
     assert all(not key.startswith("_") for attr in stored["attributes"] for key in attr)
     assert len(stored["characteristics"]) == 6
     raw_row = db_session.get(Product, PRODUCT_ID)
@@ -314,9 +333,12 @@ def test_build_ozon_product_items_maps_characteristics_when_called_directly(api_
     attrs = {attr["id"]: attr["values"] for attr in items[0]["attributes"]}
     assert attrs[22576] == [{"dictionary_value_id": 971890856}]
     assert attrs[4975] == [{"dictionary_value_id": 61936}]
-    assert attrs[10097] == [{"value": "Рисунок в клетку, 1 шт."}]
+    assert attrs[10097] == [{"value": "Рисунок в клетку"}]
     assert attrs[7188] == [{"value": "1"}]
     assert 10096 not in attrs
+
+    diagnostics = payload_assembly.validate_ozon_product_items(product, items, schema=schema)
+    assert diagnostics["valid"], diagnostics.get("errors")
 
 
 def test_enricher_characteristics_are_persisted_and_mapped(api_env, db_session, monkeypatch):
@@ -349,7 +371,7 @@ def test_enricher_characteristics_are_persisted_and_mapped(api_env, db_session, 
     attrs = {attr["id"]: attr["values"] for attr in items[0]["attributes"]}
     assert attrs[22576] == [{"dictionary_value_id": 971890856}]
     assert attrs[4975] == [{"dictionary_value_id": 61936}]
-    assert attrs[10097] == [{"value": "Рисунок в клетку, 1 шт."}]
+    assert attrs[10097] == [{"value": "Рисунок в клетку"}]
     assert attrs[7188] == [{"value": "1"}]
     assert diagnostics["valid"], diagnostics.get("errors")
 
@@ -428,3 +450,109 @@ def test_backfill_dry_run_does_not_update_db(api_env, db_session):
     after = catalog_service.find_by_id(db_session, PRODUCT_ID)
     assert after["attributes"] == before["attributes"]
     assert after.get("characteristics") == before.get("characteristics")
+
+
+# ===== 5. values 数组补齐与旧数据修复 =====
+
+
+def test_normalize_attributes_for_storage_adds_values_without_repacking():
+    attrs = payload_assembly.normalize_attributes_for_storage([
+        {"id": 10097, "name": "颜色名称", "value": "Рисунок в клетку"},
+        {"id": 7188, "name": "Количество элементов, шт", "value": 1},
+        {"id": 10096, "name": "Цвет товара", "dictionary_value_id": 61574},
+        {"id": 4975, "name": "Материал", "dictionary_value_ids": [61936, 61937]},
+        {
+            "id": 22576, "name": "抗压玩具类型", "dictionary_value_id": 971890856,
+            "values": [{"dictionary_value_id": 971890856}],
+        },
+        {
+            "id": 4976, "name": "多值文本", "value": "a, b",
+            "values": [{"value": "a"}, {"value": "b"}],
+        },
+        {"id": 9999, "name": "无值属性"},
+        {"id": 85, "name": "品牌", "dictionary_value_id": 126745801, "_prefilled": True},
+    ])
+    by_id = {attr["id"]: attr for attr in attrs}
+
+    assert by_id[10097]["values"] == [{"value": "Рисунок в клетку"}]
+    assert by_id[7188]["values"] == [{"value": "1"}]
+    assert by_id[10096]["values"] == [{"dictionary_value_id": 61574}]
+    assert by_id[4975]["values"] == [
+        {"dictionary_value_id": 61936}, {"dictionary_value_id": 61937}
+    ]
+    assert by_id[22576]["values"] == [{"dictionary_value_id": 971890856}]
+    assert by_id[4976]["values"] == [{"value": "a"}, {"value": "b"}]
+    assert "values" not in by_id[9999]
+    assert by_id[85]["values"] == [{"dictionary_value_id": 126745801}]
+    assert "_prefilled" not in by_id[85]
+
+
+def test_backfill_repairs_legacy_color_name_and_values_idempotently(api_env, db_session):
+    _seed_category(db_session)
+    legacy_attributes = [
+        {"id": 10097, "name": "颜色名称", "value": "Рисунок в клетку, 1 шт."},
+        {"id": 7188, "name": "Количество элементов, шт", "value": "1"},
+        {"id": 22576, "name": "抗压玩具类型", "dictionary_value_id": 971890856},
+        {"id": 4975, "name": "材料", "dictionary_value_ids": [61936]},
+        {"id": 8229, "name": "类型", "dictionary_value_id": TYPE_ID},
+        {"id": 85, "name": "品牌", "dictionary_value_id": 126745801},
+        {"id": 4389, "name": "原产国", "dictionary_value_id": 90296},
+        {"id": 9048, "name": "型号名称", "value": "AI-2739478196"},
+        {"id": 4191, "name": "简介", "value": REAL_DESCRIPTION},
+    ]
+    _create_product(db_session, attributes=legacy_attributes)
+
+    first = backfill_attributes.backfill_product_attributes(db_session, PRODUCT_ID)
+    assert first["updated"] is True
+    attrs = {attr["id"]: attr for attr in first["attributes"]}
+
+    assert attrs[10097]["value"] == "Рисунок в клетку"
+    assert attrs[10097]["values"] == [{"value": "Рисунок в клетку"}]
+    assert attrs[7188]["value"] == "1"
+    assert attrs[7188]["values"] == [{"value": "1"}]
+    assert attrs[22576]["dictionary_value_id"] == 971890856
+    assert attrs[22576]["values"] == [{"dictionary_value_id": 971890856}]
+    assert attrs[4975]["dictionary_value_ids"] == [61936]
+    assert attrs[4975]["values"] == [{"dictionary_value_id": 61936}]
+    assert attrs[8229]["dictionary_value_id"] == TYPE_ID
+    assert attrs[8229]["values"] == [{"dictionary_value_id": TYPE_ID}]
+    assert attrs[85]["dictionary_value_id"] == 126745801
+    assert attrs[4389]["dictionary_value_id"] == 90296
+    assert attrs[9048]["value"] == "AI-2739478196"
+    assert attrs[9048]["values"] == [{"value": "AI-2739478196"}]
+    assert attrs[4191]["value"] == REAL_DESCRIPTION
+    assert 10096 not in attrs
+
+    stored = catalog_service.find_by_id(db_session, PRODUCT_ID)
+    stored_attrs = {attr["id"]: attr for attr in stored["attributes"]}
+    assert stored_attrs[10097]["value"] == "Рисунок в клетку"
+    assert stored_attrs[10097]["values"] == [{"value": "Рисунок в клетку"}]
+    assert stored_attrs[7188]["values"] == [{"value": "1"}]
+    assert stored_attrs[22576]["values"] == [{"dictionary_value_id": 971890856}]
+    assert 10096 not in stored_attrs
+
+    second = backfill_attributes.backfill_product_attributes(db_session, PRODUCT_ID)
+    assert second["updated"] is False
+    assert second["attributes"] == first["attributes"]
+
+    dry = backfill_attributes.backfill_product_attributes(db_session, PRODUCT_ID, dry_run=True)
+    assert dry["updated"] is False
+    assert dry["attributes"] == first["attributes"]
+
+
+def test_legacy_10097_repair_moves_quantity_to_7188_when_missing():
+    product = {
+        "attributes": [
+            {"id": 10097, "name": "颜色名称", "value": "Рисунок в клетку , 1 шт."},
+        ]
+    }
+    payload_assembly.repair_legacy_color_name_attributes(product)
+    attrs = {attr["id"]: attr for attr in product["attributes"]}
+    assert attrs[10097]["value"] == "Рисунок в клетку"
+    assert attrs[10097]["values"] == [{"value": "Рисунок в клетку"}]
+    assert attrs[7188]["value"] == "1"
+
+    # 幂等：再次执行不改变内容
+    snapshot = [dict(attr) for attr in product["attributes"]]
+    payload_assembly.repair_legacy_color_name_attributes(product)
+    assert product["attributes"] == snapshot

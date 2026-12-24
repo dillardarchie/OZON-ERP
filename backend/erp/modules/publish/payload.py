@@ -581,14 +581,18 @@ def extract_characteristics(product):
 
 
 def split_characteristic_color_value(raw_value):
-    """拆出颜色名称（保留 "1 шт." 信息）、用于字典匹配的纯颜色名和数量。"""
+    """拆出干净颜色名（去掉数量后缀）与数量。
+
+    例如 ``"Рисунок в клетку , 1 шт."`` → ``("Рисунок в клетку", 1)``。
+    颜色名会清理逗号前后空格与残留的结尾逗号，数量单独交给 7188。
+    """
     full = _normalize_characteristic_text(raw_value)
     if not full:
-        return '', '', None
+        return '', None
     match = _CHARACTERISTIC_QUANTITY_RE.search(full)
     quantity = int(match.group(1)) if match else None
     color_text = _normalize_characteristic_text(_CHARACTERISTIC_QUANTITY_RE.sub(' ', full))
-    return full, color_text, quantity
+    return color_text, quantity
 
 
 def _attr_has_usable_value(attr):
@@ -609,6 +613,79 @@ def _attr_has_usable_value(attr):
         if str(entry.get('value') or '').strip():
             return True
     return False
+
+
+def _is_color_name_attribute(attr):
+    """是否为 10097 颜色名称属性（按 id 或双语名称识别）。"""
+    if not isinstance(attr, dict):
+        return False
+    attr_id = attr.get('id') if attr.get('id') is not None else attr.get('attrId')
+    if str(attr_id or '').strip() == '10097':
+        return True
+    name = str(attr.get('name') or '').lower()
+    return any(keyword.lower() in name for keyword in COLOR_NAME_KEYWORDS)
+
+
+def repair_legacy_color_name_attributes(product):
+    """清理历史 10097 颜色名称里残留的数量后缀（如 ", 1 шт."），数量归 7188。
+
+    复用 split_characteristic_color_value；幂等，不覆盖已有有效属性值。
+    """
+    attrs = product.get('attributes') if isinstance(product, dict) else None
+    if not isinstance(attrs, list):
+        return product
+    quantities = []
+    for attr in attrs:
+        if not _is_color_name_attribute(attr):
+            continue
+        raw_value = attr.get('value')
+        if raw_value in (None, ''):
+            values = attr.get('values')
+            if isinstance(values, list):
+                for entry in values:
+                    if isinstance(entry, dict) and str(entry.get('value') or '').strip():
+                        raw_value = entry.get('value')
+                        break
+        if raw_value in (None, ''):
+            continue
+        color_name, quantity = split_characteristic_color_value(raw_value)
+        if not color_name:
+            continue
+        if quantity is not None:
+            quantities.append(quantity)
+        if str(attr.get('value') or '') != color_name:
+            attr['value'] = color_name
+            attr['values'] = [{'value': color_name}]
+        else:
+            values = attr.get('values')
+            if isinstance(values, list):
+                for entry in values:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_value = entry.get('value')
+                    if entry_value in (None, ''):
+                        continue
+                    entry_color, _ = split_characteristic_color_value(entry_value)
+                    if entry_color:
+                        entry['value'] = entry_color
+    if quantities:
+        qty_attr = next(
+            (
+                a for a in attrs
+                if isinstance(a, dict)
+                and str(a.get('id') or a.get('attrId') or '') == '7188'
+            ),
+            None,
+        )
+        if qty_attr is None:
+            attrs.append({
+                'id': 7188,
+                'name': 'Количество элементов, шт',
+                'value': str(quantities[0]),
+            })
+        elif not _attr_has_usable_value(qty_attr):
+            qty_attr['value'] = str(quantities[0])
+    return product
 
 
 def _add_attribute_diagnostic(diagnostics, code, message, **extra):
@@ -694,12 +771,12 @@ def build_characteristic_attribute_candidates(characteristics, product, schema=N
             continue
 
         if key in _CHARACTERISTIC_COLOR_TITLES:
-            full_color, color_text, quantity = split_characteristic_color_value(value)
-            if full_color:
-                # 10097 颜色名称为自由文本，保留前台颜色原文（含 "1 шт." 信息）
+            color_text, quantity = split_characteristic_color_value(value)
+            if color_text:
+                # 10097 颜色名称为自由文本，只填干净颜色名（不含数量后缀）
                 candidates.append({
                     'id': 10097, 'name': 'Название цвета',
-                    'value': full_color, '_sourceTitle': title,
+                    'value': color_text, '_sourceTitle': title,
                 })
             if color_text:
                 # 10096 商品颜色是字典属性：交给 match_attributes_by_name 校验，
@@ -779,6 +856,7 @@ def _merge_characteristic_attribute_candidates(product, candidates):
 
 def prepare_characteristics_attributes(product, schema=None, diagnostics=None):
     """在属性匹配前提取特征并合并为属性候选，修复 characteristics 晚于匹配的顺序缺陷。"""
+    repair_legacy_color_name_attributes(product)
     characteristics = extract_characteristics(product)
     if characteristics:
         product['characteristics'] = characteristics
@@ -836,8 +914,42 @@ def finalize_characteristic_attributes(product, added_candidates, diagnostics=No
     return product
 
 
-def normalize_attributes_for_storage(attributes):
-    """撤销临时字段（_prefilled/_sourceTitle 等），得到可持久化的归一化属性。"""
+def _ensure_attribute_values_array(attr):
+    """为缺少非空 values 的属性补齐 values 数组（标量 value / 字典 id）。
+
+    - 已有非空 values：保持原样，不重复包装、不破坏；
+    - 字典属性补 ``[{"dictionary_value_id": ...}]``；
+    - 自由文本/整数等标量 value 补 ``[{"value": str(value)}]``；
+    - 无可用值不补空数组。
+    """
+    existing = attr.get('values')
+    if isinstance(existing, list) and existing:
+        return attr
+    values = []
+    dict_ids = attr.get('dictionary_value_ids')
+    if isinstance(dict_ids, list):
+        for vid in dict_ids:
+            if vid not in (None, '', 0, '0'):
+                values.append({'dictionary_value_id': vid})
+    if not values:
+        dict_id = attr.get('dictionary_value_id')
+        if dict_id not in (None, '', 0, '0'):
+            values.append({'dictionary_value_id': dict_id})
+    if not values:
+        raw_value = attr.get('value')
+        if raw_value is not None and str(raw_value).strip():
+            values.append({'value': str(raw_value)})
+    if values:
+        attr['values'] = values
+    return attr
+
+
+def normalize_attributes_for_storage(attributes, *, ensure_values=True):
+    """撤销临时字段（_prefilled/_sourceTitle 等），得到可持久化的归一化属性。
+
+    ensure_values=True 时为有值但缺 values 的属性补齐 values 数组，保证编辑页回显与
+    上架 payload 结构一致；回填比对原始快照时可传 False 以检测旧数据缺失 values。
+    """
     result = []
     if not isinstance(attributes, list):
         return result
@@ -858,6 +970,8 @@ def normalize_attributes_for_storage(attributes):
                 clean[key] = copy.deepcopy(value)
         if not clean.get('value') and clean.get('sourceValue'):
             clean['value'] = clean['sourceValue']
+        if ensure_values:
+            _ensure_attribute_values_array(clean)
         result.append(clean)
     return result
 
@@ -941,6 +1055,7 @@ def persist_product_attributes(session, product, items=None):
         _merge_built_item_attributes_into_product(product, items)
     _append_missing_publish_baseline_attributes(product)
     stored_attributes = normalize_attributes_for_storage(product.get('attributes'))
+    product['attributes'] = stored_attributes
     characteristics = normalize_characteristics(product.get('characteristics'))
     updates = {'attributes': stored_attributes}
     if characteristics:

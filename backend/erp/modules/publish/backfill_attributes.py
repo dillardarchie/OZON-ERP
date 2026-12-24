@@ -46,7 +46,10 @@ def backfill_product_attributes(session, product_id, *, dry_run=False):
     if not product:
         raise ValueError(f'商品不存在: {product_id}')
 
-    original_attributes = payload_assembly.normalize_attributes_for_storage(product.get('attributes'))
+    # 原始快照不补齐 values，确保旧数据缺 values / 颜色名带数量后缀时能检测到变更并落库修复
+    original_attributes = payload_assembly.normalize_attributes_for_storage(
+        product.get('attributes'), ensure_values=False
+    )
     original_characteristics = payload_assembly.normalize_characteristics(product.get('characteristics'))
     diagnostics = []
     schema = payload_assembly.CategorySchema(session)
