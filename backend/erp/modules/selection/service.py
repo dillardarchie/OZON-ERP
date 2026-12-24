@@ -5,9 +5,10 @@ import json
 import secrets
 from datetime import datetime, timezone
 from decimal import Decimal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, false, func, or_, select, text
+from sqlalchemy import and_, delete, false, func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...core import crypto
@@ -181,17 +182,40 @@ def create_connector(session: Session, *, name: str, note: str = ""):
     return {**connector_dict(row, with_token=True), "token": token}
 
 
-def update_connector(session: Session, connector_id: str, *, name=None, note=None, enabled=None):
+def update_connector(session: Session, connector_id: str, *, name=None, note=None, enabled=None,
+                     new_connector_id=None):
     row = session.get(SelectionConnector, str(connector_id))
     if row is None:
         return None
-    if name is not None:
-        row.name = str(name)[:64]
-    if note is not None:
-        row.note = str(note)[:255]
-    if enabled is not None:
-        row.enabled = 1 if enabled else 0
-    session.commit()
+    old_connector_id = row.connector_id
+    target_connector_id = None
+    if new_connector_id is not None:
+        try:
+            target_connector_id = str(UUID(str(new_connector_id)))
+        except (ValueError, AttributeError, TypeError):
+            raise ValueError("连接器 ID 必须是有效的 UUID") from None
+    try:
+        if target_connector_id is not None and target_connector_id != old_connector_id:
+            if session.get(SelectionConnector, target_connector_id) is not None:
+                raise ValueError("连接器 ID 已存在")
+            # 与连接器主键同事务迁移历史采集记录；失败整体回滚，令牌与统计字段保持不变。
+            session.execute(update(SelectionObservation)
+                            .where(SelectionObservation.connector_id == old_connector_id)
+                            .values(connector_id=target_connector_id))
+            row.connector_id = target_connector_id
+        if name is not None:
+            row.name = str(name)[:64]
+        if note is not None:
+            row.note = str(note)[:255]
+        if enabled is not None:
+            row.enabled = 1 if enabled else 0
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise ValueError("连接器 ID 已存在") from None
+    except Exception:
+        session.rollback()
+        raise
     return connector_dict(row, with_token=True)
 
 

@@ -78,9 +78,15 @@ def create_connector(body: ConnectorCreate, session: Session = Depends(get_sessi
     return service.create_connector(session, name=body.name, note=body.note)
 
 
-@router.put("/connectors/{connector_id}", summary="更新采集器名称/备注/启停")
+@router.put("/connectors/{connector_id}", summary="更新采集器名称/备注/启停/连接器 ID")
 def update_connector(connector_id: str, body: ConnectorUpdate, session: Session = Depends(get_session)):
-    result = service.update_connector(session, connector_id, name=body.name, note=body.note, enabled=body.enabled)
+    try:
+        result = service.update_connector(session, connector_id, name=body.name, note=body.note,
+                                          enabled=body.enabled, new_connector_id=body.connector_id)
+    except ValueError as exc:
+        message = str(exc)
+        status_code = 409 if message == "连接器 ID 已存在" else 422
+        raise HTTPException(status_code, message) from exc
     if result is None:
         raise HTTPException(404, "采集器不存在")
     return result

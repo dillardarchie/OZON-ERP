@@ -522,9 +522,14 @@ const connectorList = ref<{ connector_id: string; name: string; note: string; to
 const newConnector = reactive({ name: '', note: '' })
 const issuedToken = ref<{ name: string; token: string } | null>(null)
 const creatingConnector = ref(false)
+const editingConnectorId = ref<string | null>(null)
+const editConnector = reactive({ name: '', note: '', connector_id: '' })
+const savingConnector = ref(false)
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 async function openConnectors() {
   connectorDialog.value = true
   issuedToken.value = null
+  editingConnectorId.value = null
   await loadConnectors()
 }
 async function loadConnectors() {
@@ -542,18 +547,35 @@ async function createConnector() {
     await loadConnectors(); await loadOptions()
   } catch (e) { toast((e as Error).message, 'error') } finally { creatingConnector.value = false }
 }
+function startEditConnector(item: typeof connectorList.value[number]) {
+  editingConnectorId.value = item.connector_id
+  editConnector.name = item.name || ''
+  editConnector.note = item.note || ''
+  editConnector.connector_id = item.connector_id
+}
+function cancelEditConnector() { editingConnectorId.value = null }
+async function saveConnector(originalId: string) {
+  const name = editConnector.name.trim()
+  const note = editConnector.note.trim()
+  const connectorId = editConnector.connector_id.trim().toLowerCase()
+  if (!name) { toast('名称不能为空', 'error'); return }
+  if (name.length > 64) { toast('名称不能超过 64 个字符', 'error'); return }
+  if (note.length > 255) { toast('备注不能超过 255 个字符', 'error'); return }
+  if (!UUID_RE.test(connectorId)) { toast('连接器 ID 必须是有效的完整 UUID', 'error'); return }
+  savingConnector.value = true
+  try {
+    await http.put(`/api/selection/connectors/${encodeURIComponent(originalId)}`, { name, note, connector_id: connectorId })
+    toast('保存成功', 'success')
+    editingConnectorId.value = null
+    await loadConnectors(); await loadOptions()
+  } catch (e) { toast((e as Error).message, 'error') } finally { savingConnector.value = false }
+}
 async function rotateConnector(connectorId: string) {
   try {
     const response = await http.post<{ name: string; token: string }>(`/api/selection/connectors/${connectorId}/rotate`)
     issuedToken.value = { name: response.data.name, token: response.data.token }
     await loadConnectors()
   } catch (e) { toast((e as Error).message, 'error') }
-}
-async function renameConnector(connectorId: string, name: string) {
-  const value = name.trim()
-  if (!value) { toast('名称不能为空', 'error'); await loadConnectors(); return }
-  try { await http.put(`/api/selection/connectors/${connectorId}`, { name: value }); await loadConnectors(); await loadOptions() }
-  catch (e) { toast((e as Error).message, 'error'); await loadConnectors() }
 }
 async function toggleConnector(connectorId: string, enabled: boolean) {
   try { await http.put(`/api/selection/connectors/${connectorId}`, { enabled: !enabled }); await loadConnectors() }
@@ -833,25 +855,48 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
             <button class="button primary" :disabled="creatingConnector" @click="createConnector">新增并生成令牌</button>
           </div>
           <div class="connector-list">
-            <div class="connector-head"><span>名称</span><span>connector_id</span><span>令牌</span><span>事件</span><span>最近活动</span><span>状态</span><span>操作</span></div>
-            <div v-for="item in connectorList" :key="item.connector_id" class="connector-row">
-              <div class="cell-name">
-                <input :value="item.name" maxlength="64" placeholder="未命名" @change="renameConnector(item.connector_id, ($event.target as HTMLInputElement).value)" />
+            <div class="connector-head"><span>名称 / 备注</span><span>connector_id</span><span>令牌</span><span>事件</span><span>最近活动</span><span>状态</span><span>操作</span></div>
+            <template v-for="item in connectorList" :key="item.connector_id">
+              <div class="connector-row">
+                <div class="cell-name">
+                  <div class="connector-name">{{ item.name || '未命名' }}</div>
+                  <div class="connector-note" :title="item.note">{{ item.note || '无备注' }}</div>
+                </div>
+                <div class="cell-id"><code class="mini">{{ item.connector_id }}</code></div>
+                <div class="cell-token">
+                  <code class="mini token">{{ item.token || '（旧令牌，请重置）' }}</code>
+                  <button v-if="item.token" class="link" type="button" title="复制令牌" @click="copyText(item.token)">复制</button>
+                </div>
+                <div class="cell-num">{{ item.eventCount }}</div>
+                <div class="cell-time">{{ item.lastSeenAt ? item.lastSeenAt.slice(0, 19).replace('T', ' ') : '—' }}</div>
+                <div class="cell-state"><span :class="['tag', item.enabled ? 'safety' : '']">{{ item.enabled ? '启用' : '停用' }}</span></div>
+                <div class="cell-ops">
+                  <button class="button" type="button" @click="startEditConnector(item)">编辑</button>
+                  <button class="button" type="button" @click="rotateConnector(item.connector_id)">重置令牌</button>
+                  <button class="button" type="button" @click="toggleConnector(item.connector_id, item.enabled)">{{ item.enabled ? '停用' : '启用' }}</button>
+                  <button class="button" type="button" @click="deleteConnector(item.connector_id)">删除</button>
+                </div>
               </div>
-              <div class="cell-id"><code class="mini">{{ item.connector_id }}</code></div>
-              <div class="cell-token">
-                <code class="mini token">{{ item.token || '（旧令牌，请重置）' }}</code>
-                <button v-if="item.token" class="link" type="button" title="复制令牌" @click="copyText(item.token)">复制</button>
+              <div v-if="editingConnectorId === item.connector_id" class="connector-edit">
+                <div class="edit-grid">
+                  <label>名称（必填，≤64）
+                    <input v-model="editConnector.name" maxlength="64" placeholder="如 1号机" />
+                  </label>
+                  <label>备注（可选，≤255）
+                    <input v-model="editConnector.note" maxlength="255" placeholder="如 操作人" />
+                  </label>
+                  <label class="span-2">连接器 ID（完整 UUID，必填）
+                    <input v-model="editConnector.connector_id" maxlength="36" spellcheck="false" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+                  </label>
+                </div>
+                <p class="edit-hint">改 ID 后采集器端也要同步改，否则会认证失败；历史记录会保留。</p>
+                <p class="edit-hint">令牌不变，如需更换请用「重置令牌」。</p>
+                <div class="edit-actions">
+                  <button class="button" type="button" :disabled="savingConnector" @click="cancelEditConnector">取消</button>
+                  <button class="button primary" type="button" :disabled="savingConnector" @click="saveConnector(item.connector_id)">保存</button>
+                </div>
               </div>
-              <div class="cell-num">{{ item.eventCount }}</div>
-              <div class="cell-time">{{ item.lastSeenAt ? item.lastSeenAt.slice(0, 19).replace('T', ' ') : '—' }}</div>
-              <div class="cell-state"><span :class="['tag', item.enabled ? 'safety' : '']">{{ item.enabled ? '启用' : '停用' }}</span></div>
-              <div class="cell-ops">
-                <button class="button" type="button" @click="rotateConnector(item.connector_id)">重置令牌</button>
-                <button class="button" type="button" @click="toggleConnector(item.connector_id, item.enabled)">{{ item.enabled ? '停用' : '启用' }}</button>
-                <button class="button" type="button" @click="deleteConnector(item.connector_id)">删除</button>
-              </div>
-            </div>
+            </template>
             <div v-if="!connectorList.length" class="empty">还没有采集器，先在上方新增一台并生成令牌。</div>
           </div>
         </section>
@@ -1157,7 +1202,7 @@ input:focus,select:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px 
 .dialog .row-2{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:12px}
 .dialog .row-2 label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#8492a6}
 /* 采集器管理：定宽网格，逐列对齐 */
-.connector-dialog{width:min(1080px,96vw)}
+.connector-dialog{width:min(1180px,96vw)}
 .connector-dialog .hint{margin-bottom:14px}
 .add-row{display:grid;grid-template-columns:1fr 1.4fr auto;gap:10px;margin-bottom:14px}
 .add-row input{border:1px solid #dcdfe6;border-radius:4px;padding:8px 10px;font-size:13px;color:#1f2d3d;background:white}
@@ -1166,10 +1211,13 @@ input:focus,select:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px 
 .token-row{display:flex;align-items:center;gap:8px}
 .token-row code{flex:1;word-break:break-all;background:white;border:1px solid #dcdfe6;border-radius:4px;padding:6px 8px;font-size:12px}
 .connector-list{border:1px solid #ebeef5;border-radius:6px;overflow-x:auto}
-.connector-head,.connector-row{display:grid;grid-template-columns:110px 235px 330px 44px 125px 52px 172px;align-items:center;gap:10px;padding:9px 12px;min-width:1120px}
+.connector-head,.connector-row{display:grid;grid-template-columns:minmax(120px,1fr) 220px minmax(220px,1.1fr) 40px 116px 48px 210px;align-items:center;gap:10px;padding:9px 12px;min-width:1080px}
 .connector-head{background:#f5f7fa;font-size:12px;color:#8492a6;font-weight:600;white-space:nowrap}
 .connector-row{border-top:1px solid #ebeef5;font-size:12px;color:#1f2d3d}
 .connector-row:nth-child(odd){background:#fafbfc}
+.cell-name{min-width:0}
+.connector-name{font-size:13px;font-weight:600;color:#1f2d3d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.connector-note{margin-top:2px;font-size:11px;color:#8492a6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .connector-row input{border:1px solid transparent;background:transparent;border-radius:4px;padding:5px 6px;font-size:12px;color:#1f2d3d;width:100%}
 .connector-row input:hover{border-color:#e4e7ed;background:white}
 .connector-row input:focus{border-color:#1a73e8;background:white;outline:none}
@@ -1177,11 +1225,20 @@ input:focus,select:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px 
 .cell-token .token{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:#f5f7fa;border-radius:3px;padding:4px 6px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;letter-spacing:-0.2px}
 .cell-token .link{flex:none;white-space:nowrap}
 .cell-id .mini,.cell-token .mini{font-size:11px;color:#5a6a7d}
+.cell-id code{word-break:break-all}
 .cell-num{text-align:center}
 .cell-time{color:#8492a6;white-space:nowrap}
 .cell-state{text-align:center}
 .cell-ops{display:flex;gap:6px;flex-wrap:nowrap;justify-content:flex-end}
 .cell-ops .button{padding:4px 8px;font-size:12px;white-space:nowrap}
+.connector-edit{border-top:1px dashed #dcdfe6;background:#f7faff;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:1080px}
+.connector-edit .edit-grid{display:grid;grid-template-columns:1fr 1.5fr;gap:10px 14px}
+.connector-edit label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#5a6a7d}
+.connector-edit input{border:1px solid #dcdfe6;border-radius:4px;padding:7px 9px;font-size:13px;color:#1f2d3d;background:white;width:100%}
+.connector-edit .span-2{grid-column:1/-1}
+.connector-edit input:focus{border-color:#1a73e8;outline:none}
+.connector-edit .edit-hint{margin:0;font-size:12px;color:#8492a6;line-height:1.6}
+.connector-edit .edit-actions{display:flex;justify-content:flex-end;gap:8px}
 .link{border:none;background:none;color:#1a73e8;cursor:pointer;font-size:12px;padding:0}
 .link:hover{text-decoration:underline}
 .dialog code{background:#f5f7fa;border-radius:3px;padding:1px 4px}

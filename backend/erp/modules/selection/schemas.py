@@ -124,6 +124,7 @@ class ConnectorUpdate(StrictModel):
     name: str | None = Field(default=None, max_length=64)
     note: str | None = Field(default=None, max_length=255)
     enabled: bool | None = None
+    connector_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class StorePublishTarget(StrictModel):
