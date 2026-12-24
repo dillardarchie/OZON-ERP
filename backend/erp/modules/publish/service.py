@@ -317,14 +317,17 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
                 product['characteristics'] = enr['characteristics']
             if enr.get('categoryPath') and not product.get('categoryPath'):
                 product['categoryPath'] = enr['categoryPath']
-            # 同步写回数据库，让采集箱也留存完整的全量商品详情
+            # 同步写回数据库，让采集箱也留存完整的全量商品详情与结构化 characteristics
             if product.get('id'):
-                catalog_service.update_product(session, product['id'], {
+                updates = {
                     'images': product.get('images', []),
                     'description': product.get('description', ''),
                     'detailImages': product.get('images', [])[1:],
                     'categoryPath': product.get('categoryPath', ''),
-                })
+                }
+                if product.get('characteristics'):
+                    updates['characteristics'] = product.get('characteristics')
+                catalog_service.update_product(session, product['id'], updates)
         except Exception as enr_err:  # noqa: BLE001 - 补全异常降级不阻断
             print(f'[发布] 买家前台补全异常（安全降级使用已有底稿）: {enr_err}')
 
@@ -346,6 +349,18 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     if not img_ok:
         raise ValueError('图片预处理失败: ' + '; '.join(img_errors[:5]))
 
+    # 结构化的 characteristics（enricher 持久化或简介中可解析的特征）必须在匹配前
+    # 转成无 id/已知 id 的属性候选，修复原先在匹配之后才追加导致被丢弃的顺序缺陷。
+    attribute_diagnostics = []
+    characteristic_added = []
+    try:
+        prepared = payload_assembly.prepare_characteristics_attributes(product, schema, attribute_diagnostics)
+        characteristic_added = prepared.get('added') or []
+        if prepared.get('characteristics'):
+            print(f'[发布] 提取特征 {len(prepared["characteristics"])} 条参与属性映射')
+    except Exception as char_err:  # noqa: BLE001 - 特征映射失败不阻断发布
+        print(f'[发布] 特征提取/映射失败（非致命）: {char_err}')
+
     try:
         match_result = payload_assembly.match_attributes_by_name(product, schema)
         if match_result.get('total_no_id', 0) > 0:
@@ -362,15 +377,31 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     except Exception as prefill_err:  # noqa: BLE001
         print(f'[发布] 属性预填失败（非致命）: {prefill_err}')
 
+    try:
+        payload_assembly.finalize_characteristic_attributes(product, characteristic_added, attribute_diagnostics)
+    except Exception as finalize_err:  # noqa: BLE001
+        print(f'[发布] 特征属性收尾失败（非致命）: {finalize_err}')
+    product['_characteristicsPrepared'] = True
+
     items = payload_assembly.build_ozon_product_items(
         product, store_id=store_id, publish_mode=publish_mode, schema=schema
     )
+    # 回写最终归一化属性与 characteristics，修复“上架后编辑页为空”
+    try:
+        payload_assembly.persist_product_attributes(session, product, items=items)
+    except Exception as persist_err:  # noqa: BLE001 - 回写失败不阻断 Ozon 提交
+        print(f'[发布] 属性回写失败（非致命）: {persist_err}')
     normalized_mode = payload_assembly._normalize_publish_mode(publish_mode)
     valid_sku_count = len(payload_assembly._valid_skus(product))
     if normalized_mode == 'split' and valid_sku_count and len(items) != valid_sku_count:
         raise ValueError(f'SKU组装数量不一致: ERP={valid_sku_count}, Ozon items={len(items)}')
 
     diagnostics = payload_assembly.validate_ozon_product_items(product, items, schema)
+    if attribute_diagnostics:
+        diagnostics['attributeDiagnostics'] = attribute_diagnostics
+        diagnostics['warnings'] = list(diagnostics.get('warnings') or []) + [
+            item.get('message') for item in attribute_diagnostics if item.get('message')
+        ]
     diagnostics['summary'] = {
         'itemCount': len(items),
         'erpSkuCount': valid_sku_count,
