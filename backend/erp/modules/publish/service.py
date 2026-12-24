@@ -543,19 +543,57 @@ def _is_stock_error_part(part):
     return any(text == msg or text.startswith(msg) for msg in _STOCK_STATUS_MESSAGES)
 
 
+def _remove_error_block(error, message):
+    text = str(error or '')
+    block = str(message or '').strip()
+    if not text or not block:
+        return text
+    index = text.rfind(block)
+    if index < 0:
+        return text
+    before = text[:index]
+    after = text[index + len(block):]
+    if before.endswith('；'):
+        before = before[:-1]
+    if after.startswith('；'):
+        after = after[1:]
+    return before + after
+
+
 def _strip_stock_error_parts(task):
+    """整段移除上次写入的库存错误，兼容历史无标记的组合错误文本。"""
+    progress = dict(task.progress or {})
+    previous = progress.pop('stock_error_message', None)
+    task.progress = progress
     if not task.error:
         return
-    parts = [p for p in str(task.error).split('；') if p and not _is_stock_error_part(p)]
-    task.error = '；'.join(parts) if parts else None
+    error = str(task.error)
+    if previous:
+        error = _remove_error_block(error, previous)
+    parts = []
+    skipping_legacy = False
+    for part in error.split('；'):
+        if not skipping_legacy and _is_stock_error_part(part):
+            # 历史版本无 stock_error_message：库存错误位于尾部，从首个库存片段起整段丢弃。
+            skipping_legacy = True
+            continue
+        if not skipping_legacy:
+            parts.append(part)
+    text = '；'.join(p for p in parts if p.strip())
+    task.error = text or None
 
 
 def _set_stock_error(task, message):
-    """先清理旧库存错误片段，再写入当前库存错误，避免重复叠加。"""
+    """先整段移除旧库存错误，再记录并写入当前库存错误，避免重复叠加。"""
     _strip_stock_error_parts(task)
+    progress = dict(task.progress or {})
     if not message:
+        task.progress = progress
         return
-    task.error = (task.error + '；' if task.error else '') + message
+    msg = str(message)
+    task.error = (task.error + '；' if task.error else '') + msg
+    progress['stock_error_message'] = msg
+    task.progress = progress
 
 
 def _mark_stock_waiting(task, message):
@@ -664,6 +702,62 @@ def _get_row_product_info(row, cid, key, cache):
     return None
 
 
+def _prefetch_product_infos(rows, cid, key, cache):
+    """多 SKU 时按任务批量预取 product_info，避免逐条请求形成 N+1。"""
+    pid_keys = []
+    offer_keys = []
+    for row in rows:
+        pid = row.get('product_id')
+        if pid:
+            try:
+                pid_int = int(pid)
+            except (TypeError, ValueError):
+                continue
+            if pid_int not in cache and pid_int not in pid_keys:
+                pid_keys.append(pid_int)
+        else:
+            offer = row.get('offer_id')
+            if offer:
+                offer_key = ('offer', str(offer))
+                if offer_key not in cache and str(offer) not in offer_keys:
+                    offer_keys.append(str(offer))
+
+    if len(pid_keys) + len(offer_keys) < 2:
+        return
+
+    if pid_keys:
+        try:
+            items = ozon_client.get_product_info_list(
+                pid_keys, client_id=cid, api_key=key, max_ids=max(100, len(pid_keys)),
+            )
+        except Exception:  # noqa: BLE001 - 批量失败时回退逐条探测
+            items = None
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get('id') or item.get('product_id') or item.get('productId')
+            try:
+                pid_int = int(pid)
+            except (TypeError, ValueError):
+                continue
+            if pid_int in pid_keys:
+                cache[pid_int] = item
+    if offer_keys:
+        try:
+            items = ozon_client.get_product_info_list(
+                [], client_id=cid, api_key=key, offer_ids=offer_keys,
+                max_ids=max(100, len(offer_keys)),
+            )
+        except Exception:  # noqa: BLE001
+            items = None
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            offer = item.get('offer_id') or item.get('offerId')
+            if offer and str(offer) in offer_keys:
+                cache[('offer', str(offer))] = item
+
+
 def _error_text_entries(errors):
     texts = []
     for error in errors or []:
@@ -754,21 +848,23 @@ def _apply_stock_if_configured(session, task, items, cid, key, product_infos=Non
     attempts = int(progress.get('stock_sync_attempts') or 0) + 1
     progress['stock_sync_attempts'] = attempts
     done_keys = {str(k) for k in (progress.get('stock_done_keys') or [])}
-    pending_rows = [row for row in rows if _row_stock_key(row) not in done_keys]
-    if not pending_rows:
-        progress['stock_sync_attempts'] = 0
-        progress.pop('stock_done_keys', None)
-        progress.pop('stock_terminal', None)
-        progress.pop('stock_last_error', None)
-        task.progress = progress
-        task.stock_status = 'done'
-        _strip_stock_error_parts(task)
-        return
+    rejected_keys = {str(k) for k in (progress.get('stock_rejected_keys') or [])}
+    rejected_messages = {
+        str(k): str(v) for k, v in (progress.get('stock_rejected_messages') or {}).items() if v
+    }
+    rejected_keys.update(rejected_messages)
+    all_keys = {_row_stock_key(row) for row in rows}
+    pending_rows = [
+        row for row in rows
+        if _row_stock_key(row) not in done_keys and _row_stock_key(row) not in rejected_keys
+    ]
 
     cache = product_infos if product_infos is not None else {}
+    if pending_rows:
+        _prefetch_product_infos(pending_rows, cid, key, cache)
     ready_rows = []
     waiting_msgs = []
-    rejected_msgs = []
+    permanent_msgs = []
     has_unknown = False
     for row in pending_rows:
         info = _get_row_product_info(row, cid, key, cache)
@@ -778,11 +874,12 @@ def _apply_stock_if_configured(session, task, items, cid, key, product_infos=Non
         elif state == 'waiting':
             waiting_msgs.append(msg or STOCK_WAIT_MESSAGE)
         elif state == 'failed':
-            rejected_msgs.append(msg or STOCK_REJECTED_MESSAGE)
+            row_key = _row_stock_key(row)
+            rejected_keys.add(row_key)
+            rejected_messages[row_key] = msg or STOCK_REJECTED_MESSAGE
         else:
             has_unknown = True
 
-    permanent_msgs = []
     if ready_rows:
         try:
             result = ozon_client.update_stocks(ready_rows, client_id=cid, api_key=key)
@@ -819,14 +916,30 @@ def _apply_stock_if_configured(session, task, items, cid, key, product_infos=Non
         progress['stock_done_keys'] = sorted(done_keys)
     else:
         progress.pop('stock_done_keys', None)
+    active_rejected = rejected_keys & all_keys if all_keys else rejected_keys
+    if active_rejected:
+        progress['stock_rejected_keys'] = sorted(active_rejected)
+        progress['stock_rejected_messages'] = {
+            key: rejected_messages.get(key) or STOCK_REJECTED_MESSAGE
+            for key in sorted(active_rejected)
+        }
+    else:
+        progress.pop('stock_rejected_keys', None)
+        progress.pop('stock_rejected_messages', None)
+    rejected_msgs = [
+        rejected_messages.get(key) or STOCK_REJECTED_MESSAGE
+        for key in sorted(active_rejected)
+    ]
 
     if rejected_msgs or permanent_msgs:
         parts = list(dict.fromkeys([*rejected_msgs, *permanent_msgs]))
         message = f"库存设置失败: {'；'.join(parts)}"
-        terminal = bool(rejected_msgs)
+        all_terminal = bool(all_keys) and all(
+            key in done_keys or key in rejected_keys for key in all_keys
+        )
+        terminal = all_terminal or attempts >= STOCK_SYNC_MAX_ATTEMPTS
         if attempts >= STOCK_SYNC_MAX_ATTEMPTS:
             message = f'{message}；{STOCK_MAX_ATTEMPTS_MESSAGE}'
-            terminal = True
         task.stock_status = 'failed'
         if terminal:
             progress['stock_terminal'] = True
@@ -863,6 +976,8 @@ def _apply_stock_if_configured(session, task, items, cid, key, product_infos=Non
 
     progress['stock_sync_attempts'] = 0
     progress.pop('stock_done_keys', None)
+    progress.pop('stock_rejected_keys', None)
+    progress.pop('stock_rejected_messages', None)
     progress.pop('stock_terminal', None)
     progress.pop('stock_last_error', None)
     task.progress = progress
@@ -891,7 +1006,8 @@ def _refresh_published_task_stock(session, task, cid, key):
         ]
         if ozon_ids:
             task.ozon_product_ids = ozon_ids
-    _apply_stock_if_configured(session, task, items, cid, key)
+    if task.stock is not None and task.stock_status != 'done':
+        _apply_stock_if_configured(session, task, items, cid, key)
     progress = dict(task.progress or {})
     progress['step'] = 'polled'
     if items:
@@ -919,8 +1035,6 @@ def refresh_task(session, task_id):
             session.flush()
         raise ValueError('目标店铺未配置有效 Ozon API 凭证')
     if published_at_entry:
-        if task.stock is None or task.stock_status == 'done':
-            return task_dict(task)
         try:
             _refresh_published_task_stock(session, task, cid, key)
         except ozon_client.OzonAPIError as exc:
@@ -954,14 +1068,37 @@ def refresh_task(session, task_id):
                     item_errors.append(str(text))
 
         # 若已分配 Ozon Product ID，进一步探测 Ozon 官方审核状态（机审/人工审核结果）
+        # 多 SKU 时先按任务批量预取，避免每个 SKU 逐条请求形成 N+1。
         p_info = None
         product_infos = {}
         if ozon_ids:
-            first_pid = int(ozon_ids[0]) if str(ozon_ids[0]).isdigit() else None
-            if first_pid:
+            probe_rows = []
+            for entry in items:
+                p_pid = entry.get('product_id') or entry.get('productId')
+                p_offer = entry.get('offer_id') or entry.get('offerId')
+                if not p_pid and not p_offer:
+                    continue
                 try:
-                    p_info = ozon_client.get_product_info(product_id=first_pid, client_id=cid, api_key=key)
+                    pid_int = int(p_pid) if p_pid else None
+                except (TypeError, ValueError):
+                    pid_int = None
+                probe_rows.append({'product_id': pid_int, 'offer_id': str(p_offer or '')})
+            if not probe_rows:
+                for pid in ozon_ids:
+                    if str(pid).isdigit():
+                        probe_rows.append({'product_id': int(pid), 'offer_id': ''})
+            _prefetch_product_infos(probe_rows, cid, key, product_infos)
+            first_pid = next((int(x) for x in ozon_ids if str(x).isdigit()), None)
+            if first_pid:
+                if first_pid in product_infos:
+                    p_info = product_infos[first_pid]
+                else:
+                    try:
+                        p_info = ozon_client.get_product_info(product_id=first_pid, client_id=cid, api_key=key)
+                    except Exception:
+                        p_info = None
                     product_infos[first_pid] = p_info
+                if isinstance(p_info, dict):
                     p_statuses = p_info.get('statuses') or {}
                     mod_status = str(p_statuses.get('moderate_status') or p_statuses.get('status_failed') or '').lower()
                     if mod_status in ('declined', 'failed', 'rejected'):
@@ -974,8 +1111,6 @@ def refresh_task(session, task_id):
                         desc = p_texts.get('description') or p_texts.get('message') or p_err.get('code') or ''
                         if desc and desc not in item_errors:
                             item_errors.append(str(desc))
-                except Exception:
-                    product_infos[first_pid] = None
 
         translated_errors = translate_error_items(item_errors)
         if translated_errors:
@@ -1082,7 +1217,10 @@ def refresh_processing_tasks(session, limit=100):
     已发布任务的库存轮询按 STOCK_SYNC_INTERVAL_SECONDS 间隔进行，
     并受 STOCK_SYNC_MAX_ATTEMPTS 尝试上限与终态标记约束，避免高频或永久轮询。
     """
+    limit = max(1, int(limit or 0))
     cutoff = _clock(session) - timedelta(seconds=STOCK_SYNC_INTERVAL_SECONDS)
+    terminal_expr = func.coalesce(PublishTask.progress['stock_terminal'].as_boolean(), False)
+    attempts_expr = func.coalesce(PublishTask.progress['stock_sync_attempts'].as_integer(), 0)
     published_stock_cond = and_(
         PublishTask.status.in_(('published', 'published_with_errors')),
         PublishTask.stock.is_not(None),
@@ -1091,6 +1229,8 @@ def refresh_processing_tasks(session, limit=100):
             PublishTask.stock_status.is_(None),
         ),
         PublishTask.updated_at <= cutoff,
+        or_(PublishTask.progress.is_(None), terminal_expr.is_not(True)),
+        attempts_expr < STOCK_SYNC_MAX_ATTEMPTS,
     )
     rows = session.scalars(
         select(PublishTask)
@@ -1099,6 +1239,7 @@ def refresh_processing_tasks(session, limit=100):
             or_(PublishTask.status == 'processing', published_stock_cond),
         )
         .order_by(PublishTask.updated_at.asc())
+        .limit(limit)
     ).all()
     tasks = []
     for row in rows:
