@@ -23,6 +23,7 @@ from typing import Any
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
 from ...shared.platform_sku import ensure_platform_sku_codes
+from ..catalog import tags as catalog_tags
 from ..category import service as category_service
 from ..store import service as store_service
 
@@ -1154,16 +1155,28 @@ def _merge_built_item_attributes_into_product(product, items):
 
 
 def persist_product_attributes(session, product, items=None):
-    """把匹配/预填/组装后的最终属性与 characteristics 写回 products 表。"""
+    """把匹配/预填/组装后的最终属性与 characteristics 写回 products 表。
+
+    标签按唯一真源同步：有 hashtags/tags 时重写 attributes[23171]（去掉重复/过期项）；
+    无业务标签时仅保留单个历史 23171 供旧商品发布回退。
+    """
     if not isinstance(product, dict) or not product.get('id'):
         return None
     if items:
         _merge_built_item_attributes_into_product(product, items)
     _append_missing_publish_baseline_attributes(product)
+    canonical_tags = catalog_tags.canonical_tags(product)
+    if canonical_tags:
+        catalog_tags.sync_product_tags(product, canonical_tags)
+    else:
+        catalog_tags.dedupe_tag_attributes(product)
     stored_attributes = normalize_attributes_for_storage(product.get('attributes'))
     product['attributes'] = stored_attributes
     characteristics = normalize_characteristics(product.get('characteristics'))
     updates = {'attributes': stored_attributes}
+    if canonical_tags:
+        updates['hashtags'] = list(canonical_tags)
+        updates['tags'] = list(canonical_tags)
     if characteristics:
         updates['characteristics'] = characteristics
     from ..catalog import service as catalog_service
@@ -2163,26 +2176,8 @@ def _inject_merge_code_to_model_attr(attrs, merge_code):
 
 
 def _format_ozon_hashtags(tags):
-    if not tags:
-        return ""
-    if isinstance(tags, (list, tuple, set)):
-        items = list(tags)
-    elif isinstance(tags, str):
-        items = tags.replace('\n', ' ').replace('，', ',').split(',') if ',' in tags else tags.split()
-    else:
-        items = [str(tags)]
-
-    formatted = []
-    for item in items:
-        raw = str(item or '').strip()
-        if not raw:
-            continue
-        for token in raw.split():
-            clean = token.strip().lstrip('#').replace(' ', '_').replace('-', '_').strip('_')
-            if clean:
-                formatted.append('#' + clean)
-
-    return ' '.join(list(dict.fromkeys(formatted))[:30])
+    """兼容入口：实际实现已统一迁到 ``catalog.tags.format_ozon_hashtags``。"""
+    return catalog_tags.format_ozon_hashtags(tags)
 
 
 def _inject_product_video_attributes(attrs, product, schema=None):
@@ -2570,20 +2565,46 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         existing_attr_ids.add(4191)
 
     # 4. 属性 23171: 标签 / hashtags
-    # Ozon 规范：每个标签必须以 # 开头，内部不能有空格（下划线连接），标签间以空格分隔
-    for attr in product_attrs:
-        if isinstance(attr, dict) and attr.get('id') == 23171:
-            raw_v = attr.get('value') or (attr.get('values') and attr['values'][0].get('value')) or ''
-            formatted = _format_ozon_hashtags(raw_v)
-            attr['value'] = formatted
-            attr['values'] = [{'value': formatted}]
+    # 统一优先级：有业务字段 hashtags/tags（及兼容 tagList/labels）时以其为准；
+    # 仅当两者都为空时才回退已有 attributes[23171]（旧商品仍能发布）。
+    # 无论走哪条来源，都移除旧 23171 后只写入一个规范项，避免重复/过期标签覆盖新值。
+    tag_first_index = next(
+        (i for i, attr in enumerate(product_attrs) if catalog_tags.is_tag_attribute(attr)),
+        None,
+    )
+    existing_tag_attrs = [attr for attr in product_attrs if catalog_tags.is_tag_attribute(attr)]
+    product_attrs = [attr for attr in product_attrs if not catalog_tags.is_tag_attribute(attr)]
+    existing_attr_ids.discard(23171)
 
-    tags_val = product.get('hashtags') or product.get('tags') or product.get('tagList')
-    if tags_val and 23171 not in existing_attr_ids:
-        tag_text = _format_ozon_hashtags(tags_val)
+    tag_text = ''
+    for field in ('hashtags', 'tags', 'tagList', 'labels'):
+        tag_text = _format_ozon_hashtags(product.get(field))
         if tag_text:
-            product_attrs.append({'id': 23171, 'name': 'Хештеги', 'value': tag_text, 'values': [{'value': tag_text}]})
-            existing_attr_ids.add(23171)
+            break
+    if not tag_text and existing_tag_attrs:
+        # 旧商品仅存 23171：取第一个有效标签属性解析后再统一格式化，
+        # 兼容 value 字符串与 values 列表，避免重复属性拼出脏值。
+        for attr in existing_tag_attrs:
+            raw_value = attr.get('value')
+            if not raw_value and isinstance(attr.get('values'), list):
+                raw_value = [
+                    v.get('value') for v in attr['values']
+                    if isinstance(v, dict) and v.get('value')
+                ]
+            if not raw_value:
+                continue
+            parsed_tags = catalog_tags.parse_ozon_hashtags(raw_value)
+            tag_text = _format_ozon_hashtags(parsed_tags)
+            if tag_text:
+                break
+
+    if tag_text:
+        tag_attr = {'id': 23171, 'name': 'Хештеги', 'value': tag_text, 'values': [{'value': tag_text}]}
+        if tag_first_index is None:
+            product_attrs.append(tag_attr)
+        else:
+            product_attrs.insert(min(tag_first_index, len(product_attrs)), tag_attr)
+        existing_attr_ids.add(23171)
 
     # 5. 属性 9048: 型号名（纯西里尔/拉丁字符）
     if 9048 not in existing_attr_ids:
