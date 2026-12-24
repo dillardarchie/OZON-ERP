@@ -29,7 +29,7 @@ from ..catalog import service as catalog_service  # noqa: E402
 from ..catalog.models import Product  # noqa: E402
 
 
-def backfill_product_attributes(session, product_id, *, dry_run=False):
+def backfill_product_attributes(session, product_id, *, dry_run=False, quiet=False):
     """回填单个商品的本地属性与 characteristics（幂等，不覆盖已有有效值）。
 
     返回预览/执行结果：
@@ -39,7 +39,7 @@ def backfill_product_attributes(session, product_id, *, dry_run=False):
       "updated": bool,
       "attributes": [...],          # 归一化后的最终属性（含 id/value/values/dictionary_value_id）
       "characteristics": [...],     # 归一化后的 {title, value} 列表
-      "diagnostics": [...],         # 类型冲突/107?...
+      "diagnostics": [...],         # 类型冲突/未映射/字典未匹配等
     }
     """
     product = catalog_service.find_by_id(session, product_id)
@@ -54,33 +54,15 @@ def backfill_product_attributes(session, product_id, *, dry_run=False):
     diagnostics = []
     schema = payload_assembly.CategorySchema(session)
 
-    prepared = payload_assembly.prepare_characteristics_attributes(product, schema, diagnostics)
-    characteristic_added = prepared.get('added') or []
-
-    if product.get('descriptionCategoryId') and product.get('typeId'):
-        try:
-            payload_assembly.match_attributes_by_name(product, schema)
-        except Exception as exc:  # noqa: BLE001 - 单商品匹配失败不阻断预览输出
-            diagnostics.append({
-                'code': 'match_failed', 'severity': 'warning',
-                'message': f'属性名称匹配失败: {exc}',
-            })
-        try:
-            payload_assembly.prefill_required_attributes(product, schema)
-            payload_assembly.match_attributes_by_name(product, schema)
-        except Exception as exc:  # noqa: BLE001
-            diagnostics.append({
-                'code': 'prefill_failed', 'severity': 'warning',
-                'message': f'必填属性预填失败: {exc}',
-            })
+    if quiet:
+        with payload_assembly.suppress_mapping_logs():
+            payload_assembly.map_product_attributes(
+                product, schema, diagnostics, strip_placeholders=True
+            )
     else:
-        diagnostics.append({
-            'code': 'missing_category_ids', 'severity': 'warning',
-            'message': '商品缺少 descriptionCategoryId/typeId，跳过类目属性匹配',
-        })
-
-    payload_assembly.finalize_characteristic_attributes(product, characteristic_added, diagnostics)
-    payload_assembly._append_missing_publish_baseline_attributes(product)
+        payload_assembly.map_product_attributes(
+            product, schema, diagnostics, strip_placeholders=True
+        )
 
     final_attributes = payload_assembly.normalize_attributes_for_storage(product.get('attributes'))
     final_characteristics = payload_assembly.normalize_characteristics(product.get('characteristics'))
@@ -108,14 +90,14 @@ def backfill_product_attributes(session, product_id, *, dry_run=False):
     }
 
 
-def backfill_all(session, *, dry_run=False, limit=None):
+def backfill_all(session, *, dry_run=False, limit=None, quiet=False):
     stmt = select(Product.id).order_by(Product.created_at.asc())
     if limit:
         stmt = stmt.limit(int(limit))
     results = []
     for product_id in session.scalars(stmt).all():
         try:
-            results.append(backfill_product_attributes(session, product_id, dry_run=dry_run))
+            results.append(backfill_product_attributes(session, product_id, dry_run=dry_run, quiet=quiet))
         except Exception as exc:  # noqa: BLE001 - 单商品异常不影响其余
             results.append({'productId': product_id, 'error': str(exc)})
     return results

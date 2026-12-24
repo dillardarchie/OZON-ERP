@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "documentation": "docs/attribute-status-rules.md",
+  "description": "采集箱「属性状态」判定标准：已补全(complete) / 待补充(supplement) / 需处理(action)。评估为只读派生：修改本文件并刷新列表/详情即生效，不写数据库、不调用 Ozon 外网。",
+  "statuses": {
+    "complete": {
+      "label": "已补全",
+      "description": "必填项齐全，且标准属性槽位均已填入采集箱 attributes，可直接发布"
+    },
+    "supplement": {
+      "label": "待补充",
+      "description": "必填项齐全、可直接发布，但全量信息/标准要求的属性尚未填入 attributes（或存在未映射特征）"
+    },
+    "action": {
+      "label": "需处理",
+      "description": "采集不完整或不能直接发布（类目未匹配、缺标题/图片/详情、缺类目必填或发布校验不通过），需手动处理或重新采集"
+    }
+  },
+  "evaluation": {
+    "priority": ["action", "supplement", "complete"],
+    "mapping": {
+      "stripCharacteristicPlaceholders": true,
+      "resolveLargeDictionaries": true
+    },
+    "slotTargetInSchemaOnly": false
+  },
+  "reasonTemplates": {
+    "slotMissing": "{targets} 未填入",
+    "slotMissingWithSource": "{targets} 未填入（来源特征：{sources}）",
+    "targetFormat": "{label} {id}",
+    "sourcesSeparator": "、",
+    "targetsSeparator": "、"
+  },
+  "blockers": [
+    {
+      "key": "category",
+      "type": "category",
+      "label": "类目匹配",
+      "enabled": true,
+      "categoryIdFields": ["descriptionCategoryId", "typeId"],
+      "categoryMatchField": "categoryMatch",
+      "categoryMatchedField": "matched",
+      "missingCategoryIdsReason": "未匹配类目：缺少类目 ID（descriptionCategoryId/typeId）",
+      "categoryMatchFalseReason": "未匹配类目：自动类目匹配未通过"
+    },
+    {
+      "key": "title",
+      "type": "required_text",
+      "label": "标题",
+      "enabled": true,
+      "fields": ["title"],
+      "reason": "缺少商品标题"
+    },
+    {
+      "key": "images",
+      "type": "min_list_items",
+      "label": "商品图片",
+      "enabled": true,
+      "field": "images",
+      "minCount": 1,
+      "reason": "缺少商品图片"
+    },
+    {
+      "key": "detail",
+      "type": "any_non_empty",
+      "label": "商品详情",
+      "enabled": true,
+      "fields": ["description", "richContent", "tags", "hashtags", "characteristics"],
+      "reason": "缺少商品详情（描述/富内容/标签/特征均为空）"
+    },
+    {
+      "key": "required_attributes",
+      "type": "required_attributes",
+      "label": "类目必填属性",
+      "enabled": true,
+      "reasonPrefix": "类目必填属性缺失：",
+      "itemFormat": "{label} ({id})",
+      "separator": "、",
+      "ignoreAttributeIds": []
+    },
+    {
+      "key": "publish_validation",
+      "type": "publish_validation",
+      "label": "发布校验",
+      "enabled": true,
+      "reasonPrefix": "发布校验未通过：",
+      "errorSeparator": "；",
+      "ignoreErrorPatterns": ["缺少 name", "缺少商品图片", "缺少必填属性"]
+    }
+  ],
+  "standard_slots": [
+    {
+      "key": "material",
+      "label": "材质",
+      "enabled": true,
+      "description": "来源特征包含材料（Материал 等）时，必须将材质映射到 Ozon 属性 4975（字典属性）。",
+      "trigger": {
+        "type": "characteristic_aliases",
+        "aliases": ["Материал", "Материалы", "材料", "材质"]
+      },
+      "targets": [
+        {"id": 4975, "label": "材质", "required": true, "dictionary": true}
+      ]
+    },
+    {
+      "key": "color",
+      "label": "颜色",
+      "enabled": true,
+      "description": "来源特征包含颜色（Цвет 等）时，必须填入 10097 颜色名称（自由文本，自动拆掉数量后缀）；10096 商品颜色是字典属性，匹配到合法字典值时一并填入，字典无匹配可留空。",
+      "trigger": {
+        "type": "characteristic_aliases",
+        "aliases": ["Цвет", "Цвет товара", "颜色", "商品颜色"]
+      },
+      "targets": [
+        {"id": 10097, "label": "颜色名称", "required": true},
+        {"id": 10096, "label": "商品颜色", "required": false, "dictionary": true}
+      ]
+    },
+    {
+      "key": "quantity",
+      "label": "数量/件数",
+      "enabled": true,
+      "description": "来源特征包含元件数量，或颜色特征值自带数量后缀（如 'Рисунок в клетку, 1 шт.'）时，必须填入 7188 元件数量。",
+      "trigger": {
+        "type": "any_of",
+        "conditions": [
+          {
+            "type": "characteristic_aliases",
+            "aliases": ["Количество элементов, шт", "Количество элементов", "元件数量，个", "元件数量", "元件数量, 个"]
+          },
+          {
+            "type": "characteristic_quantity_suffix",
+            "aliases": ["Цвет", "Цвет товара", "颜色", "商品颜色"]
+          }
+        ]
+      },
+      "targets": [
+        {"id": 7188, "label": "元件数量", "required": true}
+      ]
+    },
+    {
+      "key": "antistress_type",
+      "label": "抗压玩具类型",
+      "enabled": true,
+      "description": "来源特征包含抗压玩具类型（Вид антистресс-игрушки）时，必须映射到 Ozon 属性 22576（字典属性）。",
+      "trigger": {
+        "type": "characteristic_aliases",
+        "aliases": ["Вид антистресс-игрушки", "抗压玩具类型"]
+      },
+      "targets": [
+        {"id": 22576, "label": "抗压玩具类型", "required": true, "dictionary": true}
+      ]
+    }
+  ],
+  "diagnostics": {
+    "gapCodes": ["characteristic_unmapped", "dictionary_value_unmatched"],
+    "ignore": [
+      {"code": "dictionary_value_unmatched", "attributeId": 10096, "reason": "商品颜色字典无匹配可留空（颜色名称 10097 已满足颜色标准）"},
+      {"code": "type_conflict", "reason": "类型特征与类目 type_id 冲突时跳过 8229 覆盖，不算缺属性"},
+      {"code": "type_lookup_failed", "reason": "8229 类型字典校验失败已跳过，不算缺属性"},
+      {"code": "material_value_truncated", "reason": "材料值超过 3 项已截断保留，不算缺属性"}
+    ],
+    "ignoreOptionalTargetDiagnostics": true,
+    "skipGapWhenLocalDictionaryMissing": true,
+    "reasonTemplates": {
+      "characteristic_unmapped": "特征「{title}」未匹配到类目属性",
+      "dictionary_value_unmatched": "特征「{title}: {value}」未匹配到属性 {attributeId} 的合法字典值"
+    },
+    "storedUnmappedAttributes": {
+      "enabled": true,
+      "reasonTemplate": "属性「{title}: {value}」未映射到类目属性（id 为空）",
+      "skipTitles": ["Артикул", "Артикул товара", "货号", "SKU", "Страна-изготовитель", "Страна изготовитель", "Страна производства", "原产国", "产地", "生产国"]
+    }
+  }
+}

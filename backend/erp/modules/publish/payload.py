@@ -16,6 +16,8 @@ from __future__ import annotations
 import copy
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from ...shared import ozon_client
@@ -23,6 +25,25 @@ from ...shared.ozon_client import OzonAPIError
 from ...shared.platform_sku import ensure_platform_sku_codes
 from ..category import service as category_service
 from ..store import service as store_service
+
+# 属性映射/组装过程日志默认打印到 stdout；采集箱只读评估等高频只读场景可临时静默
+# （ContextVar 仅在当前线程/上下文生效，不影响并发请求或正常发布日志）。
+_QUIET_LOGS: ContextVar[bool] = ContextVar('publish_payload_quiet', default=False)
+
+
+def _log(message: str) -> None:
+    if not _QUIET_LOGS.get():
+        print(message, flush=True)
+
+
+@contextmanager
+def suppress_mapping_logs():
+    """临时静默属性映射/组装过程日志（只读评估用）。"""
+    token = _QUIET_LOGS.set(True)
+    try:
+        yield
+    finally:
+        _QUIET_LOGS.reset(token)
 
 # ===== 常量表（旧 publish_service.py 118-123 / 391-469 / 1874-1875 / 2208-2209）=====
 
@@ -229,7 +250,7 @@ class CategorySchema:
                 )
                 attrs = [_normalize_category_attr(row) for row in rows]
             except Exception as exc:  # noqa: BLE001 - 本地读取失败时回退实时接口
-                print(f'[类目属性] 本地读取失败，回退 Ozon API: {exc}', flush=True)
+                _log(f'[类目属性] 本地读取失败，回退 Ozon API: {exc}')
                 attrs = []
 
         if not attrs:
@@ -271,7 +292,7 @@ class CategorySchema:
                         for row in rows
                     ]
             except Exception as exc:  # noqa: BLE001
-                print(f'[类目字典] 本地读取失败，回退 Ozon API: {exc}', flush=True)
+                _log(f'[类目字典] 本地读取失败，回退 Ozon API: {exc}')
                 values = []
 
         if not values and not local_only:
@@ -347,7 +368,7 @@ def _normalize_product_category_ids(product):
     type_id = match.get('type_id') or match.get('typeId')
     if desc_id and type_id:
         if product.get('descriptionCategoryId') != desc_id or product.get('typeId') != type_id:
-            print(f'[发布] 使用 categoryMatch 类目: descriptionCategoryId={desc_id}, typeId={type_id}', flush=True)
+            _log(f'[发布] 使用 categoryMatch 类目: descriptionCategoryId={desc_id}, typeId={type_id}')
         product['descriptionCategoryId'] = desc_id
         product['typeId'] = type_id
     return product
@@ -694,7 +715,7 @@ def _add_attribute_diagnostic(diagnostics, code, message, **extra):
     entry = {'code': code, 'severity': 'warning', 'message': message}
     entry.update(extra)
     diagnostics.append(entry)
-    print(f'[属性特征] {message}', flush=True)
+    _log(f'[属性特征] {message}')
 
 
 def build_characteristic_attribute_candidates(characteristics, product, schema=None, diagnostics=None):
@@ -854,6 +875,37 @@ def _merge_characteristic_attribute_candidates(product, candidates):
     return added
 
 
+def strip_characteristic_placeholder_attributes(product):
+    """移除由 characteristics 占位生成的无 id 属性（id/attrId 为空且名称命中特征标题）。
+
+    智选资产转入时会把 characteristics 预置成 id=None 占位属性；映射前清掉这些占位，
+    由同一套特征映射规则重新生成带类目 id 的属性，避免残留重复/误匹配的脏属性。
+    只在存在同名特征时移除，手工添加的无 id 属性不受影响。
+    """
+    attrs = product.get('attributes') if isinstance(product, dict) else None
+    if not isinstance(attrs, list):
+        return product
+    characteristics = extract_characteristics(product)
+    titles = {
+        _normalize_characteristic_title(item.get('title'))
+        for item in characteristics
+        if item.get('title')
+    }
+    if not titles:
+        return product
+    product['attributes'] = [
+        attr for attr in attrs
+        if not (
+            isinstance(attr, dict)
+            and not attr.get('id')
+            and not attr.get('attrId')
+            and not attr.get('attribute_id')
+            and _normalize_characteristic_title(attr.get('name')) in titles
+        )
+    ]
+    return product
+
+
 def prepare_characteristics_attributes(product, schema=None, diagnostics=None):
     """在属性匹配前提取特征并合并为属性候选，修复 characteristics 晚于匹配的顺序缺陷。"""
     repair_legacy_color_name_attributes(product)
@@ -1008,6 +1060,60 @@ def _append_missing_publish_baseline_attributes(product):
     return product
 
 
+def map_product_attributes(
+    product,
+    schema=None,
+    diagnostics=None,
+    *,
+    resolve_large_dictionaries=True,
+    strip_placeholders=False,
+):
+    """在给定 product 字典上执行与发布链路一致的属性映射步骤（纯内存，不写库）。
+
+    顺序：清理特征占位（可选）→ 修复 10097 颜色名称数量后缀 → 提取特征并生成属性候选
+    → 按名称/字典匹配类目属性 → 必填预填 → 再匹配 → 移除未映射/非法字典候选并记录诊断
+    → 补齐 4191/4389 发布基线属性。
+
+    发布链路、历史回填 CLI 与采集箱属性状态评估共用同一套底层规则函数，本函数把顺序
+    编排集中到一处，避免多处漂移。返回 ``{"characteristics": [...], "added": [...]}``。
+    """
+    schema = _resolve_schema(schema)
+    if diagnostics is None:
+        diagnostics = []
+    if not isinstance(product, dict):
+        return {'characteristics': [], 'added': []}
+    if strip_placeholders:
+        strip_characteristic_placeholder_attributes(product)
+    prepared = prepare_characteristics_attributes(product, schema, diagnostics)
+    characteristic_added = prepared.get('added') or []
+    if product.get('descriptionCategoryId') and product.get('typeId'):
+        try:
+            match_attributes_by_name(product, schema, resolve_large_dictionaries=resolve_large_dictionaries)
+        except Exception as exc:  # noqa: BLE001 - 单商品匹配失败记录诊断，不阻断后续
+            _log(f'[属性映射] 属性名称匹配失败: {exc}')
+            diagnostics.append({
+                'code': 'match_failed', 'severity': 'warning',
+                'message': f'属性名称匹配失败: {exc}',
+            })
+        try:
+            prefill_required_attributes(product, schema)
+            match_attributes_by_name(product, schema, resolve_large_dictionaries=resolve_large_dictionaries)
+        except Exception as exc:  # noqa: BLE001
+            _log(f'[属性映射] 必填属性预填失败: {exc}')
+            diagnostics.append({
+                'code': 'prefill_failed', 'severity': 'warning',
+                'message': f'必填属性预填失败: {exc}',
+            })
+    else:
+        diagnostics.append({
+            'code': 'missing_category_ids', 'severity': 'warning',
+            'message': '商品缺少 descriptionCategoryId/typeId，跳过类目属性匹配',
+        })
+    finalize_characteristic_attributes(product, characteristic_added, diagnostics)
+    _append_missing_publish_baseline_attributes(product)
+    return {'characteristics': prepared.get('characteristics') or [], 'added': characteristic_added}
+
+
 def _merge_built_item_attributes_into_product(product, items):
     """把 payload 中注入的固定属性（4191/4389/85/8229 等）合并回本地属性，保留已有值。"""
     attrs = product.get('attributes')
@@ -1082,13 +1188,13 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
     try:
         all_attrs = _get_bilingual_category_attributes(schema, desc_cat_id, type_id)
     except Exception as e:
-        print(f'[属性匹配] 拉取类目属性失败: {e}')
+        _log(f'[属性匹配] 拉取类目属性失败: {e}')
         return {'matched': 0, 'total_no_id': len(no_id_attrs), 'skipped': len(no_id_attrs)}
 
     if not all_attrs:
         return {'matched': 0, 'total_no_id': len(no_id_attrs), 'skipped': len(no_id_attrs)}
 
-    print(f'[属性匹配] 开始匹配 {len(no_id_attrs)} 个无 id 属性（类目属性列表 {len(all_attrs)} 条）')
+    _log(f'[属性匹配] 开始匹配 {len(no_id_attrs)} 个无 id 属性（类目属性列表 {len(all_attrs)} 条）')
 
     matched_count = 0
     matched_no_id_count = 0
@@ -1118,7 +1224,7 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
                     break
 
         if not matched_attr:
-            print(f'[属性匹配] 未匹配到类目属性: name="{src_name}", value="{str(src_value)[:50]}"')
+            _log(f'[属性匹配] 未匹配到类目属性: name="{src_name}", value="{str(src_value)[:50]}"')
             continue
 
         attr_id = matched_attr.get('id')
@@ -1144,7 +1250,10 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
                         desc_cat_id, type_id, attr_id, local_only=True
                     )
                     matched_values = [_match_dict_value(value, local_values) for value in source_values]
-                    if not any(value and value.get('value_id') for value in matched_values):
+                    if (
+                        not any(value and value.get('value_id') for value in matched_values)
+                        and getattr(schema, 'allow_remote_dictionary', True)
+                    ):
                         matched_values = _match_large_dictionary_values(
                             desc_cat_id, type_id, attr_id, source_values
                         )
@@ -1162,18 +1271,18 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
                         attr['dictionary_value_id'] = matched_ids[0]
                         attr['values'] = [{'dictionary_value_id': matched_ids[0]}]
                     attr.pop('value', None)
-                    print(f'[属性匹配] 匹配成功: "{src_name}" → id={attr_id}, dict_ids={matched_ids}')
+                    _log(f'[属性匹配] 匹配成功: "{src_name}" → id={attr_id}, dict_ids={matched_ids}')
                     matched_count += 1
                     if not had_id:
                         matched_no_id_count += 1
                 else:
                     attr['_invalid_dictionary_value'] = True
-                    print(f'[属性匹配] 属性匹配但字典值未匹配: "{src_name}" → id={attr_id}, value="{str(src_value)[:50]}" (dict_id={attr_dict_id})')
+                    _log(f'[属性匹配] 属性匹配但字典值未匹配: "{src_name}" → id={attr_id}, value="{str(src_value)[:50]}" (dict_id={attr_dict_id})')
             except Exception as e:
-                print(f'[属性匹配] 拉取字典值失败 attr_id={attr_id}: {e}')
+                _log(f'[属性匹配] 拉取字典值失败 attr_id={attr_id}: {e}')
                 matched_count += 1
         else:
-            print(f'[属性匹配] 匹配成功: "{src_name}" → id={attr_id}, value="{str(src_value)[:50]}"')
+            _log(f'[属性匹配] 匹配成功: "{src_name}" → id={attr_id}, value="{str(src_value)[:50]}"')
             matched_count += 1
             if not had_id:
                 matched_no_id_count += 1
@@ -1183,7 +1292,7 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
         if not (isinstance(attr, dict) and attr.pop('_invalid_dictionary_value', False))
     ]
     promote_product_color_to_skus(product, resolve_dictionary=resolve_large_dictionaries, schema=schema)
-    print(f'[属性匹配] 完成: {matched_no_id_count}/{len(no_id_attrs)} 个无ID属性已匹配')
+    _log(f'[属性匹配] 完成: {matched_no_id_count}/{len(no_id_attrs)} 个无ID属性已匹配')
 
     return {
         'matched': matched_no_id_count,
@@ -1643,7 +1752,7 @@ def promote_product_color_to_skus(product, resolve_dictionary=True, schema=None)
             color_values = [by_id.get(str(value_id), '') for value_id in color_ids]
             color_values = [value for value in color_values if value]
         except Exception as error:
-            print(f'[颜色回填] 字典值反查失败: {error}')
+            _log(f'[颜色回填] 字典值反查失败: {error}')
 
     if not color_values:
         return product
@@ -1879,7 +1988,7 @@ def _resolve_sku_attr_defs(sku_attrs, product=None, schema=None):
     try:
         category_attrs = _get_bilingual_category_attributes(schema, desc_cat_id, type_id)
     except Exception as e:
-        print(f'[build_ozon_skus] SKU属性ID匹配失败: {e}', flush=True)
+        _log(f'[build_ozon_skus] SKU属性ID匹配失败: {e}')
         return resolved
 
     for attr in missing_id_attrs:
@@ -2188,9 +2297,9 @@ def _find_color_id(color_name, schema=None, description_category_id=None, type_i
                 return did
 
     except OzonAPIError as e:
-        print(f'[颜色字典] 拉取失败: {e.message}')
+        _log(f'[颜色字典] 拉取失败: {e.message}')
     except Exception as e:
-        print(f'[颜色字典] 查找异常: {e}')
+        _log(f'[颜色字典] 查找异常: {e}')
 
     return None
 
@@ -2360,7 +2469,7 @@ def _get_store_currency(session, store_id=None):
                 return store.currency
         return store_service.get_default_currency(session)
     except Exception as e:
-        print(f'[币种] 查询店铺币种失败: {e}')
+        _log(f'[币种] 查询店铺币种失败: {e}')
         return None
 
 
@@ -2504,7 +2613,7 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
             if _characteristic_is_represented(title_k, product_attrs):
                 continue
             product_attrs.append({'id': None, 'name': title_k, 'value': val_v})
-            print(f'[属性组装] 特征「{title_k}」尚未映射为属性 ID，提交时将被丢弃', flush=True)
+            _log(f'[属性组装] 特征「{title_k}」尚未映射为属性 ID，提交时将被丢弃')
 
     if currency_code is None:
         currency_code = _get_store_currency(schema.session, store_id) or _default_currency()
@@ -2711,7 +2820,7 @@ def build_ozon_product_items(product, store_id=None, publish_mode=None, schema=N
             finalize_characteristic_attributes(product, prepared.get('added'), diagnostics)
             product['_characteristicsPrepared'] = True
         except Exception as exc:  # noqa: BLE001 - 映射失败不阻断组装
-            print(f'[属性组装] characteristics 映射失败（非致命）: {exc}', flush=True)
+            _log(f'[属性组装] characteristics 映射失败（非致命）: {exc}')
     if currency_code is None:
         currency_code = _get_store_currency(schema.session, store_id) or _default_currency()
     normalize_collected_color_skus(product, schema)
@@ -2762,7 +2871,7 @@ def prefill_required_attributes(product, schema=None):
     try:
         all_attrs = _get_bilingual_category_attributes(schema, desc_cat_id, type_id)
     except Exception as e:
-        print(f'[属性预填] 拉取类目属性失败: {e}')
+        _log(f'[属性预填] 拉取类目属性失败: {e}')
         return {'prefilled': 0, 'required_remaining': [], 'all_required': 0, 'error': str(e)}
 
     required_attrs = [a for a in all_attrs if a.get('is_required') or a.get('required')]

@@ -58,9 +58,18 @@ def list_products(
     status: str = "",
     group: str = "",
     keyword: str = "",
+    attributeStatus: str = "",
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    items, total = service.list_products(session, status=status, group=group, keyword=keyword, page=page, page_size=pageSize)
+    items, total = service.list_products(
+        session,
+        status=status,
+        group=group,
+        keyword=keyword,
+        attribute_status=attributeStatus,
+        page=page,
+        page_size=pageSize,
+    )
     return {"list": items, "total": total, "page": page, "pageSize": pageSize}
 
 
@@ -115,7 +124,7 @@ def delete_favorite_early(sku: str, session: Session = Depends(get_session)) -> 
 
 @router.get("/api/products/{product_id}", summary="商品详情")
 def get_product(product_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
-    product = service.find_by_id(session, product_id)
+    product = service.get_product_detail(session, product_id)
     if not product:
         raise HTTPException(status_code=404, detail="商品不存在")
     return product
