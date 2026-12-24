@@ -4,7 +4,12 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from erp.modules.category import sync as category_sync
-from erp.modules.category.models import CategoryAttribute, CategoryMapping, OzonCategory
+from erp.modules.category.models import (
+    AttributeDictionaryValue,
+    CategoryAttribute,
+    CategoryMapping,
+    OzonCategory,
+)
 
 
 def _seed_tree(session: Session) -> None:
@@ -183,6 +188,91 @@ def test_attributes_endpoint_reads_local_library(api_client, db_session, monkeyp
         params={"description_category_id": 17028741, "type_id": 92851, "attribute_id": 4180},
     )
     assert free_text.status_code == 404
+
+
+def test_attributes_endpoint_triggers_missing_dictionary_sync(api_client, db_session, monkeypatch):
+    calls = []
+
+    def fake_submit(sync_key, desc_cat_id, type_id, attr_id, dictionary_id, force=False):
+        calls.append((sync_key, desc_cat_id, type_id, attr_id, dictionary_id, force))
+
+    monkeypatch.setattr(category_sync, "submit_attr_values_sync_job", fake_submit)
+    monkeypatch.setattr(category_sync, "is_attr_values_syncing", lambda _key: False)
+
+    base = {
+        "description_category_id": 17028741,
+        "type_id": 92851,
+        "attr_type": "String",
+    }
+    # 已同步字典（颜色 1960 精确上下文已有值）→ 不应重复提交
+    db_session.add(CategoryAttribute(attribute_id=9089, name="颜色（Цвет）", dictionary_id=1960, **base))
+    db_session.add(
+        AttributeDictionaryValue(
+            dictionary_id=1960,
+            attribute_id=9089,
+            description_category_id=17028741,
+            type_id=92851,
+            value_id=1,
+            value="黑色（Черный）",
+            value_zh="黑色",
+            value_ru="Черный",
+        )
+    )
+    # 缺失字典：材料（多选）、商品颜色（aspect）、品牌（大字典跳过）
+    db_session.add(CategoryAttribute(attribute_id=4975, name="材料（Материал）", dictionary_id=1503, is_collection=1, **base))
+    db_session.add(CategoryAttribute(attribute_id=10096, name="商品颜色（Цвет товара）", dictionary_id=1494, is_aspect=1, **base))
+    db_session.add(CategoryAttribute(attribute_id=85, name="品牌（Бренд）", dictionary_id=28732849, is_required=1, **base))
+    db_session.add(CategoryAttribute(attribute_id=22576, name="抗压玩具类型（Вид）", dictionary_id=124412635, **base))
+    db_session.commit()
+
+    response = api_client.get(
+        "/api/categories/attributes",
+        params={"description_category_id": 17028741, "type_id": 92851},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 5
+    submitted_attrs = {call[3] for call in calls}
+    assert submitted_attrs == {4975, 10096, 22576}
+    assert set(body["dict_syncing"]) == {4975, 10096, 22576}
+    # 已同步的 9089 与大字典品牌 85 不提交
+    assert all(call[4] != 28732849 for call in calls)
+    assert all(call[5] is False for call in calls)
+    assert all(call[0] == f"17028741_92851_{call[3]}" for call in calls)
+
+
+def test_attributes_dictionary_sync_deduplicates_inflight(api_client, db_session, monkeypatch):
+    from erp.core.jobs import jobs
+
+    monkeypatch.setattr(category_sync, "_attr_values_syncing", set())
+    submitted = []
+    monkeypatch.setattr(
+        jobs,
+        "submit",
+        lambda module, title, worker: submitted.append((module, title)) or {"id": "test-job"},
+    )
+    db_session.add(
+        CategoryAttribute(
+            description_category_id=17028741,
+            type_id=92851,
+            attribute_id=4975,
+            name="材料（Материал）",
+            attr_type="String",
+            dictionary_id=1503,
+            is_collection=1,
+        )
+    )
+    db_session.commit()
+
+    params = {"description_category_id": 17028741, "type_id": 92851}
+    first = api_client.get("/api/categories/attributes", params=params)
+    assert first.status_code == 200, first.text
+    assert first.json()["dict_syncing"] == [4975]
+    second = api_client.get("/api/categories/attributes", params=params)
+    assert second.status_code == 200, second.text
+    assert "dict_syncing" not in second.json()
+    assert len(submitted) == 1
+    assert submitted[0][0] == "category"
 
 
 def test_promote_candidates_and_general_info(api_client, db_session):

@@ -174,3 +174,168 @@ def test_attribute_and_dict_sync(api_client, db_session, monkeypatch):
     ).json()
     assert response["syncing"] is False
     assert response["total"] == 2
+
+
+def test_find_dict_values_falls_back_to_shared_l2_values(api_client, db_session):
+    from erp.modules.category.models import AttributeDictionaryValue
+    from erp.modules.category.service import find_dict_values
+
+    def add_value(dictionary_id, attr_id, desc_cat_id, type_id, value_id, value):
+        db_session.add(
+            AttributeDictionaryValue(
+                dictionary_id=dictionary_id,
+                attribute_id=attr_id,
+                description_category_id=desc_cat_id,
+                type_id=type_id,
+                value_id=value_id,
+                value=value,
+                value_zh=value.split("（")[0],
+                value_ru=value.split("（")[-1].rstrip("）"),
+            )
+        )
+
+    # 同 L2（17028741）的其它 type 已有材料字典值（含重复挂载）
+    add_value(1503, 4975, 17028741, 11111, 61936, "金属（Металл）")
+    add_value(1503, 4975, 17028741, 22222, 61936, "金属（Металл）")
+    add_value(1503, 4975, 17028741, 11111, 61939, "金属合金（Металлический сплав）")
+    # 不同 L2 的字典值不应被回退读到
+    add_value(1503, 4975, 99999999, 11111, 77777, "不应命中（Не должно）")
+    # 精确上下文存在的字典优先用精确值
+    add_value(1835, 8378, 17028741, 92851, 82352, "是的（Да）")
+    add_value(1835, 8378, 17028741, 11111, 82353, "不（Нет）")
+    db_session.flush()
+
+    shared = find_dict_values(db_session, 1503, type_id=92851, description_category_id=17028741)
+    assert {v["value_id"] for v in shared} == {61936, 61939}
+    assert all(v["description_category_id"] == 17028741 for v in shared)
+
+    exact_only = find_dict_values(
+        db_session,
+        1503,
+        type_id=92851,
+        description_category_id=17028741,
+        allow_shared_fallback=False,
+    )
+    assert exact_only == []
+
+    exact = find_dict_values(db_session, 1835, type_id=92851, description_category_id=17028741)
+    assert [v["value_id"] for v in exact] == [82352]
+
+
+def test_sync_attribute_values_populates_exact_context_even_with_shared_values(
+    api_client, db_session, monkeypatch
+):
+    from erp.modules.category import sync as category_sync
+    from erp.modules.category.models import AttributeDictionaryValue
+    from erp.modules.category.service import find_dict_values
+
+    # 共享值挂在同 L2 的另一个 type 下
+    db_session.add(
+        AttributeDictionaryValue(
+            dictionary_id=1503,
+            attribute_id=4975,
+            description_category_id=17028741,
+            type_id=11111,
+            value_id=61936,
+            value="金属（Металл）",
+            value_zh="金属",
+            value_ru="Металл",
+        )
+    )
+    db_session.flush()
+
+    api_calls = []
+
+    def fake_values(description_category_id, type_id, attribute_id, language="ZH_HANS", **kw):
+        api_calls.append((description_category_id, type_id, attribute_id, language))
+        return {
+            "result": [
+                {"id": 61936, "value": "金属" if language == "ZH_HANS" else "Металл", "info": "", "picture": ""},
+                {"id": 61939, "value": "金属合金" if language == "ZH_HANS" else "Металлический сплав", "info": "", "picture": ""},
+            ],
+            "has_next": False,
+        }
+
+    monkeypatch.setattr(ozon_client, "get_attribute_values_full", fake_values)
+
+    result = category_sync.sync_single_attribute_values(
+        db_session, 17028741, 92851, 4975, 1503, force=False
+    )
+    assert result["success"] is True
+    assert result["from_cache"] is False
+    assert result["value_count"] == 2
+    assert len(api_calls) == 2
+
+    exact = find_dict_values(
+        db_session,
+        1503,
+        type_id=92851,
+        description_category_id=17028741,
+        allow_shared_fallback=False,
+    )
+    assert {v["value_id"] for v in exact} == {61936, 61939}
+    assert {v["value_zh"] for v in exact} == {"金属", "金属合金"}
+
+    # 再次同步（非 force）命中当前精确上下文缓存
+    again = category_sync.sync_single_attribute_values(
+        db_session, 17028741, 92851, 4975, 1503, force=False
+    )
+    assert again["from_cache"] is True
+    assert len(api_calls) == 2
+
+
+def test_attribute_values_endpoint_returns_shared_fallback_and_syncs_exact(
+    api_client, db_session, monkeypatch
+):
+    from erp.modules.category import sync as category_sync
+    from erp.modules.category.models import AttributeDictionaryValue, CategoryAttribute
+
+    submitted = []
+    monkeypatch.setattr(
+        category_sync,
+        "submit_attr_values_sync_job",
+        lambda sync_key, desc_cat_id, type_id, attr_id, dictionary_id, force=False: submitted.append(
+            (attr_id, dictionary_id, force)
+        ),
+    )
+    db_session.add(
+        CategoryAttribute(
+            description_category_id=17028741,
+            type_id=92851,
+            attribute_id=4975,
+            name="材料（Материал）",
+            attr_type="String",
+            dictionary_id=1503,
+            is_collection=1,
+        )
+    )
+    db_session.add(
+        AttributeDictionaryValue(
+            dictionary_id=1503,
+            attribute_id=4975,
+            description_category_id=17028741,
+            type_id=11111,
+            value_id=61936,
+            value="金属（Металл）",
+            value_zh="金属",
+            value_ru="Металл",
+        )
+    )
+    db_session.commit()
+
+    response = api_client.get(
+        "/api/categories/attribute-values",
+        params={"description_category_id": 17028741, "type_id": 92851, "attribute_id": 4975},
+    ).json()
+    assert response["syncing"] is False
+    assert response["shared_fallback"] is True
+    assert [v["value_id"] for v in response["list"]] == [61936]
+    assert submitted == [(4975, 1503, False)]
+
+    batch = api_client.post(
+        "/api/categories/attribute-values/batch",
+        json={"description_category_id": 17028741, "type_id": 92851, "attribute_ids": [4975]},
+    ).json()
+    assert [v["value_id"] for v in batch["values"]["4975"]] == [61936]
+    assert batch["pending"] == []
+    assert len(submitted) == 2

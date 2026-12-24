@@ -45,6 +45,72 @@ def _sorted_attrs(attrs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
+# 品牌等大字典走在线搜索，不做全量字典同步（Ozon 侧数万项）
+DICT_SYNC_SKIP_ATTR_IDS = {85}
+DICT_SYNC_SKIP_NAME_KEYWORDS = ("品牌", "бренд", "brand")
+
+
+def _should_skip_dict_sync(attr: dict[str, Any]) -> bool:
+    attr_id = attr.get("id") or attr.get("attribute_id")
+    if attr_id in DICT_SYNC_SKIP_ATTR_IDS:
+        return True
+    name = str(attr.get("name") or "").lower()
+    return any(keyword in name for keyword in DICT_SYNC_SKIP_NAME_KEYWORDS)
+
+
+def _trigger_missing_dictionary_sync(
+    session: Session,
+    description_category_id: int,
+    type_id: int,
+    attrs: list[dict[str, Any]],
+) -> list[int]:
+    """为当前类目上下文本地缺失的字典属性提交后台同步（按需，非全库）。
+
+    覆盖多选（材料/原产国）、颜色（aspect）与普通 select；已有精确上下文值的
+    字典跳过，进行中的同步由 submit_attr_values_sync_job 内部去重。
+    """
+    candidates: list[tuple[int, int]] = []
+    seen_attrs: set[int] = set()
+    for attr in attrs:
+        dictionary_id = int(attr.get("dictionary_id") or 0)
+        attr_id = attr.get("id") or attr.get("attribute_id")
+        if dictionary_id <= 0 or not attr_id:
+            continue
+        try:
+            attr_id = int(attr_id)
+        except (TypeError, ValueError):
+            continue
+        if attr_id in seen_attrs or _should_skip_dict_sync(attr):
+            continue
+        seen_attrs.add(attr_id)
+        candidates.append((attr_id, dictionary_id))
+    if not candidates:
+        return []
+
+    cached = service.dictionary_ids_with_values(
+        session,
+        {dictionary_id for _, dictionary_id in candidates},
+        type_id=type_id,
+        description_category_id=description_category_id,
+    )
+    pending: list[int] = []
+    for attr_id, dictionary_id in candidates:
+        if dictionary_id in cached:
+            continue
+        sync_key = f"{description_category_id}_{type_id}_{attr_id}"
+        if category_sync.is_attr_values_syncing(sync_key):
+            continue
+        try:
+            category_sync.submit_attr_values_sync_job(
+                sync_key, description_category_id, type_id, attr_id, dictionary_id, False
+            )
+        except Exception as exc:  # noqa: BLE001 - 同步提交失败不影响属性模板返回
+            print(f"[属性同步] 提交失败 {sync_key}: {exc}")
+            continue
+        pending.append(attr_id)
+    return pending
+
+
 @router.get("", summary="Ozon 双语类目树（本地库优先，空库回退 Ozon API）")
 def get_category_tree(
     refresh: str = "0", session: Session = Depends(get_session)
@@ -149,7 +215,16 @@ def get_attributes(
     if not force:
         attrs = service.get_attributes_with_dict(session, description_category_id, type_id)
         if attrs:
-            return {"list": _sorted_attrs(_filter_common_attrs(attrs)), "total": len(attrs)}
+            pending = _trigger_missing_dictionary_sync(
+                session, description_category_id, type_id, attrs
+            )
+            payload: dict[str, Any] = {
+                "list": _sorted_attrs(_filter_common_attrs(attrs)),
+                "total": len(attrs),
+            }
+            if pending:
+                payload["dict_syncing"] = pending
+            return payload
 
     result = category_sync.sync_single_category_attributes(
         session, description_category_id, type_id, force=force
@@ -157,7 +232,15 @@ def get_attributes(
     if not result.get("success"):
         raise HTTPException(status_code=500, detail=result.get("message", "拉取属性失败"))
     attrs = service.get_attributes_with_dict(session, description_category_id, type_id)
-    return {"list": _sorted_attrs(_filter_common_attrs(attrs)), "total": len(attrs), "message": result.get("message")}
+    pending = _trigger_missing_dictionary_sync(session, description_category_id, type_id, attrs)
+    payload = {
+        "list": _sorted_attrs(_filter_common_attrs(attrs)),
+        "total": len(attrs),
+        "message": result.get("message"),
+    }
+    if pending:
+        payload["dict_syncing"] = pending
+    return payload
 
 
 @router.get("/attribute-values", summary="属性字典值（本地库优先，缺失时后台 jobs 同步）")
@@ -176,11 +259,32 @@ def get_attribute_values(
     dictionary_id = (attr.dictionary_id or 0) if attr else 0
 
     if dictionary_id and not force:
-        values = service.find_dict_values(
+        exact_values = service.find_dict_values(
+            session,
+            dictionary_id,
+            type_id=type_id,
+            description_category_id=description_category_id,
+            allow_shared_fallback=False,
+        )
+        if exact_values:
+            return {"list": exact_values, "total": len(exact_values), "syncing": False}
+        # 精确上下文缺失但同 L2 其它 type 可能已有共享值：先回退返回，
+        # 同时后台补同步当前上下文，既不阻塞 UI 也避免反复回退 Ozon API。
+        shared_values = service.find_dict_values(
             session, dictionary_id, type_id=type_id, description_category_id=description_category_id
         )
-        if values:
-            return {"list": values, "total": len(values), "syncing": False}
+        sync_key = f"{description_category_id}_{type_id}_{attribute_id}"
+        category_sync.submit_attr_values_sync_job(
+            sync_key, description_category_id, type_id, attribute_id, dictionary_id, force
+        )
+        if shared_values:
+            return {
+                "list": shared_values,
+                "total": len(shared_values),
+                "syncing": False,
+                "shared_fallback": True,
+            }
+        return {"list": [], "total": 0, "syncing": True, "message": "字典值同步中，请稍后重试"}
 
     if dictionary_id:
         sync_key = f"{description_category_id}_{type_id}_{attribute_id}"
@@ -244,6 +348,14 @@ def batch_attribute_values(
     cached_by_dictionary = service.find_dict_values_by_ids(
         session, dictionary_ids, type_id=type_id, description_category_id=description_category_id
     )
+    # 精确上下文缺失时，同 L2 其它 type 的共享字典值可先回退展示
+    shared_by_dictionary: dict[int, list[dict[str, Any]]] = {}
+    for dictionary_id in dictionary_ids - set(cached_by_dictionary):
+        rows = service.find_dict_values(
+            session, dictionary_id, type_id=type_id, description_category_id=description_category_id
+        )
+        if rows:
+            shared_by_dictionary[dictionary_id] = rows
 
     results: dict[str, list[dict[str, Any]]] = {}
     pending: list[str] = []
@@ -259,8 +371,10 @@ def batch_attribute_values(
             category_sync.submit_attr_values_sync_job(
                 sync_key, description_category_id, type_id, attr_id, dictionary_id, False
             )
-            pending.append(str(attr_id))
-            results[str(attr_id)] = []
+            shared = shared_by_dictionary.get(dictionary_id) or []
+            results[str(attr_id)] = shared
+            if not shared:
+                pending.append(str(attr_id))
         else:
             results[str(attr_id)] = []
 
