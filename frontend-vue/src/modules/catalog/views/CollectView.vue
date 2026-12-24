@@ -216,7 +216,7 @@ onBeforeUnmount(() => {
           <col style="width:80px" />
           <col style="width:140px" />
           <col style="width:80px" />
-          <col style="width:220px" />
+          <col style="width:260px" />
         </colgroup>
         <thead>
           <tr>
@@ -341,12 +341,13 @@ td{overflow:hidden;text-overflow:ellipsis}
 .numeric{font-variant-numeric:tabular-nums}
 .time{color:#8492a6;font-size:12px}
 .note{color:#8492a6;font-size:12px}
-.actions-col{overflow:visible;min-width:220px}
-.actions{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;white-space:nowrap}
-.link{border:0;background:none;color:#1a73e8;cursor:pointer;font-size:13px;padding:0}
-.link:hover{text-decoration:underline}
+th.actions-col,td.actions-col{text-align:center;overflow:visible;min-width:260px}
+.actions{display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:nowrap;white-space:nowrap}
+.link{border:0;background:none;color:#1a73e8;cursor:pointer;font-size:12.5px;line-height:1.4;padding:2px 5px;border-radius:3px;white-space:nowrap;transition:background-color .15s ease,color .15s ease}
+.link:hover{background:#eef5fe;color:#1558b0;text-decoration:none}
 .link.danger{color:#e64545}
-.pub-badge{display:inline-block;padding:1px 6px;border-radius:8px;font-size:11px;background:#f4f4f5;color:#909399}
+.link.danger:hover{background:#fef0f0;color:#c53030}
+.pub-badge{display:inline-block;flex-shrink:0;padding:1px 6px;border-radius:8px;font-size:11px;line-height:1.5;white-space:nowrap;background:#f4f4f5;color:#909399}
 .pub-published{background:#f0f9eb;color:#4caf50}
 .pub-failed{background:#fef0f0;color:#e64545}
 .pub-processing{background:#ecf5ff;color:#1a73e8}
