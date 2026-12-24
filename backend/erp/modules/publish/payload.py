@@ -451,6 +451,504 @@ def _match_large_dictionary_values(description_category_id, type_id, attribute_i
     return matches
 
 
+# ============================================================================
+# 特征（characteristics）解析 / 映射 / 持久化
+# ============================================================================
+
+_CHARACTERISTIC_ARTICLE_TITLES = {'артикул', 'артикул товара', '货号', 'sku'}
+_CHARACTERISTIC_COUNTRY_TITLES = {
+    'страна-изготовитель', 'страна изготовитель', 'страна производства', '原产国', '产地', '生产国',
+}
+_CHARACTERISTIC_TYPE_TITLES = {'тип', 'тип товара', '类型'}
+_CHARACTERISTIC_COLOR_TITLES = {'цвет', 'цвет товара', '颜色', '商品颜色'}
+_CHARACTERISTIC_MATERIAL_TITLES = {'материал', 'материалы', '材料', '材质'}
+_CHARACTERISTIC_ANTISTRESS_TITLES = {'вид антистресс-игрушки', '抗压玩具类型'}
+_CHARACTERISTIC_QUANTITY_TITLES = {
+    'количество элементов, шт', 'количество элементов', '元件数量，个', '元件数量', '元件数量, 个',
+}
+
+_CHARACTERISTIC_QUANTITY_RE = re.compile(
+    r'(\d+)\s*(?:шт\.?|pcs?\.?|pieces?|个|件)', re.I
+)
+
+
+def _normalize_characteristic_text(value):
+    text = str(value or '').replace('\u00a0', ' ').strip()
+    if not text:
+        return ''
+    text = re.sub(r'\s+', ' ', text)
+    text = re.sub(r'\s+([,;:：])', r'\1', text)
+    text = re.sub(r'\s*,\s*', ', ', text)
+    text = re.sub(r'\s*;\s*', '; ', text)
+    text = re.sub(r'^[,;:：\s]+|[,;:：\s]+$', '', text)
+    return text.strip()
+
+
+def _normalize_characteristic_title(title):
+    return re.sub(r'\s+', ' ', str(title or '')).strip().lower()
+
+
+def _strip_characteristic_sentence_period(value):
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    # 保留 "1 шт." / "2 pcs." 这类数量缩写末尾的点，仅去掉整段句末标点
+    if re.search(r'(?:шт|pcs?|pieces?)\.\s*$', text, re.I):
+        return text
+    return re.sub(r'[.。]\s*$', '', text).strip()
+
+
+def normalize_characteristics(value):
+    """把 characteristics 归一化为 [{title, value}]，去重保序。"""
+    result = []
+    seen = set()
+    if not isinstance(value, list):
+        return result
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        title = _normalize_characteristic_text(entry.get('title') or entry.get('name') or '')
+        val = _normalize_characteristic_text(entry.get('value') or entry.get('val') or '')
+        if not title or not val:
+            continue
+        key = title.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({'title': title, 'value': val})
+    return result
+
+
+def parse_characteristics_from_description(description):
+    """从简介中的 `Характеристики товара: key: value, ...` 段解析结构化特征。
+
+    仅解析该标记后的结构化键值段，不改动/不依赖其它描述正文；按“逗号 + 下一个 key:”
+    切分，因此 `Цвет: Рисунок в клетку , 1 шт.` 中的逗号与 `1 шт.` 会保留在颜色值里。
+    """
+    text = str(description or '')
+    if not text:
+        return []
+    marker = re.search(r'Характеристики\s+товара\s*[:：]\s*', text, re.I)
+    if not marker:
+        return []
+    tail = text[marker.end():]
+    segment = re.split(r'\r?\n', tail, maxsplit=1)[0].strip()
+    if not segment:
+        return []
+    parts = re.split(r',\s*(?=[^,.:：;]{1,80}\s*[:：])', segment)
+    parsed = []
+    seen = set()
+    for index, part in enumerate(parts):
+        if ':' not in part and '：' not in part:
+            continue
+        title, value = re.split(r'[:：]', part, maxsplit=1)
+        title = _normalize_characteristic_text(title)
+        value = _normalize_characteristic_text(value)
+        if index == len(parts) - 1:
+            value = _strip_characteristic_sentence_period(value)
+        else:
+            value = _strip_characteristic_sentence_period(value)
+        if not title or not value:
+            continue
+        key = title.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        parsed.append({'title': title, 'value': value})
+    return parsed
+
+
+def extract_characteristics(product):
+    """合并商品已有结构化 characteristics 与简介中可解析的特征文本。"""
+    if not isinstance(product, dict):
+        return []
+    structured_source = product.get('characteristics')
+    if not structured_source and isinstance(product.get('extra'), dict):
+        structured_source = product['extra'].get('characteristics')
+    structured = normalize_characteristics(structured_source)
+    parsed = parse_characteristics_from_description(
+        product.get('description') or product.get('aiDescription') or product.get('ai_description') or ''
+    )
+    result = list(structured)
+    known = {item['title'].lower() for item in result}
+    for item in parsed:
+        key = item['title'].lower()
+        if key in known:
+            continue
+        result.append(item)
+        known.add(key)
+    return result
+
+
+def split_characteristic_color_value(raw_value):
+    """拆出颜色名称（保留 "1 шт." 信息）、用于字典匹配的纯颜色名和数量。"""
+    full = _normalize_characteristic_text(raw_value)
+    if not full:
+        return '', '', None
+    match = _CHARACTERISTIC_QUANTITY_RE.search(full)
+    quantity = int(match.group(1)) if match else None
+    color_text = _normalize_characteristic_text(_CHARACTERISTIC_QUANTITY_RE.sub(' ', full))
+    return full, color_text, quantity
+
+
+def _attr_has_usable_value(attr):
+    if not isinstance(attr, dict):
+        return False
+    if attr.get('dictionary_value_id') not in (None, '', 0, '0'):
+        return True
+    ids = attr.get('dictionary_value_ids')
+    if isinstance(ids, list) and any(v not in (None, '', 0, '0') for v in ids):
+        return True
+    if str(attr.get('value') or '').strip():
+        return True
+    for entry in attr.get('values') or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get('dictionary_value_id') not in (None, '', 0, '0'):
+            return True
+        if str(entry.get('value') or '').strip():
+            return True
+    return False
+
+
+def _add_attribute_diagnostic(diagnostics, code, message, **extra):
+    if diagnostics is None:
+        return
+    entry = {'code': code, 'severity': 'warning', 'message': message}
+    entry.update(extra)
+    diagnostics.append(entry)
+    print(f'[属性特征] {message}', flush=True)
+
+
+def build_characteristic_attribute_candidates(characteristics, product, schema=None, diagnostics=None):
+    """把特征 [{title, value}] 转换为 Ozon 类目属性候选（复用现有类目/字典匹配）。"""
+    schema = _resolve_schema(schema)
+    desc_cat_id = product.get('descriptionCategoryId')
+    type_id = product.get('typeId') or product.get('type_id')
+    candidates = []
+    for item in normalize_characteristics(characteristics):
+        title = item['title']
+        value = item['value']
+        key = _normalize_characteristic_title(title)
+
+        # Артикул 仅作外部货号参考，禁止写入 9048 型号名称
+        if key in _CHARACTERISTIC_ARTICLE_TITLES:
+            continue
+        # 4389 原产国已有固定默认（中国 90296），保持现状不覆盖
+        if key in _CHARACTERISTIC_COUNTRY_TITLES:
+            continue
+
+        if key in _CHARACTERISTIC_TYPE_TITLES:
+            matched_id = None
+            try:
+                if desc_cat_id and type_id:
+                    dict_values = schema.attribute_values(desc_cat_id, type_id, 8229)
+                    matched = _match_dict_value(value, dict_values)
+                    matched_id = matched.get('value_id') if matched else None
+            except Exception as exc:  # noqa: BLE001 - 查字典失败按冲突处理，不覆盖必填类型
+                _add_attribute_diagnostic(
+                    diagnostics, 'type_lookup_failed',
+                    f'特征「{title}: {value}」校验 8229 类型字典失败，已跳过（{exc}）',
+                    attributeId=8229, title=title, value=value, categoryTypeId=type_id,
+                )
+                continue
+            if matched_id is not None and type_id is not None and str(matched_id) == str(type_id):
+                candidates.append({
+                    'id': 8229, 'name': 'Тип', 'value': value, '_sourceTitle': title,
+                })
+            else:
+                reason = (
+                    f'对应类型字典值 {matched_id}' if matched_id is not None
+                    else '未在类型字典中找到对应值'
+                )
+                _add_attribute_diagnostic(
+                    diagnostics, 'type_conflict',
+                    f'特征「{title}: {value}」{reason}，与类目 type_id={type_id} 冲突，'
+                    f'已跳过 8229 覆盖（保留类目必填类型）',
+                    attributeId=8229, title=title, value=value,
+                    matchedValueId=matched_id, categoryTypeId=type_id,
+                )
+            continue
+
+        if key in _CHARACTERISTIC_ANTISTRESS_TITLES:
+            candidates.append({
+                'id': 22576, 'name': 'Вид антистресс-игрушки',
+                'value': value, '_sourceTitle': title,
+            })
+            continue
+
+        if key in _CHARACTERISTIC_MATERIAL_TITLES:
+            parts = [part.strip() for part in re.split(r'[,，;；]+', value) if part.strip()]
+            if len(parts) > 3:
+                _add_attribute_diagnostic(
+                    diagnostics, 'material_value_truncated',
+                    f'特征「{title}: {value}」超过 4975 材料最多 3 个值，已保留前 3 项',
+                    attributeId=4975, title=title, value=value,
+                )
+                parts = parts[:3]
+            material_value = ', '.join(parts) if parts else value
+            candidates.append({
+                'id': 4975, 'name': 'Материал',
+                'value': material_value, '_sourceTitle': title,
+            })
+            continue
+
+        if key in _CHARACTERISTIC_COLOR_TITLES:
+            full_color, color_text, quantity = split_characteristic_color_value(value)
+            if full_color:
+                # 10097 颜色名称为自由文本，保留前台颜色原文（含 "1 шт." 信息）
+                candidates.append({
+                    'id': 10097, 'name': 'Название цвета',
+                    'value': full_color, '_sourceTitle': title,
+                })
+            if color_text:
+                # 10096 商品颜色是字典属性：交给 match_attributes_by_name 校验，
+                # 仅匹配到合法字典值才保留，非法值会被移除并记录诊断
+                candidates.append({
+                    'id': 10096, 'name': 'Цвет товара',
+                    'value': color_text, '_sourceTitle': title,
+                })
+            if quantity is not None:
+                candidates.append({
+                    'id': 7188, 'name': 'Количество элементов, шт',
+                    'value': str(quantity), '_sourceTitle': title,
+                })
+            continue
+
+        if key in _CHARACTERISTIC_QUANTITY_TITLES:
+            match = re.search(r'\d+', value)
+            if match:
+                candidates.append({
+                    'id': 7188, 'name': 'Количество элементов, шт',
+                    'value': str(int(match.group(0))), '_sourceTitle': title,
+                })
+            continue
+
+        # 其它特征沿用现有名称匹配器；匹配失败会在 finalize 中移除并记录诊断
+        candidates.append({
+            'id': None, 'name': title, 'value': value, '_sourceTitle': title,
+        })
+    return candidates
+
+
+def _merge_characteristic_attribute_candidates(product, candidates):
+    """合并候选属性到 product['attributes']，已有有效值不覆盖，按 id/name 去重。"""
+    attrs = product.get('attributes')
+    if not isinstance(attrs, list):
+        attrs = []
+        product['attributes'] = attrs
+    added = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        candidate_id = candidate.get('id')
+        if candidate_id:
+            existing = next(
+                (a for a in attrs if isinstance(a, dict) and a.get('id') == candidate_id),
+                None,
+            )
+            if existing is not None:
+                if _attr_has_usable_value(existing):
+                    continue
+                existing.update({k: v for k, v in candidate.items() if k != 'id'})
+                added.append((candidate, existing))
+            else:
+                attr = dict(candidate)
+                attrs.append(attr)
+                added.append((candidate, attr))
+            continue
+        candidate_name = _normalize_characteristic_title(candidate.get('name'))
+        if not candidate_name:
+            continue
+        existing = next(
+            (a for a in attrs if isinstance(a, dict)
+             and _normalize_characteristic_title(a.get('name')) == candidate_name),
+            None,
+        )
+        if existing is not None:
+            if _attr_has_usable_value(existing):
+                continue
+            existing.update({k: v for k, v in candidate.items() if k != 'id'})
+            added.append((candidate, existing))
+            continue
+        attr = dict(candidate)
+        attrs.append(attr)
+        added.append((candidate, attr))
+    return added
+
+
+def prepare_characteristics_attributes(product, schema=None, diagnostics=None):
+    """在属性匹配前提取特征并合并为属性候选，修复 characteristics 晚于匹配的顺序缺陷。"""
+    characteristics = extract_characteristics(product)
+    if characteristics:
+        product['characteristics'] = characteristics
+    candidates = build_characteristic_attribute_candidates(
+        characteristics, product, schema=schema, diagnostics=diagnostics
+    )
+    added = _merge_characteristic_attribute_candidates(product, candidates)
+    return {'characteristics': characteristics, 'added': added}
+
+
+_DICTIONARY_REQUIRED_CANDIDATE_IDS = {22576, 4975, 10096}
+
+
+def finalize_characteristic_attributes(product, added_candidates, diagnostics=None):
+    """清理未映射/非法字典候选并记录可观测诊断，不破坏已有有效属性。"""
+    attrs = product.get('attributes')
+    if not isinstance(attrs, list):
+        attrs = []
+        product['attributes'] = attrs
+    to_remove = []
+    for candidate, attr_obj in added_candidates or []:
+        candidate_id = candidate.get('id')
+        title = candidate.get('_sourceTitle') or candidate.get('name') or ''
+        value = candidate.get('value')
+        if not any(a is attr_obj for a in attrs):
+            if candidate_id:
+                _add_attribute_diagnostic(
+                    diagnostics, 'dictionary_value_unmatched',
+                    f'特征「{title}: {value}」未匹配到类目属性 {candidate_id} 的合法字典值，已留空',
+                    attributeId=candidate_id, title=title, value=value,
+                )
+            continue
+        if candidate_id:
+            if candidate_id in _DICTIONARY_REQUIRED_CANDIDATE_IDS and not (
+                attr_obj.get('dictionary_value_id') or attr_obj.get('dictionary_value_ids')
+            ):
+                to_remove.append(attr_obj)
+                _add_attribute_diagnostic(
+                    diagnostics, 'dictionary_value_unmatched',
+                    f'特征「{title}: {value}」未匹配到类目属性 {candidate_id} 的合法字典值，已留空',
+                    attributeId=candidate_id, title=title, value=value,
+                )
+            continue
+        if not attr_obj.get('id'):
+            to_remove.append(attr_obj)
+            _add_attribute_diagnostic(
+                diagnostics, 'characteristic_unmapped',
+                f'特征「{title}: {value}」未匹配到当前类目属性，已忽略',
+                title=title, value=value,
+            )
+    if to_remove:
+        product['attributes'] = [
+            a for a in attrs if not any(a is removed for removed in to_remove)
+        ]
+    return product
+
+
+def normalize_attributes_for_storage(attributes):
+    """撤销临时字段（_prefilled/_sourceTitle 等），得到可持久化的归一化属性。"""
+    result = []
+    if not isinstance(attributes, list):
+        return result
+    for attr in attributes:
+        if not isinstance(attr, dict):
+            continue
+        clean = {}
+        for key, value in attr.items():
+            if str(key).startswith('_'):
+                continue
+            if key == 'values' and isinstance(value, list):
+                clean['values'] = [
+                    {k: copy.deepcopy(v) for k, v in entry.items() if not str(k).startswith('_')}
+                    if isinstance(entry, dict) else copy.deepcopy(entry)
+                    for entry in value
+                ]
+            else:
+                clean[key] = copy.deepcopy(value)
+        if not clean.get('value') and clean.get('sourceValue'):
+            clean['value'] = clean['sourceValue']
+        result.append(clean)
+    return result
+
+
+_DEFAULT_ATTRIBUTE_NAMES = {
+    8229: '类型',
+    85: '品牌',
+    4191: '简介',
+    4389: '原产国',
+    9048: '型号名称',
+}
+
+
+def _append_missing_publish_baseline_attributes(product):
+    """补齐固定/默认发布属性到本地属性（4191 描述、4389 原产国），幂等。"""
+    attrs = product.get('attributes')
+    if not isinstance(attrs, list):
+        attrs = []
+        product['attributes'] = attrs
+    existing_ids = {a.get('id') for a in attrs if isinstance(a, dict) and a.get('id')}
+    desc_text = str(product.get('description') or product.get('ai_description') or '').strip()
+    if desc_text and 4191 not in existing_ids:
+        attrs.append({
+            'id': 4191, 'name': _DEFAULT_ATTRIBUTE_NAMES[4191],
+            'value': desc_text, 'values': [{'value': desc_text}],
+        })
+        existing_ids.add(4191)
+    if 4389 not in existing_ids:
+        attrs.append({
+            'id': 4389, 'name': _DEFAULT_ATTRIBUTE_NAMES[4389],
+            'dictionary_value_id': 90296, 'values': [{'dictionary_value_id': 90296}],
+        })
+        existing_ids.add(4389)
+    return product
+
+
+def _merge_built_item_attributes_into_product(product, items):
+    """把 payload 中注入的固定属性（4191/4389/85/8229 等）合并回本地属性，保留已有值。"""
+    attrs = product.get('attributes')
+    if not isinstance(attrs, list):
+        attrs = []
+        product['attributes'] = attrs
+    existing_ids = {a.get('id') for a in attrs if isinstance(a, dict) and a.get('id')}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        for item_attr in item.get('attributes') or []:
+            if not isinstance(item_attr, dict) or not item_attr.get('id'):
+                continue
+            attr_id = item_attr['id']
+            if attr_id in existing_ids:
+                continue
+            values = copy.deepcopy(item_attr.get('values') or [])
+            local = {
+                'id': attr_id,
+                'name': _DEFAULT_ATTRIBUTE_NAMES.get(attr_id, str(attr_id)),
+                'values': values,
+            }
+            if values and all(isinstance(v, dict) and v.get('dictionary_value_id') for v in values):
+                ids = [v['dictionary_value_id'] for v in values]
+                if len(ids) == 1:
+                    local['dictionary_value_id'] = ids[0]
+                else:
+                    local['dictionary_value_ids'] = ids
+            else:
+                texts = [str(v.get('value')) for v in values if isinstance(v, dict) and v.get('value') is not None]
+                if len(texts) == 1:
+                    local['value'] = texts[0]
+                elif texts:
+                    local['value'] = ', '.join(texts)
+            attrs.append(local)
+            existing_ids.add(attr_id)
+    return product
+
+
+def persist_product_attributes(session, product, items=None):
+    """把匹配/预填/组装后的最终属性与 characteristics 写回 products 表。"""
+    if not isinstance(product, dict) or not product.get('id'):
+        return None
+    if items:
+        _merge_built_item_attributes_into_product(product, items)
+    _append_missing_publish_baseline_attributes(product)
+    stored_attributes = normalize_attributes_for_storage(product.get('attributes'))
+    characteristics = normalize_characteristics(product.get('characteristics'))
+    updates = {'attributes': stored_attributes}
+    if characteristics:
+        updates['characteristics'] = characteristics
+    from ..catalog import service as catalog_service
+    return catalog_service.update_product(session, product['id'], updates)
+
+
 def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=True):
     """为无 id 的采集属性按名称匹配 Ozon 类目属性（旧 626-768）。"""
     schema = _resolve_schema(schema)
@@ -1768,6 +2266,34 @@ def _as_weight(product):
     return int(number) if number.is_integer() else number
 
 
+def _characteristic_is_represented(title, attrs):
+    key = _normalize_characteristic_title(title)
+    if not key:
+        return True
+    if key in _CHARACTERISTIC_ARTICLE_TITLES or key in _CHARACTERISTIC_COUNTRY_TITLES:
+        return True
+    ids = {a.get('id') for a in attrs if isinstance(a, dict) and a.get('id')}
+    if key in _CHARACTERISTIC_TYPE_TITLES:
+        return 8229 in ids
+    if key in _CHARACTERISTIC_ANTISTRESS_TITLES:
+        return 22576 in ids
+    if key in _CHARACTERISTIC_MATERIAL_TITLES:
+        return 4975 in ids
+    if key in _CHARACTERISTIC_COLOR_TITLES:
+        return bool(ids & {10096, 10097, 7188})
+    if key in _CHARACTERISTIC_QUANTITY_TITLES:
+        return 7188 in ids
+    for attr in attrs:
+        if not isinstance(attr, dict):
+            continue
+        combined = ' '.join(
+            str(attr.get(field) or '') for field in ('name', 'name_zh', 'name_ru', 'sourceTitle')
+        ).lower()
+        if key and key in combined:
+            return True
+    return False
+
+
 def build_ozon_product_item(product, store_id=None, schema=None, currency_code=None):
     """将本地商品数据组装为 Ozon /v3/product/import 要求的 item 格式（旧 1964-2054）。"""
     schema = _resolve_schema(schema)
@@ -1858,9 +2384,12 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
             val_v = str(c.get('value') or '').strip()
             if not title_k or not val_v:
                 continue
-            # 若尚未映射为数字 ID，先保留为命名属性交由后续 match_attributes_by_name 处理
-            if not any(a.get('name') == title_k for a in product_attrs if isinstance(a, dict)):
-                product_attrs.append({'id': None, 'name': title_k, 'value': val_v})
+            # 已映射为带 id 的类目属性（或已知跳过/冲突项）时不再追加无 id 副本，
+            # 否则会被 build_ozon_attributes 静默丢弃。
+            if _characteristic_is_represented(title_k, product_attrs):
+                continue
+            product_attrs.append({'id': None, 'name': title_k, 'value': val_v})
+            print(f'[属性组装] 特征「{title_k}」尚未映射为属性 ID，提交时将被丢弃', flush=True)
 
     if currency_code is None:
         currency_code = _get_store_currency(schema.session, store_id) or _default_currency()
@@ -2059,6 +2588,15 @@ def _merge_source_attrs_to_item(item):
 def build_ozon_product_items(product, store_id=None, publish_mode=None, schema=None, currency_code=None):
     """Build one or many Ozon import items from one ERP product（旧 2173-2205）。"""
     schema = _resolve_schema(schema)
+    if isinstance(product, dict) and product.get('characteristics') and not product.get('_characteristicsPrepared'):
+        try:
+            diagnostics = []
+            prepared = prepare_characteristics_attributes(product, schema, diagnostics)
+            match_attributes_by_name(product, schema)
+            finalize_characteristic_attributes(product, prepared.get('added'), diagnostics)
+            product['_characteristicsPrepared'] = True
+        except Exception as exc:  # noqa: BLE001 - 映射失败不阻断组装
+            print(f'[属性组装] characteristics 映射失败（非致命）: {exc}', flush=True)
     if currency_code is None:
         currency_code = _get_store_currency(schema.session, store_id) or _default_currency()
     normalize_collected_color_skus(product, schema)
