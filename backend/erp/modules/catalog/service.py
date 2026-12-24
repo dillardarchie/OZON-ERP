@@ -17,6 +17,7 @@ from ..category import matcher as category_matcher
 from ..category import service as category_service
 from . import attribute_status as attribute_status_module
 from . import normalize
+from . import tags as tag_rules
 from .models import Product, ProductFavorite, SelectionRule
 
 DB_TO_FRONTEND = {
@@ -57,7 +58,7 @@ PRODUCT_DEFAULTS: dict[str, Any] = {
 }
 
 ALLOWED_UPDATE_FIELDS = {
-    "title", "price", "priceRange", "oldPrice", "description", "brand", "barcode", "currencyCode", "currency", "vatRate", "mergeCode", "offerId", "model_id", "modelId", "publishMode", "publish_mode", "status", "publishStatus", "publishTaskId", "ozonProductId", "aiDescription", "originalUrl", "platform", "productId", "sourceId", "sourceName", "sourceLink", "sourcePrice", "seller", "sourceLinks", "category", "categoryPath", "categoryName", "categoryId", "sourceCategoryId", "descriptionCategoryId", "typeId", "categoryMatch", "images", "detailImages", "videos", "coverVideoUrl", "videoList", "skuList", "skuAttrs", "skus", "variants", "attributes", "characteristics", "barcodes", "weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length", "packageMode", "pointsForReviews", "group", "store", "storeId", "assignee", "note", "claimedAt", "richContent", "contentType", "contentEvidence", "scannerVersion", "variantDetailCoverage", "_cleaned",
+    "title", "price", "priceRange", "oldPrice", "description", "brand", "barcode", "currencyCode", "currency", "vatRate", "mergeCode", "offerId", "model_id", "modelId", "publishMode", "publish_mode", "status", "publishStatus", "publishTaskId", "ozonProductId", "aiDescription", "originalUrl", "platform", "productId", "sourceId", "sourceName", "sourceLink", "sourcePrice", "seller", "sourceLinks", "category", "categoryPath", "categoryName", "categoryId", "sourceCategoryId", "descriptionCategoryId", "typeId", "categoryMatch", "images", "detailImages", "videos", "coverVideoUrl", "videoList", "skuList", "skuAttrs", "skus", "variants", "attributes", "characteristics", "barcodes", "weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length", "packageMode", "pointsForReviews", "group", "store", "storeId", "assignee", "note", "claimedAt", "richContent", "contentType", "contentEvidence", "scannerVersion", "variantDetailCoverage", "tags", "hashtags", "tagList", "entrySource", "_cleaned",
 }
 BATCH_FIELDS = {"status", "group", "store", "storeId", "assignee", "note"}
 
@@ -311,8 +312,8 @@ def _source_links(payload: dict[str, Any]) -> None:
 def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     merged = dict(existing)
     preserve = {"id", "createdAt", "status", "publishStatus", "publishTaskId", "ozonProductId"}
-    user_fields = {"title", "description", "images", "detailImages", "weight", "length", "width", "height", "price", "oldPrice", "sourcePrice", "brand", "attributes", "skuAttrs", "skus", "videos", "coverVideoUrl", "sourceLinks"}
-    refresh = {"skuList", "variants", "category", "categoryPath", "sourceLink", "sourceName", "descriptionCategoryId", "typeId", "currency", "currencyCode", "richContent", "contentType", "scannerVersion", "variantDetailCoverage", "mergeCode"}
+    user_fields = {"title", "description", "images", "detailImages", "weight", "length", "width", "height", "price", "oldPrice", "sourcePrice", "brand", "attributes", "skuAttrs", "skus", "videos", "coverVideoUrl", "sourceLinks", "tags", "hashtags", "tagList"}
+    refresh = {"skuList", "variants", "category", "categoryPath", "sourceLink", "sourceName", "descriptionCategoryId", "typeId", "currency", "currencyCode", "richContent", "contentType", "scannerVersion", "variantDetailCoverage", "mergeCode", "entrySource"}
     list_fields = {"images", "detailImages", "videos", "videoList", "attributes", "skuAttrs", "skus", "rows", "sourceLinks"}
     dimension_fields = {"weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length"}
     is_selection_import = incoming.get("scanVersion") == "selection-asset"
@@ -345,12 +346,27 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
                     }
                 elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                     merged[key] = value
-            elif is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags", "mergeCode"):
+            elif is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags", "tagList", "mergeCode"):
                 if not normalize.is_empty_value(value): merged[key] = value
             elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                 merged[key] = value
         elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
             merged[key] = value
+    # 标签统一真源：非空新标签（如重新导入的补全结果）覆盖旧值/手工编辑，
+    # 并同步 attributes[23171]；无业务标签时保留旧 23171 供旧商品发布回退。
+    incoming_tags = None
+    for field in ("hashtags", "tags", "tagList"):
+        normalized = tag_rules.normalize_tags(incoming.get(field))
+        if normalized:
+            incoming_tags = normalized
+            break
+    existing_tags = tag_rules.canonical_tags(existing)
+    if incoming_tags and (is_selection_import or not existing_tags):
+        tag_rules.sync_product_tags(merged, incoming_tags)
+    else:
+        merged_tags = tag_rules.canonical_tags(merged)
+        if merged_tags:
+            tag_rules.sync_product_tags(merged, merged_tags)
     if isinstance(merged.get("skus"), list) and merged["skus"]:
         merged["skuList"] = json.loads(json.dumps(merged["skus"], ensure_ascii=False)); merged["variants"] = json.loads(json.dumps(merged["skus"], ensure_ascii=False))
     return merged
@@ -387,6 +403,17 @@ def update_product(session: Session, product_id: str, updates: dict[str, Any], *
     data = {k: v for k, v in updates.items() if not restrict or k in ALLOWED_UPDATE_FIELDS}
     if not data: return _product_to_dict(row)
     candidate = _product_to_dict(row); candidate.update(data)
+    # 标签字段（hashtags 为主 / tags 镜像 / tagList 兼容）任一出现都走统一同步：
+    # 规范化词条列表并替换 attributes[23171]（空列表则移除旧 23171）。
+    tag_raw = None
+    has_tag_update = False
+    for key in ("hashtags", "tags", "tagList"):
+        if key in data and data.get(key) is not None:
+            tag_raw = data.get(key)
+            has_tag_update = True
+            break
+    if has_tag_update:
+        tag_rules.sync_product_tags(candidate, tag_raw if tag_raw is not None else [])
     # Ozon 的普通描述与属性 11254（Rich Content）互斥：用户明确切回普通描述时
     # 必须先移除历史富内容，不能再被旧 attributes 反向恢复。
     explicit_plain = data.get("contentType") == "plain_description"

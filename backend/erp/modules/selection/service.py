@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...core import crypto
+from ..catalog import tags as tag_rules
 from .adapter import IntakeError, VERIFY_STATUSES, normalize
 from .models import (SelectionAsset, SelectionConnector, SelectionInquiryConfig, SelectionInquiryRecord,
                      SelectionObservation, SelectionSafetyConfig, SelectionSource)
@@ -660,7 +661,13 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
                 rich_content = json.dumps(enriched["richAnnotationJson"], ensure_ascii=False)
             except Exception:
                 pass
-        hashtags = list(enriched.get("tags") or [])
+        hashtags = tag_rules.normalize_tags(
+            enriched.get("tags")
+            or enriched.get("hashtags")
+            or enriched.get("tagList")
+            or enriched.get("labels")
+            or []
+        )
         videos = list(enriched.get("videos") or [])
 
     # 价格换算：智选资产的售价以卢布（RUB）记录，采集箱以人民币（CNY）为业务基准
@@ -686,11 +693,10 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
     h_mm = num(dims.get("height_mm")) or num(pack.get("height_mm")) or None
 
     product_attrs = []
-    # 1. 标签属性 (23171)
-    if hashtags:
-        tag_str = " ".join(str(t).strip() for t in hashtags if str(t).strip())
-        if tag_str:
-            product_attrs.append({"id": 23171, "name": "Хештеги", "value": tag_str, "values": [{"value": tag_str}]})
+    # 1. 标签属性 (23171)：统一由 hashtags 生成 Ozon 格式字符串（带 # / 去重 / ≤30）
+    tag_attr = tag_rules.ozon_hashtag_attribute(hashtags)
+    if tag_attr:
+        product_attrs.append(tag_attr)
     # 2. 描述属性 (4191)
     if description:
         product_attrs.append({"id": 4191, "name": "Описание", "value": description, "values": [{"value": description}]})
@@ -729,6 +735,7 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
         "videos": videos,
         "videoList": videos[1:] if len(videos) > 1 else [],
         "coverVideoUrl": videos[0] if videos else "",
+        "entrySource": "selection_import",
         "characteristics": characteristics,
         "attributes": product_attrs,
         "category": category_text,

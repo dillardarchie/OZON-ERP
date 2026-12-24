@@ -1333,7 +1333,46 @@ async function populateStoreSelect(product) {
 
 /**
  * 主题标签解析与管理（毛子ERP同款 Tag Chips）
+ *
+ * 字段契约与后端 catalog/tags.py 一致：hashtags 为主、tags 为镜像，
+ * 保存的原始词条不带前导 #；仅在业务字段都为空时回退 attributes[23171]。
  */
+function normalizeTagEntries(list) {
+  const seen = new Set();
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach(raw => {
+    const text = String(raw == null ? '' : raw).trim().replace(/^#+/, '').trim().replace(/\s+/g, ' ');
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    out.push(text);
+  });
+  return out.slice(0, 30);
+}
+
+function getTagAttributeText(attr) {
+  if (!attr) return '';
+  if (attr.value) return String(attr.value);
+  if (Array.isArray(attr.values)) {
+    return attr.values
+      .map(v => (v && typeof v === 'object') ? (v.value || v.name || '') : v)
+      .filter(Boolean)
+      .join(' ');
+  }
+  return '';
+}
+
+/** 与后端 catalog/tags.py format_ozon_hashtags 一致，生成 Ozon 23171 字符串 */
+function formatTagAttributeText(tags) {
+  const formatted = [];
+  normalizeTagEntries(tags).forEach(raw => {
+    String(raw).split(/\s+/).forEach(token => {
+      const clean = token.replace(/^#+/, '').replace(/-/g, '_').replace(/^_+|_+$/g, '');
+      if (clean) formatted.push('#' + clean);
+    });
+  });
+  return Array.from(new Set(formatted)).slice(0, 30).join(' ');
+}
+
 function getProductTags(product) {
   let list = [];
   if (Array.isArray(product.hashtags) && product.hashtags.length > 0) {
@@ -1344,13 +1383,18 @@ function getProductTags(product) {
     list = product.hashtags.split(/[\s,，]+/);
   } else if (typeof product.tags === 'string' && product.tags.trim()) {
     list = product.tags.split(/[\s,，]+/);
+  } else if (Array.isArray(product.tagList) && product.tagList.length > 0) {
+    list = product.tagList;
+  } else if (typeof product.tagList === 'string' && product.tagList.trim()) {
+    list = product.tagList.split(/[\s,，]+/);
   } else if (Array.isArray(product.attributes)) {
-    const attr23171 = product.attributes.find(a => String(a.id || a.attrId) === '23171');
-    if (attr23171 && attr23171.value) {
-      list = String(attr23171.value).split(/[\s,，]+/);
+    const attr23171 = product.attributes.find(a => String(a.id || a.attrId || a.attribute_id || '') === '23171');
+    const tagText = getTagAttributeText(attr23171);
+    if (tagText.trim()) {
+      list = tagText.split(/[\s,，]+/);
     }
   }
-  return list.map(t => String(t).trim()).filter(Boolean);
+  return normalizeTagEntries(list);
 }
 
 function renderMaozTags() {
@@ -4688,17 +4732,24 @@ function collectEditFormToProduct(product, opts = {}) {
   product.attributes = collectCategoryAttributes();
   syncProductVideoAttributes(product, existingVideoAttrs);
 
-  // 保存主题标签到 product.tags / product.hashtags 及属性 23171
+  // 保存主题标签：hashtags 为主 / tags 镜像（原始词条，不带 #），并同步属性 23171 镜像
   if (window._currentTags && Array.isArray(window._currentTags)) {
-    product.tags = [...window._currentTags];
-    product.hashtags = [...window._currentTags];
-    const tagText = window._currentTags.map(t => '#' + String(t).replace(/^#/, '')).join(' ');
+    const cleanTags = normalizeTagEntries(window._currentTags);
+    window._currentTags = [...cleanTags];
+    product.hashtags = [...cleanTags];
+    product.tags = [...cleanTags];
     if (Array.isArray(product.attributes)) {
-      const idx = product.attributes.findIndex(a => String(a.id || a.attrId) === '23171');
-      if (idx >= 0) {
-        product.attributes[idx].value = tagText;
-      } else if (tagText) {
-        product.attributes.push({ id: 23171, name: 'Хештеги', value: tagText });
+      const idx = product.attributes.findIndex(a => String(a.id || a.attrId || a.attribute_id || '') === '23171');
+      const tagText = formatTagAttributeText(cleanTags);
+      if (cleanTags.length && tagText) {
+        if (idx >= 0) {
+          product.attributes[idx].value = tagText;
+          product.attributes[idx].values = [{ value: tagText }];
+        } else {
+          product.attributes.push({ id: 23171, name: 'Хештеги', value: tagText, values: [{ value: tagText }] });
+        }
+      } else if (idx >= 0) {
+        product.attributes.splice(idx, 1);
       }
     }
   }

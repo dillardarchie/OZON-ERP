@@ -254,9 +254,11 @@ def test_existing_valid_attributes_are_preserved(api_env, db_session):
 # ===== 3. payload 与本地回写 =====
 
 
-def test_prepare_publish_includes_mapped_attributes_and_persists(api_env, db_session):
+def test_prepare_publish_includes_mapped_attributes_and_persists(api_env, db_session, monkeypatch):
     _seed_category(db_session)
     _create_product(db_session)
+    # 标签为空会按统一补全条件触发买家详情补全；本用例专注属性映射，补全返回空即可（不访问外网）
+    monkeypatch.setattr("erp.shared.ozon_enricher.fetch_product_full_detail", lambda sku: {})
     product = catalog_service.find_by_id(db_session, PRODUCT_ID)
 
     items, diagnostics = publish_service._prepare_product_for_publish(

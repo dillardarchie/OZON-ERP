@@ -13,6 +13,7 @@ from ...core.jobs import jobs
 from ...shared import ozon_client
 from ...shared.ozon_error_translator import translate_error_items, translate_ozon_error
 from ..catalog import service as catalog_service
+from ..catalog import tags as catalog_tags
 from ..store import service as store_service
 from . import payload as payload_assembly
 from .adapter import get_adapter
@@ -295,11 +296,12 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     顺序与原版一致：买家多模态详情按需自动补全 → 类目 id 归一化 → 价格偏移 → 图片转存 → 属性名匹配 →
     必填预填 →（预填后再匹配一次字典值）→ 组装 → 校验。
     """
-    # 自动信息补全：如果商品仅有单张主图或缺少描述/标签，自动拉取买家前台全量多模态数据
+    # 自动信息补全：如果商品仅有单张主图、缺少描述或标签，自动拉取买家前台全量多模态数据
     cur_images = product.get('images') or []
     cur_desc = product.get('description') or product.get('ai_description') or ''
+    cur_tags = catalog_tags.read_product_tags(product)
     sku = str(product.get('sku') or '').strip()
-    if sku and (len(cur_images) <= 1 or not cur_desc):
+    if sku and (len(cur_images) <= 1 or not cur_desc or not cur_tags):
         try:
             from ...shared.ozon_enricher import fetch_product_full_detail
             enr = fetch_product_full_detail(sku)
@@ -307,29 +309,81 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
                 product['images'] = [img for img in enr['images'] if img][:30]
             if enr.get('description') and not product.get('description'):
                 product['description'] = enr['description']
-            if enr.get('tags') and not product.get('hashtags'):
-                product['hashtags'] = enr['tags']
-            if enr.get('videos') and not product.get('videos'):
-                product['videos'] = enr['videos']
+            if enr.get('richContent') and not product.get('richContent'):
+                product['richContent'] = enr['richContent']
+            enr_tags = catalog_tags.normalize_tags(
+                enr.get('tags') or enr.get('hashtags') or enr.get('tagList') or enr.get('labels') or []
+            )
+            if enr_tags and not catalog_tags.canonical_tags(product):
+                product['hashtags'] = list(enr_tags)
+                product['tags'] = list(enr_tags)
+            if enr.get('videos') and not (product.get('videos') or product.get('videoList') or product.get('coverVideoUrl')):
+                enr_videos = list(dict.fromkeys(v for v in enr['videos'] if v))
+                if enr_videos:
+                    product['videos'] = enr_videos
+                    if not product.get('coverVideoUrl'):
+                        product['coverVideoUrl'] = enr_videos[0]
+                    if not product.get('videoList'):
+                        product['videoList'] = enr_videos[1:]
             if enr.get('title') and not product.get('title'):
                 product['title'] = enr['title']
             if enr.get('characteristics') and not product.get('characteristics'):
                 product['characteristics'] = enr['characteristics']
             if enr.get('categoryPath') and not product.get('categoryPath'):
                 product['categoryPath'] = enr['categoryPath']
-            # 同步写回数据库，让采集箱也留存完整的全量商品详情与结构化 characteristics
-            if product.get('id'):
-                updates = {
-                    'images': product.get('images', []),
-                    'description': product.get('description', ''),
-                    'detailImages': product.get('images', [])[1:],
-                    'categoryPath': product.get('categoryPath', ''),
-                }
-                if product.get('characteristics'):
-                    updates['characteristics'] = product.get('characteristics')
-                catalog_service.update_product(session, product['id'], updates)
         except Exception as enr_err:  # noqa: BLE001 - 补全异常降级不阻断
             print(f'[发布] 买家前台补全异常（安全降级使用已有底稿）: {enr_err}')
+
+    # 视频三字段保持一致，避免 update_product 归一化时丢弃补全得到的视频
+    videos = list(dict.fromkeys(v for v in (product.get('videos') or []) if v))
+    cover_video = str(product.get('coverVideoUrl') or '').strip()
+    video_list = [v for v in (product.get('videoList') or []) if v]
+    if videos:
+        if not cover_video:
+            cover_video = videos[0]
+        if not video_list:
+            video_list = [v for v in videos if v != cover_video]
+    product['videos'] = list(dict.fromkeys(([cover_video] if cover_video else []) + video_list))
+    product['coverVideoUrl'] = cover_video
+    product['videoList'] = video_list
+
+    # 标签统一同步：业务字段 hashtags/tags 为准并替换 attributes[23171]；
+    # 无业务标签时保留历史 23171 供旧商品发布回退（仅去重）。
+    canonical_tags = catalog_tags.canonical_tags(product)
+    if canonical_tags:
+        catalog_tags.sync_product_tags(product, canonical_tags)
+    else:
+        catalog_tags.dedupe_tag_attributes(product)
+
+    # 补全结果完整写回 DB（在提交 Ozon 之前）：即使后续 Ozon 提交失败，采集箱里也是
+    # 完整可编辑草稿；写回后把内存 product 刷新为同一份 DB 字段，payload 与 DB 一致。
+    if product.get('id'):
+        try:
+            images = [img for img in (product.get('images') or []) if img][:30]
+            updates = {
+                'title': product.get('title', '') or '',
+                'images': images,
+                'detailImages': images[1:] if len(images) > 1 else [],
+                'description': product.get('description', '') or '',
+                'videos': product.get('videos') or [],
+                'coverVideoUrl': product.get('coverVideoUrl', '') or '',
+                'videoList': product.get('videoList') or [],
+                'categoryPath': product.get('categoryPath', '') or '',
+                'entrySource': 'direct_publish',
+            }
+            if canonical_tags:
+                updates['hashtags'] = list(canonical_tags)
+                updates['tags'] = list(canonical_tags)
+            if product.get('richContent'):
+                updates['richContent'] = product.get('richContent')
+            if product.get('characteristics'):
+                updates['characteristics'] = product.get('characteristics')
+            updated = catalog_service.update_product(session, product['id'], updates)
+            if updated:
+                product.clear()
+                product.update(updated)
+        except Exception as writeback_err:  # noqa: BLE001 - 草稿写回失败不阻断 Ozon 提交
+            print(f'[发布] 补全草稿写回失败（非致命）: {writeback_err}')
 
     schema = payload_assembly.CategorySchema(session)
     payload_assembly._normalize_product_category_ids(product)
