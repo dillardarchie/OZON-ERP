@@ -228,6 +228,49 @@ def test_submit_skips_when_enricher_returns_empty_mapping(api_env, db_session, m
     assert db_session.query(Product).count() == 0
 
 
+def test_submit_with_real_enricher_navigation_failure_stays_readable(
+    api_env, db_session, monkeypatch
+):
+    """真实补全引擎最终读取持续抛导航异常：外层导入不崩溃，用户原因不泄露 Playwright 英文异常。"""
+    from tests.test_ozon_enricher_blocked import _FlakyPage, _install_fake_camoufox
+
+    _forbid_network(monkeypatch)
+    _seed_category(db_session)
+    asset = _create_selection_asset(db_session)
+    db_session.commit()
+
+    page = _FlakyPage(
+        title_plan=["error"] * 40,
+        title="Антистресс игрушка EDC",
+        widget_count=12,
+        body_text_length=500,
+        parsed={"images": [], "description": "", "tags": [], "characteristics": []},
+    )
+    _install_fake_camoufox(monkeypatch, page)
+    jobs = _SyncJobs()
+    monkeypatch.setattr("erp.core.jobs.jobs", jobs)
+
+    submitted = selection_service.submit_assets_to_catalog([asset.id], enrich=True)
+    result = jobs.results[submitted["jobId"]]
+
+    assert result["converted"] == 0
+    assert result["skipped"] == 1
+    assert result["products"] == []
+    detail = result["skippedProducts"][0]
+    assert detail["assetId"] == asset.id
+    assert detail["sku"] == COMPLETE_SKU
+    assert detail["status"] == "failed"
+    assert detail["reason"] == "Ozon 商品页跳转/导航异常，页面内容读取失败，请稍后重试"
+    assert "Execution context" not in detail["reason"]
+    assert "Page.title" not in detail["reason"]
+
+    db_session.expire_all()
+    stored_asset = db_session.get(SelectionAsset, asset.id)
+    assert stored_asset.catalog_status == "failed"
+    assert stored_asset.listing_fail_reason == detail["reason"]
+    assert db_session.query(Product).count() == 0
+
+
 def test_submit_complete_enrichment_creates_full_product(api_env, db_session, monkeypatch):
     _forbid_network(monkeypatch)
     _seed_category(db_session)
