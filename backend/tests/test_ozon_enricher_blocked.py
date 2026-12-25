@@ -81,6 +81,77 @@ class _FakePage:
         return None
 
 
+_NAV_ERROR = "Page.title: Execution context was destroyed, most likely because of a navigation"
+
+
+class _FlakyPage(_FakePage):
+    """按调用次序注入导航异常的可编排页面：plan 中 "error" 表示该次调用抛异常。"""
+
+    def __init__(
+        self,
+        *,
+        title_plan=None,
+        widget_plan=None,
+        body_plan=None,
+        parse_plan=None,
+        error_message=_NAV_ERROR,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self._error_message = error_message
+        self._plans = {
+            "title": list(title_plan or []),
+            "widget": list(widget_plan or []),
+            "body": list(body_plan or []),
+            "parse": list(parse_plan or []),
+        }
+        self._counts = {"title": 0, "widget": 0, "body": 0, "parse": 0}
+        self.title_calls = 0
+        self.widget_calls = 0
+        self.body_calls = 0
+        self.parse_calls = 0
+
+    def _consume(self, kind):
+        index = self._counts[kind]
+        self._counts[kind] += 1
+        plan = self._plans[kind]
+        if index < len(plan) and plan[index] == "error":
+            raise RuntimeError(self._error_message)
+
+    def title(self):
+        self.title_calls += 1
+        self._consume("title")
+        return self._title
+
+    def evaluate(self, script):
+        if "(async () =>" in script:
+            self.parse_calls += 1
+            self._consume("parse")
+        elif "innerText" in script:
+            self.body_calls += 1
+            self._consume("body")
+        elif "querySelectorAll" in script:
+            self.widget_calls += 1
+            self._consume("widget")
+        return super().evaluate(script)
+
+
+class _UrlFlakyPage(_FlakyPage):
+    """第一次读取 page.url 时抛导航异常，之后恢复。"""
+
+    @property
+    def url(self):
+        calls = getattr(self, "_url_calls", 0) + 1
+        self._url_calls = calls
+        if calls == 1:
+            raise RuntimeError(_NAV_ERROR)
+        return self._url_value
+
+    @url.setter
+    def url(self, value):
+        self._url_value = value
+
+
 @pytest.mark.parametrize(
     "url, title, widget_count, body_text_length, blocked",
     [
@@ -236,5 +307,289 @@ def test_batch_fetch_no_browser_returns_error(monkeypatch, caplog):
     assert item["images"] == []
     assert any(
         rec.levelno == logging.WARNING and rec.name == "erp.ozon_enricher"
+        for rec in caplog.records
+    )
+
+
+_SUCCESS_PARSED = {
+    "images": ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"],
+    "videos": ["https://cdn.example/v1.mp4"],
+    "description": "Описание товара",
+    "tags": ["ньютона", "игрушка"],
+    "characteristics": [{"title": "Материал", "value": "Металл"}],
+    "hasDetailContent": True,
+}
+
+_PARTIAL_PARSED = {
+    "images": [],
+    "videos": [],
+    "description": "",
+    "tags": [],
+    "characteristics": [],
+    "hasDetailContent": False,
+}
+
+_EXPECTED_ENRICHMENT_KEYS = {
+    "sku",
+    "status",
+    "images",
+    "videos",
+    "videoCovers",
+    "title",
+    "roofTitle",
+    "categoryPath",
+    "description",
+    "tags",
+    "characteristics",
+}
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Page.title: Execution context was destroyed, most likely because of a navigation",
+        "Page.evaluate: Execution context was destroyed, most likely because of a navigation",
+        "Page.title: Target closed",
+        "Target page, context or browser has been closed",
+        "Frame was detached",
+        "Cannot find context with specified id",
+        'Navigation to "https://a/" is interrupted by another navigation to "https://b/"',
+        "Unable to retrieve content because the page is navigating and changing the content.",
+        "Page.goto: net::ERR_ABORTED at https://www.ozon.ru/product/5035374931/",
+    ],
+)
+def test_is_navigation_error_detects_playwright_navigation_messages(message):
+    assert ozon_enricher._is_navigation_error(RuntimeError(message))
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("Page.goto: Timeout 35000ms exceeded."),
+        RuntimeError("Expecting value: line 1 column 1 (char 0)"),
+        None,
+    ],
+)
+def test_is_navigation_error_ignores_unrelated_errors(exc):
+    assert not ozon_enricher._is_navigation_error(exc)
+
+
+def test_title_navigation_error_during_poll_recovers_to_success(monkeypatch, caplog):
+    """等待循环第一次 page.title() 抛 Execution context destroyed，恢复后应 success 而非 failed。"""
+    page = _FlakyPage(
+        title_plan=["error"],
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    with caplog.at_level(logging.INFO, logger="erp.ozon_enricher"):
+        results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    item = results["5035374931"]
+    assert item["status"] == "success"
+    assert "error" not in item
+    assert item["images"] == _SUCCESS_PARSED["images"]
+    # 第一次 title 抛错后继续轮询：轮询第二次 + 最终状态读取各成功一次
+    assert page.title_calls >= 3
+    records = [rec for rec in caplog.records if rec.name == "erp.ozon_enricher"]
+    assert not any("status=failed" in rec.getMessage() for rec in records)
+
+
+def test_url_navigation_error_during_poll_recovers_to_success(monkeypatch):
+    page = _UrlFlakyPage(
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    assert results["5035374931"]["status"] == "success"
+    assert page._url_calls >= 2
+
+
+def test_widget_and_body_navigation_errors_recover_to_success(monkeypatch):
+    page = _FlakyPage(
+        widget_plan=["error"],
+        body_plan=["error"],
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    item = results["5035374931"]
+    assert item["status"] == "success"
+    assert page.widget_calls == 2
+    assert page.body_calls == 2
+
+
+def test_parse_evaluate_navigation_error_retries_and_succeeds(monkeypatch):
+    page = _FlakyPage(
+        parse_plan=["error"],
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    assert results["5035374931"]["status"] == "success"
+    assert page.parse_calls == 2
+
+
+def test_final_state_read_navigation_error_retries_and_recovers(monkeypatch):
+    page = _FlakyPage(
+        # 第 1 次 title 为等待循环成功读取；第 2 次为最终状态读取抛导航异常；第 3 次重试恢复
+        title_plan=["ok", "error", "ok"],
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    assert results["5035374931"]["status"] == "success"
+    assert page.title_calls == 3
+
+
+def test_navigation_error_recovers_to_blocked_challenge(monkeypatch, caplog):
+    page = _FlakyPage(
+        title_plan=["error"],
+        url="https://www.ozon.ru/product/5035374931/?__rr=1",
+        title="Antibot Challenge Page",
+        widget_count=0,
+        body_text_length=0,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    with caplog.at_level(logging.INFO, logger="erp.ozon_enricher"):
+        results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    item = results["5035374931"]
+    assert item["status"] == "blocked"
+    assert "反爬挑战页拦截" in item["error"]
+    assert page.parse_calls == 0
+    assert any(
+        rec.levelno == logging.WARNING
+        and "5035374931" in rec.getMessage()
+        and "status=blocked" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_navigation_error_recovers_to_partial(monkeypatch, caplog):
+    page = _FlakyPage(
+        title_plan=["error"],
+        title="Шарики Ньютона",
+        widget_count=1,
+        body_text_length=120,
+        parsed=_PARTIAL_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    with caplog.at_level(logging.INFO, logger="erp.ozon_enricher"):
+        results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    item = results["5035374931"]
+    assert item["status"] == "partial"
+    assert item["error"] == "补全不完整，缺少：图片、描述/标签/属性"
+    assert any(
+        rec.levelno == logging.WARNING
+        and "5035374931" in rec.getMessage()
+        and "status=partial" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        {"title_plan": ["error"] * 40},
+        {"body_plan": ["error"] * 40},
+    ],
+)
+def test_final_state_read_still_failing_returns_readable_error(monkeypatch, caplog, plan):
+    page = _FlakyPage(
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+        **plan,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    with caplog.at_level(logging.INFO, logger="erp.ozon_enricher"):
+        results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    item = results["5035374931"]
+    assert item["status"] == "failed"
+    assert item["error"] == "Ozon 商品页跳转/导航异常，页面内容读取失败，请稍后重试"
+    assert "Execution context" not in item["error"]
+    assert "Page.title" not in item["error"]
+    assert _EXPECTED_ENRICHMENT_KEYS <= set(item)
+    assert item["images"] == []
+    assert page.parse_calls == 0
+
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING and rec.name == "erp.ozon_enricher"
+    ]
+    assert any("status=failed" in msg and "5035374931" in msg for msg in warnings)
+    # 技术细节保留在 warning 日志中，便于排查
+    assert any("Execution context was destroyed" in msg for msg in warnings)
+
+
+def test_fetch_product_full_detail_returns_readable_error_on_navigation_failure(monkeypatch):
+    page = _FlakyPage(
+        title_plan=["error"] * 40,
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    item = ozon_enricher.fetch_product_full_detail("5035374931", timeout_sec=5)
+
+    assert item["status"] == "failed"
+    assert item["error"] == "Ozon 商品页跳转/导航异常，页面内容读取失败，请稍后重试"
+    assert _EXPECTED_ENRICHMENT_KEYS <= set(item)
+
+
+def test_final_state_read_failure_with_challenge_url_returns_blocked(monkeypatch, caplog):
+    page = _FlakyPage(
+        title_plan=["error"] * 40,
+        url="https://www.ozon.ru/product/5035374931/?__rr=1",
+        title="Antibot Challenge Page",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    with caplog.at_level(logging.WARNING, logger="erp.ozon_enricher"):
+        results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    item = results["5035374931"]
+    assert item["status"] == "blocked"
+    assert item["error"] == "Ozon 反爬挑战页拦截（页面重定向至验证地址）"
+    assert any(
+        rec.levelno == logging.WARNING
+        and "status=blocked" in rec.getMessage()
+        and "5035374931" in rec.getMessage()
         for rec in caplog.records
     )

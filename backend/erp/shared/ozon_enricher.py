@@ -375,6 +375,152 @@ def _detect_antibot_challenge(url: str, title: str, widget_count: int, body_text
     return None
 
 
+# 页面导航/重定向期间执行上下文销毁等可重试的 Playwright 异常特征（小写匹配）。
+_NAVIGATION_ERROR_MARKERS = (
+    "execution context was destroyed",
+    "most likely because of a navigation",
+    "target closed",
+    "has been closed",
+    "frame was detached",
+    "cannot find context with specified id",
+    "execution context is not available",
+    "interrupted by another navigation",
+    "page is navigating",
+    "unable to retrieve content",
+    "net::err_aborted",
+)
+
+_FINAL_STATE_READ_ATTEMPTS = 5
+_FINAL_STATE_READ_DELAY_MS = 400
+_PARSE_EVAL_ATTEMPTS = 3
+_PARSE_EVAL_DELAY_MS = 400
+
+_NAVIGATION_FAILURE_REASON = "Ozon 商品页跳转/导航异常，页面内容读取失败，请稍后重试"
+_GENERIC_FAILURE_REASON = "Ozon 商品详情抓取失败，请稍后重试"
+_BROWSER_CONTEXT_ERROR_REASON = "浏览器补全上下文启动或运行异常，请稍后重试"
+
+
+def _is_navigation_error(exc: BaseException | str | None) -> bool:
+    """判断异常是否由页面导航/重定向期间执行上下文销毁或目标关闭引起。"""
+    text = str(exc or "").lower()
+    return any(marker in text for marker in _NAVIGATION_ERROR_MARKERS)
+
+
+def _user_facing_failure_reason(exc: BaseException | str | None) -> str:
+    """把底层异常转换为可读中文原因，避免把 Playwright 英文异常直接展示给用户。"""
+    if _is_navigation_error(exc):
+        return _NAVIGATION_FAILURE_REASON
+    return _GENERIC_FAILURE_REASON
+
+
+def _safe_wait(page: Any, ms: int) -> None:
+    """尽力等待；页面关闭/导航中导致的等待异常忽略，由后续读取重试兜底。"""
+    try:
+        page.wait_for_timeout(ms)
+    except Exception as exc:  # noqa: BLE001 - 等待失败不应中断轮询
+        logger.debug("[OzonEnricher] wait_for_timeout(%dms) 异常（忽略继续）: %s", ms, exc)
+
+
+def _wait_for_challenge_to_clear(page: Any, sku: str) -> None:
+    """等待页面离开反爬挑战/重定向完成；导航期间读取 title 抛错时继续轮询。"""
+    for _ in range(25):
+        _safe_wait(page, 400)
+        try:
+            current_url = str(getattr(page, "url", "") or "")
+            current_title = str(page.title() or "")
+        except Exception as exc:
+            if _is_navigation_error(exc):
+                logger.debug(
+                    "[OzonEnricher] SKU %s 等待挑战页期间页面导航中，继续轮询: %s",
+                    sku, exc,
+                )
+                continue
+            raise
+        if "challenge" not in current_url and "Antibot" not in current_title:
+            break
+
+
+def _wait_for_state_widgets(page: Any, sku: str) -> int:
+    """等待 Ozon 客户端注水完成，返回最后观测到的 state-* 节点数。"""
+    widget_count = 0
+    for _ in range(20):
+        try:
+            widget_count = int(
+                page.evaluate("() => document.querySelectorAll('[id^=\"state-\"]').length") or 0
+            )
+        except Exception as exc:
+            if _is_navigation_error(exc):
+                logger.debug(
+                    "[OzonEnricher] SKU %s 等待商品数据节点期间页面导航中，继续轮询: %s",
+                    sku, exc,
+                )
+                widget_count = 0
+                _safe_wait(page, 300)
+                continue
+            raise
+        if widget_count >= 10:
+            break
+        _safe_wait(page, 300)
+    return widget_count
+
+
+def _read_final_page_state(
+    page: Any, sku: str
+) -> tuple[tuple[str, str, int] | None, Exception | None]:
+    """读取最终 URL/title/正文长度；导航期间短退避重试，仍失败返回 (None, 异常)。"""
+    last_exc: Exception | None = None
+    attempts_used = 0
+    for attempt in range(_FINAL_STATE_READ_ATTEMPTS):
+        attempts_used = attempt + 1
+        try:
+            final_url = str(getattr(page, "url", "") or "")
+            page_title = str(page.title() or "")
+            body_text_length = int(
+                page.evaluate(
+                    "() => ((document.body && document.body.innerText) || '').trim().length"
+                )
+                or 0
+            )
+            return (final_url, page_title, body_text_length), None
+        except Exception as exc:
+            last_exc = exc
+            if not _is_navigation_error(exc):
+                break
+            logger.debug(
+                "[OzonEnricher] SKU %s 读取最终页面状态遇到导航（重试 %d/%d）: %s",
+                sku, attempt + 1, _FINAL_STATE_READ_ATTEMPTS, exc,
+            )
+            if attempt + 1 < _FINAL_STATE_READ_ATTEMPTS:
+                _safe_wait(page, _FINAL_STATE_READ_DELAY_MS)
+    logger.warning(
+        "[OzonEnricher] SKU %s 最终页面状态读取失败（已尝试 %d 次）: %s",
+        sku, attempts_used, last_exc,
+    )
+    return None, last_exc
+
+
+def _evaluate_with_navigation_retry(
+    page: Any, script: str, sku: str, *, attempts: int = _PARSE_EVAL_ATTEMPTS
+) -> Any:
+    """执行页面解析脚本；导航导致执行上下文销毁时短退避重试，仍失败抛出最后异常。"""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return page.evaluate(script)
+        except Exception as exc:
+            last_exc = exc
+            if not _is_navigation_error(exc):
+                raise
+            logger.debug(
+                "[OzonEnricher] SKU %s 页面解析脚本执行遇到导航（重试 %d/%d）: %s",
+                sku, attempt + 1, attempts, exc,
+            )
+            if attempt + 1 < attempts:
+                _safe_wait(page, _PARSE_EVAL_DELAY_MS)
+    assert last_exc is not None
+    raise last_exc
+
+
 def fetch_product_full_detail(sku: str, timeout_sec: int = 35) -> dict[str, Any]:
     """单条 SKU 买家全量多模态数据补全。失败时安全返回空包，不抛出异常。"""
     res = batch_fetch_product_details([sku], timeout_sec=timeout_sec)
@@ -435,26 +581,46 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                     t0 = time.time()
                     try:
                         url = f"https://www.ozon.ru/product/{sku}/"
-                        page.goto(url, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
-                        for _ in range(25):
-                            page.wait_for_timeout(400)
-                            if "challenge" not in page.url and "Antibot" not in page.title():
-                                break
+                        try:
+                            page.goto(url, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
+                        except Exception as goto_exc:
+                            # 跳转/重定向打断导航（如 ERR_ABORTED、目标被新导航替换）时继续等待页面稳定，
+                            # 由后续轮询与最终状态读取决定结果，不直接判整条失败。
+                            if not _is_navigation_error(goto_exc):
+                                raise
+                            logger.debug(
+                                "[OzonEnricher] SKU %s goto 遇到导航重定向（继续等待页面稳定）: %s",
+                                sku, goto_exc,
+                            )
+                        _wait_for_challenge_to_clear(page, sku)
                         # 等待 Ozon 客户端注水完成，确保 DOM 中挂载了核心 state-* 节点
-                        widget_count = 0
-                        for _ in range(20):
-                            widget_count = page.evaluate("() => document.querySelectorAll('[id^=\"state-\"]').length")
-                            if widget_count >= 10:
-                                break
-                            page.wait_for_timeout(300)
-                        page.wait_for_timeout(400)
+                        widget_count = _wait_for_state_widgets(page, sku)
+                        _safe_wait(page, 400)
 
                         # 等待结束后显式识别反爬挑战页，避免继续解析空页面后把拦截误报为普通 partial。
-                        final_url = str(page.url or "")
-                        page_title = str(page.title() or "")
-                        body_text_length = int(page.evaluate(
-                            "() => ((document.body && document.body.innerText) || '').trim().length"
-                        ) or 0)
+                        state, state_exc = _read_final_page_state(page, sku)
+                        if state is None:
+                            fallback_url = ""
+                            try:
+                                fallback_url = str(getattr(page, "url", "") or "")
+                            except Exception:  # noqa: BLE001 - 读取失败时仅用于兜底判定
+                                fallback_url = ""
+                            if "__rr" in fallback_url.lower() or "challenge" in fallback_url.lower():
+                                blocked_reason = "Ozon 反爬挑战页拦截（页面重定向至验证地址）"
+                                results[sku] = _empty_enrichment(sku, "blocked", blocked_reason)
+                                logger.warning(
+                                    "[OzonEnricher] SKU %s 补全被拦截 status=blocked (耗时 %dms): %s",
+                                    sku, int((time.time() - t0) * 1000), blocked_reason,
+                                )
+                                continue
+                            reason = _user_facing_failure_reason(state_exc)
+                            results[sku] = _empty_enrichment(sku, "failed", reason)
+                            logger.warning(
+                                "[OzonEnricher] SKU %s 抓取失败 status=failed: %s（技术细节: %s）",
+                                sku, reason, state_exc,
+                            )
+                            continue
+                        final_url, page_title, body_text_length = state
                         blocked_reason = _detect_antibot_challenge(
                             final_url, page_title, widget_count, body_text_length
                         )
@@ -501,7 +667,7 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                         })()
                         """.replace("__SKU__", sku).replace("__PARSER__", _PAGE_PARSE_SCRIPT)
 
-                        raw_json = page.evaluate(js_runner)
+                        raw_json = _evaluate_with_navigation_retry(page, js_runner, sku)
                         item_data = json.loads(raw_json)
                         has_images = bool(item_data.get("images"))
                         has_detail = bool(
@@ -537,7 +703,9 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                             )
                     except Exception as exc:
                         logger.warning("[OzonEnricher] SKU %s 抓取失败 status=failed: %s", sku, exc)
-                        results[sku] = _empty_enrichment(sku, "failed", str(exc))
+                        results[sku] = _empty_enrichment(
+                            sku, "failed", _user_facing_failure_reason(exc)
+                        )
         except Exception as e:
             logger.warning(
                 "[OzonEnricher] 浏览器上下文启动或运行异常 status=error skus=%s: %s",
@@ -545,6 +713,8 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
             )
             for sku in clean_skus:
                 if sku not in results:
-                    results[sku] = _empty_enrichment(sku, "error", str(e))
+                    results[sku] = _empty_enrichment(
+                        sku, "error", _BROWSER_CONTEXT_ERROR_REASON
+                    )
 
     return results
