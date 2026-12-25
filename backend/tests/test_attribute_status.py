@@ -834,8 +834,18 @@ def test_selection_import_without_characteristics_still_persists_baseline(
     )
     db_session.commit()
 
+    # 补全结果有效（有图/描述/标签）但没有 characteristics：仍应入库并注入发布基线
+    enriched_without_characteristics = {
+        "5068825423": {
+            "status": "success",
+            "images": ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"],
+            "description": REAL_DESCRIPTION,
+            "tags": ["#edc"],
+        }
+    }
     converted = selection_service.assets_to_catalog(
-        db_session, [asset.id], enrich=False, enriched_by_sku={}
+        db_session, [asset.id], enrich=False,
+        enriched_by_sku=enriched_without_characteristics,
     )
     assert converted["converted"] == 1
     product_id = converted["products"][0]["productId"]
@@ -850,8 +860,9 @@ def test_selection_import_without_characteristics_still_persists_baseline(
     assert all(attr.get("id") is not None for attr in stored["attributes"])
 
     detail = catalog_service.get_product_detail(db_session, product_id)
-    assert detail["attributeStatus"] == "action"
-    assert any("缺少商品详情" in reason for reason in detail["attributeStatusReasons"]), detail
+    # 有效补全（有图/描述/标签）但无 characteristics：仍落库并注入发布基线；
+    # 完全无详情的底稿已由导入拦截挡住，不再进入采集箱（见 test_selection_import_guard）。
+    assert detail["attributeStatus"] == "complete", detail
 
 
 def test_assets_publish_import_applies_same_mapping_persistence(
