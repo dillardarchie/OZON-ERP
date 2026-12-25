@@ -918,7 +918,7 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
     }
 
 
-def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"):
+def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon", collect_mode: str = "camoufox"):
     """后台执行批量导入，HTTP 接口立即返回 jobId，避免大批量补全超时。"""
     from ...core.database import session_scope
     from ...core.jobs import jobs
@@ -937,11 +937,25 @@ def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"
             skus = [str(row.competitor_sku).strip() for row in rows if str(row.competitor_sku or "").strip()]
 
         enriched_by_sku = {}
+        verification_summary = []
         if enrich and skus:
             report_progress(0, len(selected_ids), {"stage": "enriching", "message": f"正在补全 {len(skus)} 个商品详情"})
             try:
-                from ...shared.ozon_enricher import batch_fetch_product_details
-                enriched_by_sku = batch_fetch_product_details(skus)
+                from .enrichment import provider_for_mode
+                def on_state(stage, verification):
+                    if stage != "waiting_verification":
+                        return
+                    value = verification.model_dump(by_alias=True) if hasattr(verification, "model_dump") else dict(verification or {})
+                    verification_summary.append(value)
+                    report_progress(0, len(selected_ids), {
+                        "stage": stage,
+                        "message": value.get("message") or "等待浏览器人工验证",
+                        "verification": value,
+                        "processed": 0,
+                        "total": len(skus),
+                        "currentSku": value.get("sku"),
+                    })
+                enriched_by_sku = provider_for_mode(collect_mode).fetch(skus, on_state=on_state)
             except Exception as exc:  # 单次抓取故障回退资产底稿导入
                 import logging
                 logging.getLogger("erp.selection").warning("[assets_to_catalog_job] 补全引擎异常（降级回退）: %s", exc)
@@ -952,6 +966,9 @@ def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"
                 worker_session, selected_ids, enrich=False, platform=platform,
                 enriched_by_sku=enriched_by_sku,
             )
+        result["collectMode"] = collect_mode
+        if verification_summary:
+            result["verificationSummary"] = verification_summary
         report_progress(len(selected_ids), len(selected_ids), result)
         return result
 

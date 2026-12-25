@@ -18,6 +18,7 @@ from alembic import context  # noqa: E402
 from erp.core.config import SCHEMA_NAME, database_url  # noqa: E402
 from erp.core.database import Base, engine  # noqa: E402
 from erp.modules.media import models as media_models  # noqa: F401,E402
+from erp.modules.patrol import models as patrol_models  # noqa: F401,E402
 from erp.modules.selection import models as selection_models  # noqa: F401,E402
 from erp.modules.template import models as template_models  # noqa: F401,E402
 from erp.modules.content_optimizer import models as content_optimizer_models  # noqa: F401,E402
