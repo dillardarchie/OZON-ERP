@@ -171,7 +171,7 @@ def delete_assets(body: IdsRequest, session: Session = Depends(get_session)):
 @router.post("/assets/to-catalog", summary="把资产转入采集箱（生成商品草稿，返回商品ID）")
 def assets_to_catalog(body: ToCatalogRequest):
     """将导入放入后台任务，避免买家详情抓取占住 HTTP 请求直到客户端超时。"""
-    return service.submit_assets_to_catalog(body.ids, enrich=body.enrich)
+    return service.submit_assets_to_catalog(body.ids, enrich=body.enrich, collect_mode=body.collectMode)
 
 
 @router.post("/assets/publish", summary="从资产库直接批量上架（自动转采集箱并发布，支持多店铺分配）")

@@ -119,6 +119,13 @@ class JobStore:
         }
         if partial_result is not None:
             changes["partial_result"] = partial_result
+            if isinstance(partial_result, dict) and partial_result.get("stage"):
+                stage = partial_result.get("stage")
+                if stage == "waiting_verification":
+                    changes["status"] = "waiting_verification"
+                    changes["message"] = partial_result.get("message") or "等待浏览器人工验证"
+                else:
+                    changes["status"] = "running"
         self.update(
             job_id,
             persist=completed == total or completed % 10 == 0,

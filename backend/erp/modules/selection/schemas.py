@@ -83,6 +83,7 @@ class IdsRequest(StrictModel):
 class ToCatalogRequest(StrictModel):
     ids: list[str] = Field(min_length=1, max_length=500)
     enrich: bool = True
+    collectMode: Literal["camoufox", "browser_tab"] = "camoufox"
 
 
 class InquiryConfigBody(StrictModel):
