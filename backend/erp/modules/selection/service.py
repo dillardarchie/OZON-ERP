@@ -940,21 +940,43 @@ def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"
         verification_summary = []
         if enrich and skus:
             report_progress(0, len(selected_ids), {"stage": "enriching", "message": f"正在补全 {len(skus)} 个商品详情"})
+            current = {"processed": 0, "currentSku": None}
+
+            def _index_of(sku_value):
+                if sku_value in skus:
+                    return skus.index(sku_value)
+                return current["processed"]
+
             try:
                 from .enrichment import provider_for_mode
                 def on_state(stage, verification):
-                    if stage != "waiting_verification":
+                    if stage == "waiting_verification":
+                        value = verification.model_dump(by_alias=True) if hasattr(verification, "model_dump") else dict(verification or {})
+                        verification_summary.append(value)
+                        sku_value = value.get("sku") or current["currentSku"]
+                        processed = _index_of(sku_value)
+                        current["processed"] = processed
+                        current["currentSku"] = sku_value
+                        report_progress(processed, len(selected_ids), {
+                            "stage": stage,
+                            "message": value.get("message") or "等待浏览器人工验证",
+                            "verification": value,
+                            "processed": processed,
+                            "total": len(skus),
+                            "currentSku": sku_value,
+                        })
                         return
-                    value = verification.model_dump(by_alias=True) if hasattr(verification, "model_dump") else dict(verification or {})
-                    verification_summary.append(value)
-                    report_progress(0, len(selected_ids), {
-                        "stage": stage,
-                        "message": value.get("message") or "等待浏览器人工验证",
-                        "verification": value,
-                        "processed": 0,
-                        "total": len(skus),
-                        "currentSku": value.get("sku"),
-                    })
+                    if stage in {"collecting", "running"}:
+                        info = verification if isinstance(verification, dict) else {}
+                        processed = int(info.get("processed", current["processed"]))
+                        current["processed"] = processed
+                        current["currentSku"] = info.get("currentSku") or current["currentSku"]
+                        report_progress(processed, len(selected_ids), {
+                            "stage": "collecting",
+                            "processed": processed,
+                            "total": info.get("total", len(skus)),
+                            "currentSku": current["currentSku"],
+                        })
                 enriched_by_sku = provider_for_mode(collect_mode).fetch(skus, on_state=on_state)
             except Exception as exc:  # 单次抓取故障回退资产底稿导入
                 import logging

@@ -25,8 +25,12 @@ class BrowserTabEnrichmentProvider:
     def fetch(self, skus: list[str], on_state=None) -> dict[str, dict]:
         port = self.port or self.port_factory()
         results: dict[str, dict] = {}
-        for sku in skus:
+        total = len(skus)
+        for index, sku in enumerate(skus):
             spec = TabJobSpec(url=f"https://www.ozon.ru/product/{sku}/", extract_script_id="ozon_product", close_on_finish=True)
+            if on_state is not None:
+                # processed 表示当前 SKU 之前已处理的商品数（0 起始），前端据此显示“第 x/y 个商品”。
+                on_state("collecting", {"processed": index, "total": total, "currentSku": sku})
             def state(stage, verification, current_sku=sku):
                 if on_state is not None:
                     on_state(stage, verification)

@@ -146,3 +146,116 @@ def test_waiting_verification_job_status_recovers_to_running(tmp_path):
 
 def test_default_provider_remains_camoufox():
     assert isinstance(CamoufoxEnrichmentProvider(), CamoufoxEnrichmentProvider)
+
+
+def test_browser_tab_provider_emits_collecting_progress_for_each_sku():
+    port = _FakePort({"111": _complete_result("111"), "222": _complete_result("222")})
+    events = []
+    result = BrowserTabEnrichmentProvider(port=port).fetch(
+        ["111", "222"], on_state=lambda stage, value: events.append((stage, value))
+    )
+    assert result["111"]["status"] == "success"
+    assert result["222"]["status"] == "success"
+    assert events == [
+        ("collecting", {"processed": 0, "total": 2, "currentSku": "111"}),
+        ("collecting", {"processed": 1, "total": 2, "currentSku": "222"}),
+    ]
+
+
+def test_submit_reports_waiting_verification_processed_index_and_recovery(api_env, db_session, monkeypatch):
+    _forbid_network(monkeypatch)
+    _seed_category(db_session)
+    first = _create_selection_asset(db_session, asset_id="asset-tab-1", sku="111", offer_id="777000111")
+    second = _create_selection_asset(db_session, asset_id="asset-tab-2", sku="222", offer_id="777000112")
+    db_session.commit()
+    seen_skus = []
+
+    class StatefulProvider:
+        def fetch(self, skus, on_state=None):
+            seen_skus.extend(skus)
+            assert len(skus) == 2
+            on_state("collecting", {"processed": 0, "total": 2, "currentSku": skus[0]})
+            on_state(
+                "waiting_verification",
+                TabVerification(
+                    need_human=True, reason="antibot_challenge", message="请在浏览器标签页中完成 Ozon 验证",
+                    sku=skus[0], tab_url=f"https://www.ozon.ru/product/{skus[0]}/",
+                ),
+            )
+            # 人工验证通过：浏览器标签页恢复 READY，作业退出 waiting_verification。
+            on_state("running", None)
+            on_state("collecting", {"processed": 1, "total": 2, "currentSku": skus[1]})
+            return {sku: {"sku": sku, **_enriched_payload()} for sku in skus}
+
+    monkeypatch.setattr("erp.modules.selection.enrichment.provider_for_mode", lambda mode: StatefulProvider())
+    jobs = _SyncJobs()
+    monkeypatch.setattr("erp.core.jobs.jobs", jobs)
+
+    submitted = selection_service.submit_assets_to_catalog([first.id, second.id], collect_mode="browser_tab")
+    result = jobs.results[submitted["jobId"]]
+    assert result["converted"] == 2
+    assert result["collectMode"] == "browser_tab"
+    assert len(result["verificationSummary"]) == 1
+    assert result["verificationSummary"][0]["needHuman"] is True
+    assert result["verificationSummary"][0]["sku"] == seen_skus[0]
+
+    waiting = [item for item in jobs.progress if item and item.get("stage") == "waiting_verification"]
+    assert len(waiting) == 1
+    assert waiting[0]["processed"] == 0
+    assert waiting[0]["total"] == 2
+    assert waiting[0]["currentSku"] == seen_skus[0]
+    assert waiting[0]["verification"]["reason"] == "antibot_challenge"
+    assert waiting[0]["message"] == "请在浏览器标签页中完成 Ozon 验证"
+
+    collecting = [item for item in jobs.progress if item and item.get("stage") == "collecting"]
+    # 首个 SKU 开始 → 验证通过恢复 → 第二个 SKU 开始
+    assert [item["processed"] for item in collecting] == [0, 0, 1]
+    assert [item["currentSku"] for item in collecting] == [seen_skus[0], seen_skus[0], seen_skus[1]]
+    assert all(item["total"] == 2 for item in collecting)
+
+
+def test_orca_browser_tab_port_emits_ready_recovery_after_human_verification():
+    from types import SimpleNamespace
+
+    from erp.shared.browser_tab import TabJobSpec
+    from erp.shared.browser_tab.client import OrcaBrowserTabPort
+    from erp.shared.browser_tab_bridge import TabState
+
+    class FakeBridge:
+        def __init__(self):
+            self.on_state = None
+            self.closed = []
+
+        def open_product_tab(self, *, url):
+            self.url = url
+            return SimpleNamespace(page_id="page-1")
+
+        def wait_until_ready(self, page_id, *, expected_sku, ready_timeout, human_timeout):
+            snapshot = SimpleNamespace(url=self.url)
+            self.on_state(TabState.OPENING, snapshot)
+            self.on_state(TabState.WAITING_HUMAN, snapshot)
+            self.on_state(TabState.OPENING, snapshot)
+            self.on_state(TabState.READY, snapshot)
+            return snapshot
+
+        def extract_product(self, page_id, sku):
+            return {"sku": sku, "images": ["https://cdn.example/1.jpg"], "description": "desc", "tags": ["t"]}
+
+        def close_tab(self, page_id):
+            self.closed.append(page_id)
+
+    bridge = FakeBridge()
+    port = OrcaBrowserTabPort(bridge_factory=lambda: bridge, human_timeout=1)
+    events = []
+    result = port.run_job(
+        TabJobSpec(url="https://www.ozon.ru/product/5068825422/"),
+        on_state=lambda stage, value: events.append((stage, value)),
+    )
+    assert result.ok is True
+    assert result.status == "success"
+    assert [stage for stage, _ in events] == ["waiting_verification", "running"]
+    assert events[0][1].need_human is True
+    assert events[0][1].sku == "5068825422"
+    assert events[0][1].tab_url == "https://www.ozon.ru/product/5068825422/"
+    assert events[1][1] is None
+    assert bridge.closed == ["page-1"]

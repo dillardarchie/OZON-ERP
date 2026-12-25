@@ -33,13 +33,18 @@ class OrcaBrowserTabPort:
         handle = None
 
         def state_cb(state: TabState, snapshot: Any = None) -> None:
-            if state is TabState.WAITING_HUMAN and on_state is not None:
+            if on_state is None:
+                return
+            if state is TabState.WAITING_HUMAN:
                 verification = TabVerification(
                     need_human=True, reason="antibot_challenge",
                     message="请在浏览器标签页中完成 Ozon 验证", sku=sku,
                     tab_url=getattr(snapshot, "url", None),
                 )
                 on_state("waiting_verification", verification)
+            elif state is TabState.READY:
+                # 人工验证通过后恢复普通采集状态，让等待中的作业退出 waiting_verification。
+                on_state("running", None)
 
         bridge = self.bridge_factory()
         bridge.on_state = state_cb
