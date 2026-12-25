@@ -146,6 +146,19 @@ def _reconcile_store_metrics_jobs() -> None:
 
 
 @app.on_event("startup")
+def _reconcile_patrol_jobs() -> None:
+    try:
+        from .core.database import session_factory
+        from .modules.patrol import jobs
+
+        count = jobs.mark_interrupted(session_factory())
+        if count:
+            print(f"[巡查跟卖] ERP 重启核对：{count} 个任务标记为中断")
+    except Exception as exc:  # 升级前的数据库可能尚无巡查表
+        print(f"[巡查跟卖] 启动核对跳过：{type(exc).__name__}")
+
+
+@app.on_event("startup")
 def _start_publish_poller() -> None:
     """后台定时轮询处理中的发布任务。
 
