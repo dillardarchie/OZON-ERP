@@ -1382,3 +1382,43 @@ describe('跟卖保护抽屉 · 关闭确认与打开接续进度', () => {
     expect(logLines(wrapper).length).toBe(0)
   })
 })
+
+describe('跟卖保护抽屉 · 售价币种换算与刷新边界', () => {
+  it('按行 currencyCode 展示：RUB 行主值 ₽、副值按 rubPerCny 换算人民币', async () => {
+    listRows = [
+      { ...LIST_ROWS[0], id: 31, price: 100, currencyCode: 'RUB' },
+      { ...LIST_ROWS[0], id: 32, price: 100, currencyCode: 'CNY' },
+      { ...LIST_ROWS[0], id: 33, price: 100, currencyCode: null },
+    ]
+    listTotal = listRows.length
+    const wrapper = await openDrawer()
+    const rows = kickRows(wrapper)
+    expect(rows[0].find('.pt-kick-price').text()).toBe('₽100')
+    expect(rows[0].find('.pt-kick-price-sub').text()).toBe('¥8.00')
+    expect(rows[1].find('.pt-kick-price').text()).toBe('¥100')
+    expect(rows[1].find('.pt-kick-price-sub').text()).toBe('1250.00 ₽')
+    expect(rows[2].find('.pt-kick-price').text()).toBe('¥100')
+    expect(rows[2].find('.pt-kick-price-sub').text()).toBe('1250.00 ₽')
+  })
+
+  it('RUB 行缺少 rubPerCny 时副值显示 — ¥，不误按人民币乘汇率', async () => {
+    listRows = [{ ...LIST_ROWS[0], id: 31, price: 100, currencyCode: 'RUB' }]
+    listTotal = 1
+    const wrapper = await openDrawer({ exchangeRate: { rubPerCny: null, cnyPerRub: 12.5 } })
+    const row = kickRows(wrapper)[0]
+    expect(row.find('.pt-kick-price').text()).toBe('₽100')
+    expect(row.find('.pt-kick-price-sub').text()).toBe('— ¥')
+  })
+
+  it('刷新：ok 但 patrolNumber 为 null 时清空旧数量，不保留陈旧值', async () => {
+    listRows = [{ ...LIST_ROWS[0], id: 11, patrolNumber: 2 }]
+    listTotal = 1
+    const wrapper = await openDrawer()
+    expect(kickRows(wrapper)[0].find('.pt-kick-count').text()).toBe('2')
+    setPost('/api/patrol/kick/refresh-counts', { items: [{ id: 11, ok: true, patrolNumber: null }] })
+    await button(wrapper, '刷新').trigger('click')
+    await flushMicro()
+    expect(kickRows(wrapper)[0].find('.pt-kick-count').exists()).toBe(false)
+    expect(kickRows(wrapper)[0].find('.pt-muted').text()).toBe('—')
+  })
+})

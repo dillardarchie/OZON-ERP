@@ -32,6 +32,21 @@ const BASE = '/api/patrol'
 
 type QueryParams = Record<string, string | number | boolean | null | undefined>
 
+/** 前端排序字段（patrol_min / patrol_max）→ 后端契约字段（patrolMin / patrolMax） */
+const SORT_BY_MAP: Record<string, string> = {
+  patrol_min: 'patrolMin',
+  patrol_max: 'patrolMax',
+}
+
+function normalizeProductQuery(params: PatrolProductsQuery): QueryParams {
+  const out: QueryParams = { ...(params as QueryParams) }
+  if (out.sortBy) {
+    const mapped = SORT_BY_MAP[String(out.sortBy)]
+    if (mapped) out.sortBy = mapped
+  }
+  return out
+}
+
 /** 去掉空字符串 / null / undefined 的查询参数 */
 export function compactParams(params: QueryParams): Record<string, string | number | boolean> {
   const out: Record<string, string | number | boolean> = {}
@@ -74,7 +89,7 @@ export async function getProducts(
   signal?: AbortSignal,
 ): Promise<PatrolProductsResponse> {
   const { data } = await http.get(`${BASE}/products`, {
-    params: compactParams(params as QueryParams),
+    params: compactParams(normalizeProductQuery(params)),
     signal,
   })
   return {
@@ -181,8 +196,10 @@ export interface ExportResult {
 export async function exportProducts(
   body: { scope: 'selected'; ids: PatrolId[] } | { scope: 'all'; query?: PatrolProductsQuery },
 ): Promise<ExportResult> {
+  const payload =
+    body.scope === 'all' && body.query ? { ...body, query: normalizeProductQuery(body.query) } : body
   try {
-    const res = await http.post(`${BASE}/products/export`, body, {
+    const res = await http.post(`${BASE}/products/export`, payload, {
       responseType: 'blob',
       timeout: 300_000,
     })

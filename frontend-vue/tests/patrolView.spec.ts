@@ -500,7 +500,7 @@ describe('巡查跟卖主页面 · 筛选 / 分页 / 排序 / 页签', () => {
     await wrapper.find('input[aria-label="商品名称"]').setValue('abc')
     await wrapper.find('button[title="跟卖最低价升序"]').trigger('click')
     await flushMicro()
-    expect(lastGetParams('/api/patrol/products').sortBy).toBe('patrol_min')
+    expect(lastGetParams('/api/patrol/products').sortBy).toBe('patrolMin')
 
     await button(wrapper, '重置').trigger('click')
     await flushMicro()
@@ -550,13 +550,13 @@ describe('巡查跟卖主页面 · 筛选 / 分页 / 排序 / 页签', () => {
     const wrapper = await mountView()
     await wrapper.find('button[title="跟卖最低价升序"]').trigger('click')
     await flushMicro()
-    expect(lastGetParams('/api/patrol/products')).toMatchObject({ sortBy: 'patrol_min', sortDir: 'asc' })
+    expect(lastGetParams('/api/patrol/products')).toMatchObject({ sortBy: 'patrolMin', sortDir: 'asc' })
     await wrapper.find('button[title="跟卖最低价升序"]').trigger('click')
     await flushMicro()
     expect(lastGetParams('/api/patrol/products').sortBy).toBeUndefined()
     await wrapper.find('button[title="跟卖最高价降序"]').trigger('click')
     await flushMicro()
-    expect(lastGetParams('/api/patrol/products')).toMatchObject({ sortBy: 'patrol_max', sortDir: 'desc' })
+    expect(lastGetParams('/api/patrol/products')).toMatchObject({ sortBy: 'patrolMax', sortDir: 'desc' })
   })
 
   it('分页：切换页码、每页条数与跳页', async () => {
@@ -1289,5 +1289,18 @@ describe('巡查跟卖主页面 · 任务监控', () => {
     await flushMicro()
     expect(lastGetParams('/api/patrol/monitor/tasks').pageNum).toBe(2)
     expect(wrapper.find('.pt-monitor__page-info').text()).toBe('2 / 3')
+  })
+})
+
+describe('巡查跟卖主页面 · 导出排序契约', () => {
+  it('导出全部被跟：排序字段按后端契约映射为 patrolMin/patrolMax', async () => {
+    const wrapper = await mountView()
+    await wrapper.find('button[title="跟卖最高价降序"]').trigger('click')
+    await flushMicro()
+    await button(wrapper, '导出全部被跟').trigger('click')
+    await flushMicro()
+    const body = lastPostBody('/api/patrol/products/export')
+    expect(body.scope).toBe('all')
+    expect(body.query).toMatchObject({ page: 1, pageSize: 10, status: 'ALL', sortBy: 'patrolMax', sortDir: 'desc' })
   })
 })

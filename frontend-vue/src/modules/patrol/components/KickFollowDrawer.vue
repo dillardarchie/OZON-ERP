@@ -37,8 +37,10 @@ import {
   cnyToRub,
   DEFAULT_APPEAL_TEXT,
   exchangeRateCnyPerRub,
+  exchangeRateRubPerCny,
   extractErrorText,
   formatLogTime,
+  formatPatrolPriceCny,
   kickConfigSummary,
   kickLabel,
   KICK_CONFIG_STORAGE_KEY,
@@ -188,6 +190,7 @@ function onConfirmCancel() {
 /* ----------------------------- 计算属性 ----------------------------- */
 
 const cnyPerRub = computed(() => exchangeRateCnyPerRub(rate.value))
+const rubPerCny = computed(() => exchangeRateRubPerCny(rate.value))
 const shopOptions = computed(() => shops.value.map((shop) => ({ value: shop.id, label: shopLabel(shop) })))
 const selectedKickRows = computed(() => list.value.filter((row) => isKickSelected(row.id)))
 const allKickSelected = computed(
@@ -270,7 +273,7 @@ async function refreshCounts() {
       if (item.ok) {
         okCount += 1
         const row = list.value.find((r) => String(r.id) === String(item.id))
-        if (row) row.patrolNumber = item.patrolNumber ?? row.patrolNumber
+        if (row) row.patrolNumber = item.patrolNumber ?? null
       }
     }
     if (items.length > 0 && okCount === 0) {
@@ -469,7 +472,23 @@ function ozonUrl(row: KickRow): string {
   return `https://www.ozon.ru/product/${row.sku}`
 }
 
-function kickRub(row: KickRow): string {
+function kickCurrency(row: KickRow): string {
+  return String(row.currencyCode || 'CNY').toUpperCase()
+}
+
+/** 清单售价主值：按行币种显示（RUB 行显示 ₽，其余按人民币 ¥） */
+function kickMainPrice(row: KickRow): string {
+  if (row.price == null || row.price === '') return '—'
+  return `${kickCurrency(row) === 'RUB' ? '₽' : '¥'}${row.price}`
+}
+
+/** 清单售价换算值：RUB 行换算为人民币，CNY 行换算为卢布 */
+function kickSubPrice(row: KickRow): string {
+  if (row.price == null || row.price === '') return '—'
+  if (kickCurrency(row) === 'RUB') {
+    const cny = formatPatrolPriceCny(row.price, rubPerCny.value)
+    return cny === '—' ? '— ¥' : cny
+  }
   const value = cnyToRub(row.price, cnyPerRub.value)
   return value ? `${value} ₽` : '— ₽'
 }
@@ -971,8 +990,8 @@ onBeforeUnmount(() => {
                     <td>
                       <div class="pt-cell">
                         <template v-if="row.price != null && row.price !== ''">
-                          <div class="pt-kick-price">¥{{ row.price }}</div>
-                          <div class="pt-kick-price-sub">{{ kickRub(row) }}</div>
+                          <div class="pt-kick-price">{{ kickMainPrice(row) }}</div>
+                          <div class="pt-kick-price-sub">{{ kickSubPrice(row) }}</div>
                         </template>
                         <span v-else class="pt-muted">—</span>
                       </div>
