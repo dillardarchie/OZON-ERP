@@ -25,6 +25,7 @@ import {
   Package,
   MessageSquare,
   Plus,
+  Radar,
   Receipt,
   Search,
   Settings,
@@ -64,6 +65,7 @@ const ICONS: Record<string, Component> = {
   'message-square': MessageSquare,
   'shield-alert': ShieldAlert,
   'shield-off': ShieldOff,
+  radar: Radar,
   tag: Tag,
   bot: Bot,
   'x-circle': XCircle,
@@ -224,7 +226,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeydown))
     ></div>
 
     <!-- 内容区 -->
-    <div class="relative flex flex-col flex-1 overflow-x-hidden overflow-y-auto" :class="{ 'online-workspace': route.path === '/online-products' }">
+    <div class="relative flex flex-col flex-1 overflow-x-hidden overflow-y-auto" :class="{ 'online-workspace': route.path === '/online-products' || route.path === '/patrol' }">
       <header
         class="sticky top-0 z-30 flex w-full items-center justify-between gap-4 border-b border-gray-200 bg-white/90 backdrop-blur-xl px-4 py-3.5 lg:px-6"
         id="header"
