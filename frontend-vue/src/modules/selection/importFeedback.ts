@@ -16,11 +16,52 @@ export interface CatalogImportSkip {
   error?: string
 }
 
+export type CatalogCollectMode = 'camoufox' | 'browser_tab'
+
+export interface CatalogImportVerification {
+  needHuman?: boolean
+  reason?: string
+  message?: string
+  sku?: string
+  tabUrl?: string
+}
+
+export interface CatalogImportPartialResult {
+  stage?: string
+  message?: string
+  processed?: number
+  total?: number
+  currentSku?: string
+  verification?: CatalogImportVerification
+}
+
+export interface CatalogImportJob {
+  id?: string
+  status?: string
+  progress?: number
+  message?: string
+  result?: CatalogImportResult
+  error?: string
+  partial_result?: CatalogImportPartialResult
+}
+
+export interface CatalogImportProgress {
+  stage: string
+  message: string
+  waitingVerification: boolean
+  verification: CatalogImportVerification | null
+}
+
 export interface CatalogImportResult {
+  status?: string
+  jobId?: string
+  total?: number
   converted?: number
   skipped?: number
   products?: CatalogImportProduct[]
   skippedProducts?: CatalogImportSkip[]
+  collectMode?: string
+  verificationSummary?: unknown
 }
 
 export interface CatalogImportFeedback {
@@ -29,6 +70,93 @@ export interface CatalogImportFeedback {
 }
 
 const AUTO_COMPLETE_NOTE = '已自动补全买家前台高清图、长描述与标签'
+export const CATALOG_WAIT_VERIFICATION_MESSAGE = '请在 Orca 浏览器标签页中完成 Ozon 验证，完成后自动继续'
+
+const STAGE_PROGRESS_LABEL: Record<string, string> = {
+  enriching: '正在补全',
+  collecting: '正在采集',
+  parsing: '正在解析',
+}
+
+const STAGE_DEFAULT_MESSAGE: Record<string, string> = {
+  queued: '任务已排队，等待开始…',
+  enriching: '正在补全商品详情…',
+  collecting: '正在采集商品…',
+  parsing: '正在解析采集结果…',
+  done: '导入完成',
+  failed: '导入失败',
+}
+
+function toCount(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const count = Number(value)
+  return Number.isFinite(count) && count >= 0 ? Math.floor(count) : null
+}
+
+function stageFromJobStatus(status: string): string {
+  if (status === 'completed') return 'done'
+  if (status === 'failed' || status === 'interrupted') return 'failed'
+  if (status === 'queued') return 'queued'
+  if (status === 'waiting_verification') return 'waiting_verification'
+  if (status === 'running') return 'collecting'
+  return status || 'queued'
+}
+
+/**
+ * 把后台任务（GET /api/jobs/{id}）的 status 与 partial_result 归一化为前端进度描述。
+ * waiting_verification 时返回 waitingVerification=true 与 verification 明细，供持久提示条使用。
+ */
+export function describeCatalogImportProgress(job: CatalogImportJob | null | undefined): CatalogImportProgress {
+  const data = job || {}
+  const status = String(data.status || '').trim()
+  const partial = data.partial_result && typeof data.partial_result === 'object' ? data.partial_result : {}
+  const partialStage = String(partial.stage || '').trim()
+  const waitingVerification = status === 'waiting_verification' || partialStage === 'waiting_verification'
+  const rawVerification = partial.verification && typeof partial.verification === 'object'
+    ? partial.verification
+    : null
+
+  if (waitingVerification) {
+    const verification: CatalogImportVerification = {
+      ...(rawVerification || {}),
+      needHuman: rawVerification?.needHuman !== false,
+    }
+    const detail = String(verification.message || partial.message || data.message || '').trim()
+    return {
+      stage: 'waiting_verification',
+      message: detail || CATALOG_WAIT_VERIFICATION_MESSAGE,
+      waitingVerification: true,
+      verification,
+    }
+  }
+
+  const stage = partialStage || stageFromJobStatus(status)
+  const processed = toCount(partial.processed)
+  const total = toCount(partial.total)
+  const currentSku = String(partial.currentSku || rawVerification?.sku || '').trim()
+
+  let message = String(partial.message || '').trim()
+  if (!message) {
+    const label = STAGE_PROGRESS_LABEL[stage]
+    if (label && currentSku) {
+      const index = total != null && total > 0
+        ? `第 ${Math.min(total, (processed ?? 0) + 1)}/${total} 个商品`
+        : '商品'
+      message = `${label}${index}：SKU ${currentSku}`
+    } else if (label && total != null && total > 0) {
+      message = `${label}商品（${processed ?? 0}/${total}）`
+    } else {
+      message = STAGE_DEFAULT_MESSAGE[stage] || (status === 'running' ? '正在导入采集箱…' : '')
+    }
+  }
+
+  return {
+    stage,
+    message,
+    waitingVerification: false,
+    verification: rawVerification,
+  }
+}
 
 function skipReasons(result: CatalogImportResult): string[] {
   const raw = (result.skippedProducts || [])
