@@ -335,6 +335,46 @@ def _resolve_camoufox_executable() -> str | None:
     return None
 
 
+def _empty_enrichment(sku: str, status: str, error: str = "") -> dict[str, Any]:
+    """构造非成功状态的空补全结果（字段齐全，调用方可安全降级）。"""
+    result: dict[str, Any] = {
+        "sku": sku,
+        "status": status,
+        "images": [],
+        "videos": [],
+        "videoCovers": [],
+        "title": "",
+        "roofTitle": "",
+        "categoryPath": "",
+        "description": "",
+        "tags": [],
+        "characteristics": [],
+    }
+    if error:
+        result["error"] = error
+    return result
+
+
+def _detect_antibot_challenge(url: str, title: str, widget_count: int, body_text_length: int) -> str | None:
+    """识别 Ozon 反爬挑战/未注水页面。
+
+    返回可读拦截原因；正常页面返回 None。判定条件：
+      - 最终 URL 含 ``__rr`` 或 ``challenge``（Ozon 反爬跳转参数/验证页）；
+      - 页面 title 含 ``Antibot`` / ``challenge``；
+      - 等待结束后 ``state-*`` 商品数据节点数为 0 且页面正文为空。
+    """
+    url_text = str(url or "").lower()
+    title_text = str(title or "").lower()
+    if "__rr" in url_text or "challenge" in url_text:
+        return "Ozon 反爬挑战页拦截（页面重定向至验证地址）"
+    if "antibot" in title_text or "challenge" in title_text:
+        title_display = str(title or "").strip() or "unknown"
+        return f"Ozon 反爬挑战页拦截（页面标题: {title_display}）"
+    if int(widget_count or 0) <= 0 and int(body_text_length or 0) <= 0:
+        return "Ozon 反爬挑战页拦截（页面无商品数据节点且内容为空）"
+    return None
+
+
 def fetch_product_full_detail(sku: str, timeout_sec: int = 35) -> dict[str, Any]:
     """单条 SKU 买家全量多模态数据补全。失败时安全返回空包，不抛出异常。"""
     res = batch_fetch_product_details([sku], timeout_sec=timeout_sec)
@@ -361,8 +401,14 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
 
     exe = _resolve_camoufox_executable()
     if not exe:
-        logger.warning("[OzonEnricher] 未找到 Camoufox 执行文件，跳过买家详情抓取，使用已有底稿")
-        return {s: {"sku": s, "status": "no_browser", "images": [], "videos": [], "description": "", "tags": [], "characteristics": []} for s in clean_skus}
+        logger.warning(
+            "[OzonEnricher] 未找到 Camoufox 执行文件 status=no_browser skus=%s，跳过买家详情抓取，使用已有底稿",
+            ",".join(clean_skus),
+        )
+        return {
+            s: _empty_enrichment(s, "no_browser", "未找到 Camoufox 执行文件，无法抓取买家详情")
+            for s in clean_skus
+        }
 
     results: dict[str, dict[str, Any]] = {}
 
@@ -395,12 +441,30 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                             if "challenge" not in page.url and "Antibot" not in page.title():
                                 break
                         # 等待 Ozon 客户端注水完成，确保 DOM 中挂载了核心 state-* 节点
+                        widget_count = 0
                         for _ in range(20):
                             widget_count = page.evaluate("() => document.querySelectorAll('[id^=\"state-\"]').length")
                             if widget_count >= 10:
                                 break
                             page.wait_for_timeout(300)
                         page.wait_for_timeout(400)
+
+                        # 等待结束后显式识别反爬挑战页，避免继续解析空页面后把拦截误报为普通 partial。
+                        final_url = str(page.url or "")
+                        page_title = str(page.title() or "")
+                        body_text_length = int(page.evaluate(
+                            "() => ((document.body && document.body.innerText) || '').trim().length"
+                        ) or 0)
+                        blocked_reason = _detect_antibot_challenge(
+                            final_url, page_title, widget_count, body_text_length
+                        )
+                        if blocked_reason:
+                            results[sku] = _empty_enrichment(sku, "blocked", blocked_reason)
+                            logger.warning(
+                                "[OzonEnricher] SKU %s 补全被拦截 status=blocked (耗时 %dms): %s",
+                                sku, int((time.time() - t0) * 1000), blocked_reason,
+                            )
+                            continue
 
                         js_runner = """
                         (async () => {
@@ -447,8 +511,9 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                             or item_data.get("tags")
                             or item_data.get("characteristics")
                         )
-                        item_data["status"] = "success" if has_images and has_detail else "partial"
-                        if item_data["status"] == "partial":
+                        status = "success" if has_images and has_detail else "partial"
+                        item_data["status"] = status
+                        if status == "partial":
                             missing = []
                             if not has_images:
                                 missing.append("图片")
@@ -457,36 +522,29 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                             item_data["error"] = "补全不完整，缺少：" + "、".join(missing)
                         results[sku] = item_data
                         cost_ms = int((time.time() - t0) * 1000)
-                        logger.info(
-                            "[OzonEnricher] SKU %s 全量补全成功 (耗时 %dms): %d 张大图, %d 个视频, 描述 %d 字, %d 个标签, %d 项特征",
-                            sku, cost_ms, len(item_data.get("images", [])), len(item_data.get("videos", [])),
-                            len(item_data.get("description", "")), len(item_data.get("tags", [])), len(item_data.get("characteristics", []))
-                        )
+                        if status == "success":
+                            logger.info(
+                                "[OzonEnricher] SKU %s 全量补全成功 (耗时 %dms): %d 张大图, %d 个视频, 描述 %d 字, %d 个标签, %d 项特征",
+                                sku, cost_ms, len(item_data.get("images", [])), len(item_data.get("videos", [])),
+                                len(item_data.get("description", "")), len(item_data.get("tags", [])), len(item_data.get("characteristics", []))
+                            )
+                        else:
+                            logger.warning(
+                                "[OzonEnricher] SKU %s 补全不完整 status=%s (耗时 %dms): %s；已获取 %d 张大图, 描述 %d 字, %d 个标签, %d 项特征",
+                                sku, status, cost_ms, item_data.get("error") or "缺少有效内容",
+                                len(item_data.get("images", [])), len(item_data.get("description", "")),
+                                len(item_data.get("tags", [])), len(item_data.get("characteristics", [])),
+                            )
                     except Exception as exc:
-                        logger.warning("[OzonEnricher] SKU %s 抓取失败: %s", sku, exc)
-                        results[sku] = {
-                            "sku": sku,
-                            "status": "failed",
-                            "error": str(exc),
-                            "images": [],
-                            "videos": [],
-                            "description": "",
-                            "tags": [],
-                            "characteristics": [],
-                        }
+                        logger.warning("[OzonEnricher] SKU %s 抓取失败 status=failed: %s", sku, exc)
+                        results[sku] = _empty_enrichment(sku, "failed", str(exc))
         except Exception as e:
-            logger.error("[OzonEnricher] 浏览器上下文启动或运行异常: %s", e)
+            logger.warning(
+                "[OzonEnricher] 浏览器上下文启动或运行异常 status=error skus=%s: %s",
+                ",".join(clean_skus), e,
+            )
             for sku in clean_skus:
                 if sku not in results:
-                    results[sku] = {
-                        "sku": sku,
-                        "status": "error",
-                        "error": str(e),
-                        "images": [],
-                        "videos": [],
-                        "description": "",
-                        "tags": [],
-                        "characteristics": [],
-                    }
+                    results[sku] = _empty_enrichment(sku, "error", str(e))
 
     return results

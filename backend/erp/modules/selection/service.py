@@ -763,13 +763,19 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
 
 
 def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozon", enriched_by_sku=None):
-    """资产 → 采集箱（生成/合并商品草稿，可自动调用补全引擎拉取大图池、描述和标签）。"""
+    """资产 → 采集箱（生成/合并商品草稿，可自动调用补全引擎拉取大图池、描述和标签）。
+
+    ``enrich`` 只控制是否自动抓取补全；是否校验补全结果由 ``enforce_enrich`` 决定：
+    ``enriched_by_sku`` 不为 None（即使为空 dict，如异步导入任务传入）时同样执行
+    “补全未就绪不建草稿”拦截；``assets_publish`` 不传 ``enriched_by_sku`` 时保持旧行为。
+    """
     from ..catalog import service as catalog_service
 
     if not ids:
-        return {"converted": 0, "skipped": 0, "products": []}
+        return {"converted": 0, "skipped": 0, "products": [], "skippedProducts": []}
     assets = session.scalars(select(SelectionAsset).where(SelectionAsset.id.in_(ids))).all()
 
+    enforce_enrich = enrich or enriched_by_sku is not None
     enriched_by_sku = dict(enriched_by_sku or {})
     if enrich and not enriched_by_sku:
         try:
@@ -782,6 +788,7 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
             logging.getLogger("erp.selection").warning("[assets_to_catalog] 补全引擎异常（降级回退）: %s", exc)
 
     products, skipped = [], 0
+    skipped_products = []
     for asset in assets:
         # 获取该资产的所有货源备选列表（选中的排在最前）
         all_sources = session.scalars(select(SelectionSource).where(
@@ -797,30 +804,75 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
         if source is None and all_sources:
             source = all_sources[0]
 
-        enr = enriched_by_sku.get(str(asset.competitor_sku or "").strip())
+        sku = str(asset.competitor_sku or "").strip()
+        enr = enriched_by_sku.get(sku)
 
-        # 方案C默认规则：当开启 enrich 且详情未能有效补全（状态为 failed / error / no_browser / 空内容）时，
-        # 不盲目生成残缺草稿进采集箱，留在智选资产库供卖家重试或查看原因。
-        if enrich:
-            enr_status = (enr and enr.get("status")) or "empty"
-            has_images = bool(enr and enr.get("images"))
+        # 方案C默认规则：详情未能有效补全（status 非 success，含 partial / failed / error /
+        # no_browser / blocked / empty 等，或缺少图片/描述/标签/属性）时，不盲目生成残缺草稿
+        # 进采集箱，留在智选资产库供卖家重试或查看原因。异步导入（enrich=False 但显式传入
+        # enriched_by_sku）同样执行该校验；assets_publish 不传 enriched_by_sku 时保持旧行为。
+        if enforce_enrich:
+            enr_status = str((enr and enr.get("status")) or "empty").strip().lower() or "empty"
+            enr_error = str((enr and enr.get("error")) or "").strip()
+            has_images = bool(enr and any(url for url in (enr.get("images") or [])))
             has_detail = bool(enr and (
-                enr.get("description")
-                or enr.get("richContent")
+                str(enr.get("description") or "").strip()
+                or str(enr.get("richContent") or "").strip()
                 or enr.get("tags")
                 or enr.get("characteristics")
             ))
-            if not (has_images and has_detail) or enr_status in ("failed", "error", "partial", "no_browser", "empty"):
+            if enr_status != "success" or not (has_images and has_detail):
+                missing = []
+                if not has_images:
+                    missing.append("图片")
+                if not has_detail:
+                    missing.append("描述/标签/属性")
+                skip_status = enr_status
+                if enr_status == "success":
+                    skip_status = "partial"
+                if enr_error:
+                    reason = enr_error
+                elif enr_status == "empty":
+                    reason = "未获取到买家详情补全结果，留在资产库待重试"
+                elif missing:
+                    reason = "补全不完整，缺少：" + "、".join(missing) + "，留在资产库待重试"
+                else:
+                    reason = f"买家详情补全未就绪(status={enr_status})，留在资产库待重试"
                 skipped += 1
-                asset.catalog_status = "failed"
-                asset.listing_fail_reason = (enr and enr.get("error")) or "买家详情补全未就绪(缺少图片或描述/标签/属性)，留在资产库待重试"
+                existing_product = (
+                    catalog_service.find_by_original_url(session, str(asset.product_url or ""))
+                    or catalog_service.find_by_sku(session, sku)
+                )
+                # 已有商品且资产已是当前平台导入态：重试失败时保留原状态与商品
+                is_already_imported = bool(existing_product) and asset.catalog_status == platform
+                if is_already_imported:
+                    # 已有采集箱商品的资产重试补全失败：保留已导入状态与已有商品，只记录本次失败原因；
+                    # 待下次补全成功后仍由 collect_product/_merge_existing 原地补齐。
+                    reason = f"重新导入补全失败（已保留原采集箱商品）: {reason}"
+                    asset.listing_fail_reason = reason
+                else:
+                    asset.catalog_status = "failed"
+                    asset.listing_fail_reason = reason
+                skipped_products.append({
+                    "assetId": asset.id,
+                    "sku": sku,
+                    "status": skip_status,
+                    "reason": reason,
+                })
                 continue
 
         payload = _asset_to_catalog_payload(session, asset, source, enriched=enr, all_sources=all_sources)
         if not payload["title"] or not payload["sku"]:
+            reason = "缺少标题或SKU，无法生成采集箱商品"
             skipped += 1
             asset.catalog_status = "failed"
-            asset.listing_fail_reason = "缺少标题或SKU，无法生成采集箱商品"
+            asset.listing_fail_reason = reason
+            skipped_products.append({
+                "assetId": asset.id,
+                "sku": sku,
+                "status": "invalid_asset",
+                "reason": reason,
+            })
             continue
         try:
             product, _existed = catalog_service.collect_product(session, payload)
@@ -839,9 +891,16 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
             asset.catalog_status = platform
             asset.listing_fail_reason = None
         except Exception as exc:  # noqa: BLE001 - 单条失败不阻断其余
+            reason = f"采集箱入库异常: {exc}"
             skipped += 1
             asset.catalog_status = "failed"
-            asset.listing_fail_reason = f"采集箱入库异常: {exc}"
+            asset.listing_fail_reason = reason
+            skipped_products.append({
+                "assetId": asset.id,
+                "sku": sku,
+                "status": "error",
+                "reason": reason,
+            })
             continue
         products.append({
             "assetId": asset.id,
@@ -851,7 +910,12 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
             "hasDescription": bool(product.get("description")),
         })
     session.flush()
-    return {"converted": len(products), "skipped": skipped, "products": products}
+    return {
+        "converted": len(products),
+        "skipped": skipped,
+        "products": products,
+        "skippedProducts": skipped_products,
+    }
 
 
 def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"):
@@ -861,7 +925,7 @@ def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"
 
     selected_ids = list(dict.fromkeys(str(item) for item in (ids or []) if str(item).strip()))
     if not selected_ids:
-        return {"status": "completed", "result": {"converted": 0, "skipped": 0, "products": []}}
+        return {"status": "completed", "result": {"converted": 0, "skipped": 0, "products": [], "skippedProducts": []}}
 
     def worker(report_progress):
         # 读取 SKU 后释放数据库连接，再执行可能较慢的浏览器抓取。

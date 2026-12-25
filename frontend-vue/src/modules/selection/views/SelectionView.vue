@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { AlertTriangle, Download, FolderInput, Layers, Plug, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Star, Trash2, UploadCloud, X, Zap, ZoomIn } from 'lucide-vue-next'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
+import { describeCatalogImportResult, type CatalogImportResult } from '../importFeedback'
 
 type Amount = string | null
 interface Dimensions { length_mm?: Amount; width_mm?: Amount; height_mm?: Amount; weight_g?: Amount }
@@ -458,14 +459,14 @@ async function importSelectedToCatalog() {
   }
   importingToCatalog.value = true
   try {
-    const res = await http.post<{ converted?: number; skipped?: number; products?: any[]; jobId?: string }>('/api/selection/assets/to-catalog', { ids })
-    let d = res.data
+    const res = await http.post<CatalogImportResult & { jobId?: string }>('/api/selection/assets/to-catalog', { ids })
+    let d: CatalogImportResult & { jobId?: string } = res.data
     if (d.jobId) {
       toast(`已提交 ${ids.length} 款商品，后台正在导入；完成后会显示结果`, 'success')
       selected.value = new Set()
       for (;;) {
         await new Promise((resolve) => window.setTimeout(resolve, 1500))
-        const jobRes = await http.get<{ status: string; result?: { converted: number; skipped: number; products: any[] }; error?: string }>(`/api/jobs/${d.jobId}`)
+        const jobRes = await http.get<{ status: string; result?: CatalogImportResult; error?: string }>(`/api/jobs/${d.jobId}`)
         const job = jobRes.data
         if (job.status === 'completed' && job.result) {
           d = job.result
@@ -476,8 +477,8 @@ async function importSelectedToCatalog() {
         }
       }
     }
-    const msg = `已成功导入 ${d.converted} 款商品至采集箱${d.skipped ? `，跳过 ${d.skipped} 款` : ''}（已自动补全买家前台高清图、长描述与标签）`
-    toast(msg, 'success')
+    const feedback = describeCatalogImportResult(d)
+    toast(feedback.message, feedback.type)
     selected.value = new Set()
   } catch (e) {
     toast((e as Error).message, 'error')
