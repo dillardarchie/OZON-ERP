@@ -13,6 +13,7 @@ REPO_ROOT = BACKEND_DIR.parent                             # geekozon-erp/
 DATA_DIR = BACKEND_DIR / "data"
 GALLERY_DIR = DATA_DIR / "gallery"
 UPLOAD_DIR = DATA_DIR / "uploads"
+PATROL_UPLOAD_DIR = DATA_DIR / "patrol_uploads"
 FRONTEND_DIST_DIR = REPO_ROOT / "frontend-vue" / "dist"
 
 

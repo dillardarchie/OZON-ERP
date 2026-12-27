@@ -4,7 +4,15 @@ import { useRouter } from 'vue-router'
 import { AlertTriangle, Download, FolderInput, Layers, Plug, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Star, Trash2, UploadCloud, X, Zap, ZoomIn } from 'lucide-vue-next'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
-import { describeCatalogImportResult, type CatalogImportResult } from '../importFeedback'
+import {
+  CATALOG_WAIT_VERIFICATION_MESSAGE,
+  describeCatalogImportProgress,
+  describeCatalogImportResult,
+  type CatalogCollectMode,
+  type CatalogImportJob,
+  type CatalogImportProgress,
+  type CatalogImportResult,
+} from '../importFeedback'
 
 type Amount = string | null
 interface Dimensions { length_mm?: Amount; width_mm?: Amount; height_mm?: Amount; weight_g?: Amount }
@@ -450,24 +458,152 @@ async function confirmPublish() {
 function listingHandled() { void openPublish() }
 
 // 链路 B：智选商品批量导入采集箱（自动调用补全引擎拉取多图、长描述与标签）
+const COLLECT_MODE_STORAGE_KEY = 'geekozon.selection.collectMode'
 const importingToCatalog = ref(false)
-async function importSelectedToCatalog() {
+const importingMode = ref<CatalogCollectMode | null>(null)
+const collectModeDialog = ref(false)
+const collectModeChoice = ref<CatalogCollectMode | ''>('')
+const importProgress = ref<CatalogImportProgress | null>(null)
+interface VerificationState {
+  message: string
+  sku: string
+  tabUrl: string
+  processed: number | null
+  total: number | null
+}
+const verificationState = ref<VerificationState | null>(null)
+const verificationPassed = ref(false)
+
+const importButtonLabel = computed(() => {
+  if (!importingToCatalog.value) return '导入采集箱'
+  if (verificationState.value) return '等待人工验证…'
+  if (importingMode.value === 'browser_tab') return '标签页采集中…'
+  return '补全导入中…'
+})
+
+function readSavedCollectMode(): CatalogCollectMode | '' {
+  try {
+    const saved = window.localStorage.getItem(COLLECT_MODE_STORAGE_KEY)
+    return saved === 'camoufox' || saved === 'browser_tab' ? saved : ''
+  } catch {
+    return ''
+  }
+}
+function saveCollectMode(mode: CatalogCollectMode) {
+  try { window.localStorage.setItem(COLLECT_MODE_STORAGE_KEY, mode) } catch { /* 隐私模式等场景忽略 */ }
+}
+
+function openImportDialog() {
+  if (importingToCatalog.value) return
+  if (!selected.value.size) {
+    toast('请先勾选要导入采集箱的商品', 'error')
+    return
+  }
+  collectModeChoice.value = readSavedCollectMode()
+  collectModeDialog.value = true
+}
+function confirmCollectMode() {
+  const mode = collectModeChoice.value
+  if (!mode || importingToCatalog.value) return
+  saveCollectMode(mode)
+  collectModeDialog.value = false
+  void importSelectedToCatalog(mode)
+}
+
+// 轮询等待：可取消，避免组件卸载或用户「停止等待」后留下定时器。
+let pollTimer: number | null = null
+let pollResolve: ((ok: boolean) => void) | null = null
+let pollCancelled = false
+function finishPollWait(ok: boolean) {
+  if (pollTimer != null) {
+    window.clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  const resolve = pollResolve
+  pollResolve = null
+  if (resolve) resolve(ok)
+}
+function cancelPollWait() {
+  finishPollWait(false)
+}
+function pollWait(ms: number): Promise<boolean> {
+  if (pollCancelled) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const finish = (ok: boolean) => {
+      if (pollTimer != null) {
+        window.clearTimeout(pollTimer)
+        pollTimer = null
+      }
+      if (pollResolve === finish) pollResolve = null
+      resolve(ok)
+    }
+    pollResolve = finish
+    const id = window.setTimeout(() => finish(!pollCancelled), ms)
+    if (pollResolve === finish) pollTimer = id
+  })
+}
+
+function stopWaiting() {
+  pollCancelled = true
+  cancelPollWait()
+  verificationState.value = null
+  verificationPassed.value = false
+  importProgress.value = null
+  toast('已停止等待，后台任务仍会继续或超时结束', 'info')
+}
+
+async function importSelectedToCatalog(mode: CatalogCollectMode) {
   const ids = [...selected.value]
   if (!ids.length) {
     toast('请先勾选要导入采集箱的商品', 'error')
     return
   }
+  if (importingToCatalog.value) return
   importingToCatalog.value = true
+  importingMode.value = mode
+  importProgress.value = null
+  verificationState.value = null
+  verificationPassed.value = false
+  pollCancelled = false
   try {
-    const res = await http.post<CatalogImportResult & { jobId?: string }>('/api/selection/assets/to-catalog', { ids })
-    let d: CatalogImportResult & { jobId?: string } = res.data
-    if (d.jobId) {
-      toast(`已提交 ${ids.length} 款商品，后台正在导入；完成后会显示结果`, 'success')
+    const res = await http.post<CatalogImportResult>('/api/selection/assets/to-catalog', { ids, collectMode: mode })
+    let d: CatalogImportResult = res.data
+    const jobId = d.jobId
+    if (jobId) {
+      toast(
+        mode === 'browser_tab'
+          ? `已提交 ${ids.length} 款商品，正在当前登录浏览器标签页采集，请留意验证提示`
+          : `已提交 ${ids.length} 款商品，后台正在导入…`,
+        'success',
+      )
       selected.value = new Set()
       for (;;) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500))
-        const jobRes = await http.get<{ status: string; result?: CatalogImportResult; error?: string }>(`/api/jobs/${d.jobId}`)
-        const job = jobRes.data
+        const continued = await pollWait(1500)
+        if (!continued) return
+        const jobRes = await http.get<CatalogImportJob>(`/api/jobs/${jobId}`)
+        if (pollCancelled) return
+        const job = jobRes.data || {}
+        const progress = describeCatalogImportProgress(job)
+        importProgress.value = progress
+        if (progress.waitingVerification) {
+          const verification = progress.verification || {}
+          verificationPassed.value = false
+          verificationState.value = {
+            message: progress.message,
+            sku: verification.sku || job.partial_result?.currentSku || '',
+            tabUrl: verification.tabUrl || '',
+            processed: job.partial_result?.processed ?? null,
+            total: job.partial_result?.total ?? null,
+          }
+        } else {
+          if (verificationState.value) {
+            verificationState.value = null
+            verificationPassed.value = true
+          }
+          if (progress.message && progress.stage !== 'done' && progress.stage !== 'failed') {
+            importProgress.value = progress
+          }
+        }
         if (job.status === 'completed' && job.result) {
           d = job.result
           break
@@ -481,9 +617,14 @@ async function importSelectedToCatalog() {
     toast(feedback.message, feedback.type)
     selected.value = new Set()
   } catch (e) {
-    toast((e as Error).message, 'error')
+    if (!pollCancelled) toast((e as Error).message, 'error')
   } finally {
     importingToCatalog.value = false
+    importingMode.value = null
+    importProgress.value = null
+    verificationState.value = null
+    verificationPassed.value = false
+    pollCancelled = false
   }
 }
 
@@ -673,7 +814,11 @@ function syncHeight() {
   if (available > 240) shellHeight.value = available
 }
 onMounted(() => { void load(); void loadOptions(); syncHeight(); window.addEventListener('resize', syncHeight) })
-onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', syncHeight)
+  pollCancelled = true
+  cancelPollWait()
+})
 </script>
 
 <template>
@@ -684,7 +829,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
         <button class="button primary" :disabled="busy" @click="openWorkbench"><ShieldCheck :size="15" />核验货源</button>
         <button class="button" :disabled="busy || !selected.size" title="批量将已选货源标记为确认" @click="batchVerify('confirmed')">批量确认</button>
         <button class="button" @click="listingHandled"><UploadCloud :size="15" />上架至 Ozon</button>
-        <button class="button" :disabled="importingToCatalog || !selected.size" @click="importSelectedToCatalog"><FolderInput :size="15" />{{ importingToCatalog ? '补全导入中…' : '导入采集箱' }}</button>
+        <button class="button" :disabled="importingToCatalog" @click="openImportDialog"><FolderInput :size="15" />{{ importButtonLabel }}</button>
         <button class="button" :disabled="deleting || !selected.size" @click="removeSelected"><Trash2 :size="15" />删除</button>
         <button class="button" @click="exportCsv"><Download :size="15" />导出</button>
         <button class="button" @click="openConfig('inquiry')"><SlidersHorizontal :size="15" />询盘配置</button>
@@ -693,6 +838,29 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
         <button class="button" :disabled="loading" aria-label="刷新" @click="load()"><RefreshCw :size="15" /></button>
       </div>
     </header>
+    <div v-if="verificationState" class="verification-banner" role="alert" aria-live="assertive">
+      <AlertTriangle :size="20" class="verification-icon" />
+      <div class="verification-body">
+        <div class="verification-title">请在 Orca 浏览器标签页中完成 Ozon 验证，完成后自动继续</div>
+        <div class="verification-meta">
+          <span v-if="verificationState.message && verificationState.message !== CATALOG_WAIT_VERIFICATION_MESSAGE">{{ verificationState.message }}</span>
+          <span v-if="verificationState.sku">SKU：{{ verificationState.sku }}</span>
+          <span v-if="verificationState.processed != null && verificationState.total != null">进度：{{ verificationState.processed }}/{{ verificationState.total }}</span>
+          <span>请在约 180 秒内完成验证，超时后该商品将跳过</span>
+        </div>
+        <div v-if="verificationState.tabUrl" class="verification-tab">标签页：{{ verificationState.tabUrl }}</div>
+      </div>
+      <button class="button verification-stop" type="button" @click="stopWaiting">停止等待</button>
+    </div>
+    <div v-else-if="verificationPassed" class="verification-banner passed" role="status" aria-live="polite">
+      <ShieldCheck :size="20" class="verification-icon" />
+      <div class="verification-body">
+        <div class="verification-title">验证已通过，继续采集…</div>
+      </div>
+    </div>
+    <div v-else-if="importingToCatalog && importProgress?.message" class="import-progress" role="status" aria-live="polite">
+      <RefreshCw :size="14" class="spin" />{{ importProgress.message }}
+    </div>
     <form class="filters" @submit.prevent="apply">
       <label class="search"><Search :size="15" /><input v-model="filters.keyword" placeholder="搜索 SKU / 商品名 / 任务名" aria-label="搜索" /></label>
       <div class="offer-field">
@@ -804,6 +972,39 @@ onBeforeUnmount(() => window.removeEventListener('resize', syncHeight))
       </div>
       <div v-if="zoom" class="zoom-mask" @click.self="zoom = null" @keydown.esc="zoom = null">
         <figure class="zoom-box"><figcaption>{{ zoom.label }}<button class="button" aria-label="关闭放大图" @click="zoom = null"><X :size="18" /></button></figcaption><img :src="zoom.src" :alt="zoom.label" referrerpolicy="no-referrer" /></figure>
+      </div>
+      <div v-if="collectModeDialog" class="mask" @click.self="collectModeDialog = false">
+        <section class="dialog collect-mode-dialog" role="dialog" aria-modal="true" aria-label="选择导入采集方式">
+          <header><h2>选择导入采集方式</h2><button class="button" aria-label="关闭" @click="collectModeDialog = false"><X :size="18" /></button></header>
+          <div class="collect-mode-options" role="radiogroup" aria-label="导入采集方式">
+            <button
+              type="button"
+              role="radio"
+              class="collect-mode-card"
+              :class="{ selected: collectModeChoice === 'camoufox' }"
+              :aria-checked="collectModeChoice === 'camoufox'"
+              @click="collectModeChoice = 'camoufox'"
+            >
+              <span class="collect-mode-card-head"><span class="collect-mode-card-title">独立浏览器（推荐）</span><span class="tab-tag rec">推荐</span></span>
+              <span class="collect-mode-card-desc">使用后台独立浏览器补全，无需人工操作</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              class="collect-mode-card"
+              :class="{ selected: collectModeChoice === 'browser_tab' }"
+              :aria-checked="collectModeChoice === 'browser_tab'"
+              @click="collectModeChoice = 'browser_tab'"
+            >
+              <span class="collect-mode-card-head"><span class="collect-mode-card-title">当前登录浏览器标签页</span></span>
+              <span class="collect-mode-card-desc">在当前登录的 Orca 浏览器中新开 Ozon 标签页采集；如出现滑块验证，请在标签页中人工完成验证</span>
+            </button>
+          </div>
+          <footer class="dialog-actions">
+            <button class="button" type="button" @click="collectModeDialog = false">取消</button>
+            <button class="button primary" type="button" :disabled="!collectModeChoice || importingToCatalog" @click="confirmCollectMode">开始导入</button>
+          </footer>
+        </section>
       </div>
       <div v-if="configDialog" class="mask" @click.self="configDialog = null">
         <section class="dialog" role="dialog" aria-modal="true">
@@ -1336,4 +1537,28 @@ input:focus,select:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px 
 
 .pub-notes{font-size:12px;color:#64748b;background:#f8fafc;padding:8px 12px;border-radius:6px;line-height:1.5;margin-bottom:12px}
 .pub-submit-btn{display:inline-flex;align-items:center;gap:6px;padding:8px 20px;font-weight:600}
+
+/* 导入采集方式选择弹窗 */
+.collect-mode-dialog{width:min(520px,94vw)}
+.collect-mode-options{display:flex;flex-direction:column;gap:10px;margin:2px 0}
+.collect-mode-card{display:flex;flex-direction:column;gap:6px;width:100%;text-align:left;border:1px solid #dcdfe6;border-radius:8px;background:white;padding:12px 14px;cursor:pointer;font-family:inherit;transition:border-color .15s,box-shadow .15s,background .15s}
+.collect-mode-card:hover{border-color:#91caff}
+.collect-mode-card.selected{border-color:#1a73e8;background:#f5f9ff;box-shadow:0 0 0 2px #1a73e81f}
+.collect-mode-card-head{display:flex;align-items:center;gap:8px}
+.collect-mode-card-title{font-size:14px;font-weight:600;color:#1f2d3d}
+.collect-mode-card-desc{display:block;font-size:12px;color:#5a6a7d;line-height:1.6}
+
+/* 等待人工验证 / 导入进度提示条 */
+.verification-banner{display:flex;align-items:flex-start;gap:10px;background:#fff7e6;border:1px solid #ffd591;border-radius:6px;padding:10px 12px;margin-bottom:12px;flex-shrink:0;color:#ad4e00}
+.verification-banner.passed{background:#f0f9eb;border-color:#c2e7b0;color:#3d8b37;align-items:center}
+.verification-icon{flex-shrink:0;margin-top:2px}
+.verification-banner.passed .verification-icon{margin-top:0}
+.verification-body{flex:1;min-width:0}
+.verification-title{font-size:13px;font-weight:600;line-height:1.5}
+.verification-meta{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:4px;font-size:12px;line-height:1.6}
+.verification-tab{margin-top:4px;font-size:12px;opacity:.85;word-break:break-all}
+.verification-stop{flex-shrink:0}
+.import-progress{display:flex;align-items:center;gap:6px;background:#eef5ff;border:1px solid #d9ecff;border-radius:6px;padding:7px 12px;margin-bottom:10px;font-size:12px;color:#1a5fb4;flex-shrink:0}
+.spin{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 </style>

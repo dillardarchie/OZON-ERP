@@ -22,6 +22,7 @@ import erp.modules.media.models  # noqa: F401,E402
 import erp.modules.pricing.models  # noqa: F401,E402
 import erp.modules.store.models  # noqa: F401,E402
 import erp.modules.online_products.models  # noqa: F401,E402
+import erp.modules.patrol.models  # noqa: F401,E402
 import erp.modules.catalog.models  # noqa: F401,E402
 import erp.modules.publish.models  # noqa: F401,E402
 import erp.modules.system.models  # noqa: F401,E402
@@ -36,6 +37,7 @@ from erp.modules.media.router import router as media_router  # noqa: E402
 from erp.modules.pricing.router import router as pricing_router  # noqa: E402
 from erp.modules.store.router import router as store_router  # noqa: E402
 from erp.modules.online_products.router import router as online_products_router  # noqa: E402
+from erp.modules.patrol.router import router as patrol_router  # noqa: E402
 from erp.modules.catalog.router import router as catalog_router  # noqa: E402
 from erp.modules.publish.router import router as publish_router  # noqa: E402
 from erp.modules.auth.router import router as auth_router  # noqa: E402
@@ -62,6 +64,7 @@ def _modules_with_session_scope():
     """
     from erp.core import database as core_database
     from erp.modules.category import sync as category_sync
+    from erp.modules.patrol import jobs as patrol_jobs
     from erp.modules.publish import service as publish_service
     from erp.modules.store import bootstrap as store_bootstrap
     from erp.modules.store import keeper as store_keeper
@@ -71,6 +74,7 @@ def _modules_with_session_scope():
     modules = [
         core_database,
         category_sync,
+        patrol_jobs,
         publish_service,
         store_bootstrap,
         store_keeper,
@@ -129,6 +133,7 @@ def api_env(tmp_path, monkeypatch):
 
     # 图片落盘目录指向临时目录，避免污染 data/gallery
     monkeypatch.setattr(media_service, "GALLERY_DIR", tmp_path)
+    monkeypatch.setattr(core_config, "PATROL_UPLOAD_DIR", tmp_path / "patrol_uploads")
 
     # 把各模块直接调用的 session_scope 也指向内存库。
     #
@@ -175,6 +180,7 @@ def api_env(tmp_path, monkeypatch):
     app.include_router(category_router)
     app.include_router(store_router)
     app.include_router(online_products_router)
+    app.include_router(patrol_router)
     app.include_router(catalog_router)
     app.include_router(publish_router)
     app.include_router(auth_router)

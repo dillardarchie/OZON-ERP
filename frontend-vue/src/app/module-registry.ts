@@ -6,13 +6,14 @@ import { mediaModule } from '@/modules/media'
 import { pricingModule } from '@/modules/pricing'
 import { onlineProductsModule } from '@/modules/online-products'
 import { ordersModule } from '@/modules/orders'
+import { patrolModule } from '@/modules/patrol'
 import { publishModule } from '@/modules/publish'
 import { storeModule } from '@/modules/store'
 import { systemModule } from '@/modules/system'
 import { selectionModule } from '@/modules/selection'
 import { templateModule } from '@/modules/template'
 
-export const appModules: AppModule[] = [dashboardModule, catalogModule, selectionModule, mediaModule, pricingModule, onlineProductsModule, ordersModule, publishModule, storeModule, aiModule, templateModule, systemModule]
+export const appModules: AppModule[] = [dashboardModule, catalogModule, selectionModule, mediaModule, pricingModule, onlineProductsModule, ordersModule, patrolModule, publishModule, storeModule, aiModule, templateModule, systemModule]
 
 /**
  * 侧栏导航结构与旧版 frontend/index.html:448-608 完全一致。
@@ -84,7 +85,10 @@ export const navigationGroups: Array<{
         path: '',
         icon: 'shield-alert',
         order: 1,
-        children: [{ label: '跟卖下架', path: '/hijack-remove', icon: 'shield-off', order: 0 }],
+        children: [
+          { label: '巡查跟卖', path: '/patrol', icon: 'radar', order: 1 },
+          { label: '跟卖下架', path: '/hijack-remove', icon: 'shield-off', order: 0 },
+        ],
       },
       {
         label: '促销活动',
