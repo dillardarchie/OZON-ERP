@@ -1003,7 +1003,7 @@ onBeforeUnmount(() => {
                             <a class="pt-link" :href="row.psdOssUrl" target="_blank" rel="noopener">OSS 源文件</a>
                           </div>
                           <div v-if="row.psdDiskUrl" class="pt-evidence-line">
-                            <a class="pt-link" :href="row.psdDiskUrl" target="_blank" rel="noopener">Yandex 网盘</a>
+                            <a class="pt-link" :href="row.psdDiskUrl" target="_blank" rel="noopener">下载 PSD</a>
                           </div>
                           <div v-else class="pt-evidence-line pt-muted">网盘待上传</div>
                         </template>

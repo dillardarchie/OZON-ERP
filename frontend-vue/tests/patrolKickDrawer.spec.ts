@@ -401,15 +401,16 @@ describe('跟卖保护抽屉 · 打开与清单渲染', () => {
     expect(reason.text().endsWith('…')).toBe(true)
     expect(reason.attributes('title')).toBe(PSD_ERROR_MSG)
 
-    // 行 3：OSS 源文件 + Yandex 网盘 双链接
+    // 行 3：OSS 源文件 + 本地 PSD 下载双链接（psdDiskUrl 是本地下载地址，不得标注为 Yandex 网盘）
     const linkTexts = rows[3]
       .findAll('.pt-kick-evidence a.pt-link')
       .map((a) => ({ text: a.text(), href: a.attributes('href') }))
     expect(linkTexts).toEqual([
       { text: 'OSS 源文件', href: 'https://oss.example/d.psd' },
-      { text: 'Yandex 网盘', href: 'https://disk.example/d.psd' },
+      { text: '下载 PSD', href: 'https://disk.example/d.psd' },
     ])
     expect(rows[3].find('.pt-kick-evidence .pt-muted').exists()).toBe(false)
+    expect(rows[3].find('.pt-kick-evidence').text()).not.toContain('Yandex 网盘')
   })
 
   it('清单为空显示空态文案', async () => {
@@ -723,8 +724,9 @@ describe('跟卖保护抽屉 · 上传 PSD', () => {
       .map((a) => ({ text: a.text(), href: a.attributes('href') }))
     expect(links).toEqual([
       { text: 'OSS 源文件', href: 'https://oss.example/uploaded.psd' },
-      { text: 'Yandex 网盘', href: 'https://disk.example/uploaded.psd' },
+      { text: '下载 PSD', href: 'https://disk.example/uploaded.psd' },
     ])
+    expect(kickRows(wrapper)[0].find('.pt-kick-evidence').text()).not.toContain('Yandex 网盘')
     expect(kickRows(wrapper)[0].find('.pt-kick-actions button').attributes('disabled')).toBeUndefined()
 
     await switchTab(wrapper, 3)
