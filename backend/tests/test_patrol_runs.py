@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
@@ -49,15 +51,17 @@ class FakeBridge:
         self.eval_error = eval_error
         self.on_state = None
         self.opened = []
+        self.focuses = []
         self.closed = []
         self.waits = []
         self.expressions = []
 
-    def open_product_tab(self, *, url=None, sku=None):
+    def open_product_tab(self, *, url=None, sku=None, focus=False):
         if self.open_error:
             raise self.open_error
         target = url or f"https://www.ozon.ru/product/{sku}/"
         self.opened.append(target)
+        self.focuses.append(focus)
         return SimpleNamespace(page_id=f"page-{len(self.opened)}", url=target)
 
     def wait_until_ready(self, page_id, *, expected_sku=None, cancel_event=None):
@@ -152,6 +156,7 @@ def test_run_success_writes_back_snapshot_and_offers(api_env, db_session, monkey
     assert body["items"] == [{"productId": product.id, "sku": "30101", "status": "success", "error": None}]
 
     assert bridge.opened == ["https://www.ozon.ru/product/30101/"]
+    assert bridge.focuses == [True]
     assert bridge.closed == ["page-1"]
     assert len(bridge.expressions) == 1
     expression = bridge.expressions[0]
@@ -378,6 +383,122 @@ def test_run_cancel_while_waiting_verification(api_env, db_session, monkeypatch)
     assert bridge.closed == ["page-1"]
     db_session.expire_all()
     assert db_session.get(PatrolProduct, product.id).patrol_status == "0"
+
+
+def test_run_real_web_seller_list_shape_parses_offers(api_env, db_session, monkeypatch):
+    client = api_env["client"]
+    db_session.add(PricingConfig(id=1, exchange_rate_cny_to_rub=12.5))
+    store = _store(db_session)
+    product = _product(db_session, store, product_id="9001", sku="6773622090", name="Real Shape")
+    db_session.add(PatrolKickItem(shop_id=store.id, user_shop_id=product.id, sku="6773622090",
+                                  shop_name="店铺一", product_id="9001"))
+    db_session.commit()
+    _inline(monkeypatch)
+    sellers = [
+        {"name": "Shop A", "price": "1 234 ₽", "sku": "30202",
+         "logoImageUrl": "https://cdn1.ozonusercontent.com/a.png?x=1",
+         "content": "1 шт.", "reviewsCount": 12, "totalScore": 4.8,
+         "productLink": "/product/30202/?from=modal"},
+        {"name": "Shop B", "price": "2 345 ₽", "sku": "30303",
+         "logoImageUrl": "https://cdn1.ozonusercontent.com/b.png",
+         "content": "2 шт.", "reviewsCount": 3, "totalScore": 4.5,
+         "productLink": "/product/30303/"},
+    ]
+    bridge = FakeBridge(data={
+        "widgetStates": {"webSellerList-3121879-default-1": json.dumps({"sellers": sellers})},
+        "own": {"cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽"},
+    })
+    _use_bridge(monkeypatch, bridge)
+
+    created = client.post("/api/patrol/runs", json={"scope": "selected", "productIds": [product.id]})
+    assert created.status_code == 202, created.text
+    body = client.get(f"/api/patrol/runs/{created.json()['runId']}").json()
+    assert body["status"] == "completed"
+    assert body["succeeded"] == 1 and body["failedCount"] == 0 and body["hijackedCount"] == 1
+    assert bridge.focuses == [True]
+    assert bridge.closed == ["page-1"]
+
+    db_session.expire_all()
+    row = db_session.get(PatrolProduct, product.id)
+    assert row.patrol_number == 2
+    assert row.patrol_min == "1 234 ₽" and row.patrol_max == "2 345 ₽"
+    assert row.patrol_min_value == 1234 and row.patrol_max_value == 2345
+    assert row.patrol_staos == "2" and row.patrol_status == "2"
+    assert row.card_price == "3 000 ₽" and row.sprice == "3 100 ₽" and row.original_price == "3 500 ₽"
+    snapshot = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == product.id))
+    assert snapshot.status == "success" and snapshot.competitor_count == 2
+    assert snapshot.min_price == 1234 and snapshot.max_price == 2345 and snapshot.hijacked is True
+    assert [s["name"] for s in snapshot.sellers] == ["Shop A", "Shop B"]
+    assert [s["price"] for s in snapshot.sellers] == ["1 234 ₽", "2 345 ₽"]
+    assert snapshot.sellers[0]["priceCny"] == 98.72
+    assert snapshot.sellers[1]["priceCny"] == 187.6
+    assert snapshot.sellers[0]["logoImageUrl"] == "https://cdn1.ozonusercontent.com/a.png"
+    assert snapshot.sellers[0]["productLink"] == "https://www.ozon.ru/product/30202/"
+    assert snapshot.sellers[0]["reviewsCount"] == 12 and snapshot.sellers[0]["totalScore"] == 4.8
+
+
+def test_run_web_seller_list_empty_means_zero_competitors(api_env, db_session, monkeypatch):
+    client = api_env["client"]
+    db_session.add(PricingConfig(id=1, exchange_rate_cny_to_rub=12.5))
+    store = _store(db_session)
+    product = _product(db_session, store, product_id="9001", sku="30101", name="No Competitors")
+    db_session.commit()
+    _inline(monkeypatch)
+    bridge = FakeBridge(data={
+        "widgetStates": {"webSellerList-3121879-default-1": json.dumps({"sellers": []})},
+        "own": {},
+    })
+    _use_bridge(monkeypatch, bridge)
+
+    created = client.post("/api/patrol/runs", json={"scope": "selected", "productIds": [product.id]})
+    assert created.status_code == 202, created.text
+    body = client.get(f"/api/patrol/runs/{created.json()['runId']}").json()
+    assert body["status"] == "completed"
+    assert body["succeeded"] == 1 and body["failedCount"] == 0 and body["hijackedCount"] == 0
+    db_session.expire_all()
+    row = db_session.get(PatrolProduct, product.id)
+    assert row.patrol_number == 0 and row.patrol_min is None and row.patrol_max is None
+    assert row.patrol_staos == "1" and row.patrol_status == "2"
+    snapshot = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == product.id))
+    assert snapshot.status == "success" and snapshot.competitor_count == 0
+    assert snapshot.hijacked is False and snapshot.sellers == []
+
+
+def test_parse_supports_dict_widget_and_price_unwrapping():
+    parsed = browser_worker.parse({
+        "widgetStates": {"webSellerList-1-default-1": {
+            "sellers": [{"name": "Dict Shop", "sku": "30202", "price": {"cardPrice": {"price": "1 234 ₽"}}}],
+        }},
+    }, "30101", 12.5)
+    assert parsed["status"] == "success"
+    assert parsed["sellers"][0]["name"] == "Dict Shop"
+    assert parsed["sellers"][0]["price"] == "1 234 ₽"
+    assert parsed["sellers"][0]["priceCny"] == 98.72
+
+    nested_text = browser_worker.parse({
+        "widgetStates": {"webSellerList-1-default-1": json.dumps({"sellers": [
+            {"name": "Text Shop", "sku": "30203", "price": {"price": {"text": "2 000 ₽"}}},
+        ]})},
+    }, "30101", 12.5)
+    assert nested_text["sellers"][0]["price"] == "2 000 ₽"
+    assert nested_text["sellers"][0]["priceCny"] == 160.0
+
+    with pytest.raises(ValueError, match="报价字段不完整"):
+        browser_worker.parse({
+            "widgetStates": {"webSellerList-1-default-1": json.dumps({"sellers": [
+                {"name": "Deep Shop", "sku": "30204", "price": {"cardPrice": {"deep": {"x": "1 ₽"}}}},
+            ]})},
+        }, "30101", 12.5)
+
+
+def test_parse_missing_seller_list_still_fails_honestly():
+    with pytest.raises(ValueError, match="缺少其他卖家报价组件"):
+        browser_worker.parse({"widgetStates": {"webPrice-1-default-1": json.dumps({"cardPrice": "1 000 ₽"})}}, "30101", 12.5)
+    with pytest.raises(ValueError, match="缺少其他卖家报价组件"):
+        browser_worker.parse({"widgetStates": {"webSellerList-1-default-1": "not-json"}}, "30101", 12.5)
+    legacy = browser_worker.parse({"widgetStates": {"otherOffersFromSellers-1": json.dumps({"sellers": [
+        {"name": "Legacy", "sku": "30202", "price": "500 ₽"}]})}}, "30101", 10)
+    assert legacy["status"] == "success" and legacy["sellers"][0]["priceCny"] == 50.0
 
 
 def _online(db, store, **kw):
