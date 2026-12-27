@@ -541,20 +541,22 @@ def _probe_state(
 
 
 class FakeCamoufoxPage:
-    """按脚本类型分派的 Camoufox page 替身：探测、state 节点计数与报价 fetch。"""
+    """按脚本类型分派的 Camoufox page 替身：探测、state 节点计数、逐页/批量报价。"""
 
     def __init__(self, *, goto_react=None, probe_react=None, quote_react=None,
-                 widget_count=12, goto_error=None):
+                 batch_react=None, widget_count=12, goto_error=None):
         self.url = "about:blank"
         self._title = ""
         self.goto_calls = []
         self.probe_calls = []
         self.quote_scripts = []
+        self.batch_calls = []
         self.widget_count = widget_count
         self.goto_error = goto_error
         self._goto_react = goto_react
         self._probe_react = probe_react
         self._quote_react = quote_react
+        self._batch_react = batch_react
 
     def goto(self, url, wait_until=None, timeout=None):
         self.goto_calls.append({"url": url, "wait_until": wait_until, "timeout": timeout})
@@ -572,7 +574,7 @@ class FakeCamoufoxPage:
     def title(self):
         return self._title
 
-    def evaluate(self, script):
+    def evaluate(self, script, arg=None):
         if "stateNodeCount" in script and "soldOut" in script:
             if self._probe_react is not None:
                 state = self._probe_react(self)
@@ -587,6 +589,14 @@ class FakeCamoufoxPage:
             return json.dumps(state, ensure_ascii=False)
         if "querySelectorAll" in script:
             return self.widget_count
+        if "const skus = (arg && arg.skus)" in script:
+            self.batch_calls.append(dict(arg or {}))
+            if self._batch_react is None:
+                raise AssertionError("batch_react 未配置")
+            result = self._batch_react(self, arg)
+            if isinstance(result, BaseException):
+                raise result
+            return result
         if "otherOffersFromSellers" in script:
             self.quote_scripts.append(script)
             result = self._quote_react(self, script) if callable(self._quote_react) else self._quote_react
@@ -1082,6 +1092,785 @@ def test_fetcher_browser_launch_failure_reports_error(monkeypatch, caplog):
     assert page.goto_calls == []
     assert ozon_enricher._LOCK.acquire(timeout=0.1)
     ozon_enricher._LOCK.release()
+
+
+# ---------------------------------------------------------------------------
+# 页面协议批量查询（PDP 本店价 + offers 跟卖；停批/重试/回退/落库）
+# ---------------------------------------------------------------------------
+def _batch_pdp_row(card="3 000 ₽", price="3 100 ₽", original="3 500 ₽"):
+    own = {"cardPrice": card, "sprice": price}
+    if original is not None:
+        own["originalPrice"] = original
+    return {"own": own}
+
+
+def _batch_offers_row(sellers=None, *, seller_list=True, extra_widget=None):
+    widgets = {}
+    if seller_list:
+        widgets["webSellerList-3121879-default-1"] = json.dumps(
+            {"sellers": list(sellers or [])}, ensure_ascii=False,
+        )
+    if extra_widget is not None:
+        widgets["webPrice-1-default-1"] = json.dumps(extra_widget, ensure_ascii=False)
+    return {"widgetStates": widgets, "sellers": None, "offers": None}
+
+
+def _run_batch(skus, *, rate=12.5, notify=None, cancel=None, **options):
+    fetcher = _fetcher(**options)
+    try:
+        return fetcher.inspect_batch(
+            skus, rate, notify, cancel if cancel is not None else threading.Event(),
+        )
+    finally:
+        fetcher.close()
+
+
+def _no_sleep_backoff(monkeypatch):
+    calls = []
+
+    def record(attempt, retry_after, cancel):
+        browser_worker._check_cancel(cancel)
+        calls.append((attempt, retry_after))
+
+    monkeypatch.setattr(browser_worker, "_backoff", record)
+    return calls
+
+
+def test_batch_outcome_maps_protocol_errors_and_prices():
+    def outcome(data, phase="offers", own=None):
+        return browser_worker._batch_outcome(data, "30101", 12.5, phase, own)
+
+    assert outcome(None) == {
+        "_kind": "retry", "status": "failed", "error": browser_worker.ERR_QUERY_FAILED,
+        "code": "", "retry_status": "transient", "need_reopen": False, "retry_after": 0.0,
+    }
+    challenge = outcome({"challenge": True})
+    assert challenge["_kind"] == "retry" and challenge["status"] == "blocked"
+    assert challenge["error"] == browser_worker.ERR_ANTIBOT and challenge["need_reopen"] is True
+    assert outcome({"timeout": True})["error"] == browser_worker.ERR_PAGE_TIMEOUT
+    for flag in ({"network": True}, {"html": True}, {"structural": True}):
+        assert outcome(flag)["_kind"] == "retry"
+        assert outcome(flag)["error"] == browser_worker.ERR_QUERY_FAILED
+    for status in (401, 403, 429):
+        blocked = outcome({"http": status})
+        assert blocked["_kind"] == "retry" and blocked["status"] == "blocked"
+        assert blocked["error"] == "Ozon 拦截了报价查询" and blocked["need_reopen"] is True
+    assert outcome({"http": 429, "retryAfter": "7"})["retry_after"] == 7.0
+    server = outcome({"http": 500})
+    assert server["_kind"] == "retry" and server["error"] == "Ozon 报价接口返回 HTTP 500"
+    assert outcome({"redirect": True}) == {"_kind": "fallback"}
+    assert outcome({"http": 404}) == {"_kind": "fallback"}
+    assert outcome({"own": {"cardPrice": "100 ₽"}}, "pdp") == {"_kind": "fallback"}
+    assert outcome({"own": {"sprice": "110 ₽"}}, "pdp") == {"_kind": "fallback"}
+    own = outcome({"own": {"cardPrice": "100 ₽", "sprice": "110 ₽", "originalPrice": "150 ₽"}}, "pdp")
+    assert own == {
+        "_kind": "final", "status": "own",
+        "own": {"cardPrice": "100 ₽", "sprice": "110 ₽", "originalPrice": "150 ₽"},
+    }
+    missing = outcome({"widgetStates": {"webPrice-1": json.dumps({"cardPrice": "100 ₽"})}})
+    assert missing == {
+        "_kind": "final", "status": "failed", "error": browser_worker.ERR_NO_OFFERS,
+    }
+    zero = outcome(_batch_offers_row([]), own={"cardPrice": "100 ₽", "sprice": "110 ₽"})
+    assert zero == {
+        "_kind": "final", "status": "success", "sellers": [],
+        "own": {"cardPrice": "100 ₽", "sprice": "110 ₽"},
+    }
+
+
+def test_fetcher_batch_options_env_and_clamp(monkeypatch):
+    monkeypatch.setenv("PATROL_BATCH_SIZE", "8")
+    monkeypatch.setenv("PATROL_FETCH_CONCURRENCY", "3")
+    fetcher = browser_worker.PatrolQuoteFetcher()
+    assert fetcher.batch_size == 8 and fetcher.fetch_concurrency == 3
+    fetcher.close()
+    monkeypatch.setenv("PATROL_BATCH_SIZE", "99")
+    monkeypatch.setenv("PATROL_FETCH_CONCURRENCY", "0")
+    fetcher = browser_worker.PatrolQuoteFetcher()
+    assert fetcher.batch_size == 10 and fetcher.fetch_concurrency == 1
+    fetcher.close()
+    fetcher = browser_worker.PatrolQuoteFetcher(batch_size=3, fetch_concurrency=2)
+    assert fetcher.batch_size == 3 and fetcher.fetch_concurrency == 2
+    fetcher.close()
+
+
+def test_inspect_batch_pdp_and_offers_in_one_healthy_page(monkeypatch, caplog):
+    skus = ["6773622090", "6102795640"]
+    offers = {
+        "6773622090": [
+            {"name": "Shop A", "sku": "30202", "price": "1 100 ₽"},
+            {"name": "Shop B", "sku": "30303", "price": "1 400 ₽"},
+        ],
+        "6102795640": [],
+    }
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row(offers[sku]) for sku in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.INFO, logger="erp.patrol.browser_worker"):
+        results = _run_batch(skus)
+
+    assert results[0]["status"] == "success" and len(results[0]["sellers"]) == 2
+    assert results[0]["sellers"][0]["name"] == "Shop A"
+    assert results[0]["sellers"][0]["price"] == "1 100 ₽"
+    assert results[0]["sellers"][0]["priceCny"] == 88.0
+    assert results[0]["own"] == {
+        "cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽",
+    }
+    assert results[1] == {
+        "status": "success", "sellers": [],
+        "own": {"cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽"},
+    }
+    # 整批只打开一次商品页、一次浏览器会话，不再逐 SKU 导航 PDP。
+    assert page.goto_calls == [{
+        "url": "https://www.ozon.ru/product/6773622090/",
+        "wait_until": "domcontentloaded",
+        "timeout": 5000,
+    }]
+    assert len(page.quote_scripts) == 0
+    assert [c["mode"] for c in page.batch_calls] == ["pdp", "offers"]
+    assert page.batch_calls[0]["skus"] == skus and page.batch_calls[1]["skus"] == skus
+    for call in page.batch_calls:
+        assert set(call) == {"skus", "mode", "concurrency", "timeoutMs", "headers"}
+        assert call["concurrency"] == 5 and call["timeoutMs"] == 45000
+        assert call["headers"] == {
+            "Accept": "application/json", "x-o3-language": "ru", "x-o3-app-name": "dweb_client",
+        }
+    assert len(managers) == 1 and managers[0].entered == 1 and managers[0].exited == 1
+    logs = _patrol_logs(caplog, logging.INFO)
+    assert any("6773622090" in m and "2 条跟卖" in m for m in logs)
+    assert any("6102795640" in m and "0 条跟卖" in m for m in logs)
+    assert any("批量查询 2 个 SKU" in m for m in logs)
+    assert ozon_enricher._LOCK.acquire(timeout=0.1)
+    ozon_enricher._LOCK.release()
+
+
+def test_inspect_batch_splits_by_batch_size(monkeypatch):
+    skus = ["30101", "30102", "30103"]
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    _install_fake_camoufox(monkeypatch, page)
+    results = _run_batch(skus, batch_size=2, fetch_concurrency=2)
+    assert [r["status"] for r in results] == ["success", "success", "success"]
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
+        ("pdp", ["30101", "30102"]),
+        ("offers", ["30101", "30102"]),
+        ("pdp", ["30103"]),
+        ("offers", ["30103"]),
+    ]
+    assert all(c["concurrency"] == 2 for c in page.batch_calls)
+    assert len(page.goto_calls) == 1
+
+
+def test_inspect_batch_invalid_skus_dedupe_and_no_browser(monkeypatch, caplog):
+    page = FakeCamoufoxPage()
+    managers = _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["BAD", None, "30101x", "", "BAD"])
+    assert [r["status"] for r in results] == ["failed"] * 5
+    assert all(r["error"] == browser_worker.ERR_INVALID_SKU for r in results)
+    assert managers == [] and page.goto_calls == [] and page.batch_calls == []
+    invalid_logs = [m for m in _patrol_logs(caplog) if "code=invalid_sku" in m]
+    assert len(invalid_logs) == 3  # BAD / 30101x / 空串（None 归一为空串）各一次，重复不重复记
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([]) for _ in arg["skus"]]
+
+    page2 = FakeCamoufoxPage(batch_react=batch_react)
+    _install_fake_camoufox(monkeypatch, page2)
+    results = _run_batch(["BAD", "30101", "30101", "BAD"])
+    assert results[0]["error"] == browser_worker.ERR_INVALID_SKU
+    assert results[3]["error"] == browser_worker.ERR_INVALID_SKU
+    assert results[1]["status"] == "success" and results[2] == results[1]
+    assert [(c["mode"], c["skus"]) for c in page2.batch_calls] == [
+        ("pdp", ["30101"]), ("offers", ["30101"]),
+    ]
+
+
+def test_inspect_batch_missing_seller_list_fails_honestly_and_empty_list_is_zero(monkeypatch, caplog):
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [
+            _batch_offers_row([], seller_list=(sku == "30101"), extra_widget={"cardPrice": "1 000 ₽"})
+            for sku in arg["skus"]
+        ]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["6102793210", "30101"])
+    assert results[0] == {"status": "failed", "error": browser_worker.ERR_NO_OFFERS}
+    assert results[1]["status"] == "success" and results[1]["sellers"] == []
+    assert page.quote_scripts == []  # 结构缺失不误判为 0 跟卖，也不无谓回退
+    assert any("6102793210" in m and "code=parse_error" in m for m in _patrol_logs(caplog))
+
+
+def test_inspect_batch_sold_out_and_not_found_fall_back_to_page_flow(monkeypatch, caplog):
+    def goto_react(page, url):
+        if "6523353157" in url:
+            page.url = "https://www.ozon.ru/search/?from_global=true&text=Гамак&product_id=6523353157"
+            page._title = "Гамак для животных - купить на OZON"
+        elif "3999999999" in url:
+            page.url = "https://www.ozon.ru/search/?text=abc&secret=xyz"
+            page._title = "Поиск - OZON"
+
+    def probe_react(page):
+        if "6523353157" in page.url:
+            return _probe_state(
+                page.url, title=page._title, state_nodes=12, body_len=800,
+                product_markers=False, sold_out=True, product_id="6523353157",
+            )
+        if "/search" in page.url:
+            return _probe_state(
+                page.url, title=page._title, state_nodes=6, body_len=500,
+                product_markers=False, product_id="",
+            )
+        return _probe_state(page.url, title=page._title)
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            return [
+                {"redirect": True} if sku == "6523353157" else
+                {"fallback": True} if sku == "3999999999" else
+                _batch_pdp_row()
+                for sku in arg["skus"]
+            ]
+        return [_batch_offers_row([{"name": "Shop", "sku": "30202", "price": "500 ₽"}]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(goto_react=goto_react, probe_react=probe_react, batch_react=batch_react)
+    _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["30101", "6523353157", "3999999999"])
+
+    assert results[0]["status"] == "success" and len(results[0]["sellers"]) == 1
+    assert results[1] == {"status": "failed", "error": browser_worker.ERR_SOLD_OUT}
+    assert results[2] == {"status": "failed", "error": browser_worker.ERR_NOT_FOUND}
+    # 首件正常商品打开一次页面；两个回退项各打开一次商品页做原判定。
+    assert [c["url"] for c in page.goto_calls] == [
+        "https://www.ozon.ru/product/30101/",
+        "https://www.ozon.ru/product/6523353157/",
+        "https://www.ozon.ru/product/3999999999/",
+    ]
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
+        ("pdp", ["30101", "6523353157", "3999999999"]),
+        ("offers", ["30101"]),
+    ]
+    assert page.quote_scripts == []
+    logs = _patrol_logs(caplog)
+    sold = [m for m in logs if "6523353157" in m and "code=sold_out" in m]
+    assert sold and "url=https://www.ozon.ru/search/" in sold[0]
+    assert "text=" not in sold[0] and "SECRET" not in sold[0]
+    missing = [m for m in logs if "3999999999" in m and "code=not_found" in m]
+    assert missing and "secret" not in missing[0] and "text=abc" not in missing[0]
+
+
+def test_inspect_batch_pdp_fallback_uses_legacy_quote_for_own_and_offers(monkeypatch):
+    quote_data = {
+        "widgetStates": {"webSellerList-1-default-1": json.dumps({
+            "sellers": [{"name": "Legacy Shop", "sku": "30202", "price": "1 234 ₽"}],
+        })},
+        "own": {"cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽"},
+    }
+
+    def batch_react(page, arg):
+        return [{"fallback": True} for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react, quote_react=lambda p, s: quote_data)
+    _install_fake_camoufox(monkeypatch, page)
+    results = _run_batch(["30101"])
+    assert results[0]["status"] == "success"
+    assert results[0]["sellers"][0]["name"] == "Legacy Shop"
+    assert results[0]["own"] == {
+        "cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽",
+    }
+    assert [c["mode"] for c in page.batch_calls] == ["pdp"]
+    assert len(page.quote_scripts) == 1
+    assert "product_id=30101" in page.quote_scripts[0]
+    assert len(page.goto_calls) == 2  # 初始页面 + 回退逐页重新打开商品页
+
+
+def test_inspect_batch_stops_on_403_reopens_page_and_retries(monkeypatch, caplog):
+    calls = _no_sleep_backoff(monkeypatch)
+    attempts = {"n": 0}
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                # 第一个 SKU 403 后页面脚本停批，第二个未发起。
+                return [{"http": 403, "retryAfter": None}, None]
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([{"name": "Shop", "sku": "30202", "price": "500 ₽"}]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["30101", "30102"])
+
+    assert [r["status"] for r in results] == ["success", "success"]
+    assert calls == [(0, 0.0)]
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
+        ("pdp", ["30101", "30102"]),
+        ("pdp", ["30101", "30102"]),
+        ("offers", ["30101", "30102"]),
+    ]
+    assert [c["url"] for c in page.goto_calls] == [
+        "https://www.ozon.ru/product/30101/",
+        "https://www.ozon.ru/product/30101/",
+    ]
+    assert len(managers) == 1 and managers[0].exited == 1
+    assert any("停止发起后续请求" in m and "pdp" in m for m in _patrol_logs(caplog))
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_inspect_batch_blocked_http_retries_bounded_then_blocked(monkeypatch, caplog, status):
+    calls = _no_sleep_backoff(monkeypatch)
+
+    def batch_react(page, arg):
+        return [{"http": status, "retryAfter": None} for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["30101"])
+
+    assert results == [{"status": "blocked", "error": "Ozon 拦截了报价查询"}]
+    assert calls == [(0, 0.0), (1, 0.0)]
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [("pdp", ["30101"])] * 3
+    assert len(page.goto_calls) == 3
+    assert len(managers) == 1 and managers[0].exited == 1
+    assert any("30101" in m and "code=blocked" in m and "Ozon 拦截了报价查询" in m
+               for m in _patrol_logs(caplog))
+
+
+def test_inspect_batch_429_retry_after_and_blocked_short_circuits_remaining(monkeypatch):
+    calls = _no_sleep_backoff(monkeypatch)
+    attempts = {"n": 0}
+
+    def batch_react(page, arg):
+        # batch_size=1：30101 首次 429 Retry-After=7，重试成功后 30102 正常查询。
+        attempts["n"] += 1
+        if arg["skus"] == ["30101"] and arg["mode"] == "pdp" and attempts["n"] == 1:
+            return [{"http": 429, "retryAfter": "7"}]
+        if arg["mode"] == "pdp":
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([{"name": "Shop", "sku": "30202", "price": "500 ₽"}]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    _install_fake_camoufox(monkeypatch, page)
+    results = _run_batch(["30101", "30102"], batch_size=1)
+    assert [r["status"] for r in results] == ["success", "success"]
+    assert calls == [(0, 7.0)]
+
+    # 403 三次仍失败 → 会话标记 blocked，后续 SKU 不再发起任何请求/goto。
+    calls2 = _no_sleep_backoff(monkeypatch)
+
+    def always_forbidden(page, arg):
+        return [{"http": 403, "retryAfter": None} for _ in arg["skus"]]
+
+    page2 = FakeCamoufoxPage(batch_react=always_forbidden)
+    _install_fake_camoufox(monkeypatch, page2)
+    results = _run_batch(["30101", "30102"], batch_size=1)
+    assert results == [
+        {"status": "blocked", "error": "Ozon 拦截了报价查询"},
+        {"status": "blocked", "error": "Ozon 拦截了报价查询"},
+    ]
+    assert calls2 == [(0, 0.0), (1, 0.0)]
+    assert [(c["mode"], c["skus"]) for c in page2.batch_calls] == [("pdp", ["30101"])] * 3
+    assert [c["url"] for c in page2.goto_calls] == ["https://www.ozon.ru/product/30101/"] * 3
+
+
+def test_inspect_batch_challenge_waits_human_and_recovers(monkeypatch):
+    _no_sleep_backoff(monkeypatch)
+    state = {"challenge": False, "probe_calls": 0}
+
+    def goto_react(page, url):
+        if state["challenge"]:
+            page.url = url + "?__rr=1&token=secret"
+            page._title = "Antibot Challenge Page"
+
+    def probe_react(page):
+        if state["challenge"]:
+            state["probe_calls"] += 1
+            if state["probe_calls"] == 1:
+                return _probe_state(
+                    page.url, title="Antibot Challenge Page", state_nodes=0, body_len=0,
+                    product_markers=False, challenge=True,
+                )
+            return _probe_state("https://www.ozon.ru/product/30101/", title="Товар купить на OZON")
+        return _probe_state(page.url, title=page._title)
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp" and not state["challenge"] and not state["probe_calls"]:
+            state["challenge"] = True
+            return [{"challenge": True}]
+        if arg["mode"] == "pdp":
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([{"name": "Shop", "sku": "30202", "price": "500 ₽"}]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(goto_react=goto_react, probe_react=probe_react, batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    notifications = []
+    results = _run_batch(["30101"], notify=notifications.append, human_timeout=1.0, ready_timeout=0.5)
+
+    assert results[0]["status"] == "success" and len(results[0]["sellers"]) == 1
+    assert notifications[0] == {
+        "needHuman": True, "reason": "antibot_challenge", "sku": "30101",
+        "message": browser_worker.HUMAN_VERIFY_MESSAGE,
+        "tabUrl": "https://www.ozon.ru/product/30101/",
+    }
+    assert notifications[-1] is None
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
+        ("pdp", ["30101"]), ("pdp", ["30101"]), ("offers", ["30101"]),
+    ]
+    assert [c["url"] for c in page.goto_calls] == [
+        "https://www.ozon.ru/product/30101/", "https://www.ozon.ru/product/30101/",
+    ]
+    assert len(managers) == 1 and managers[0].exited == 1
+
+
+def test_inspect_batch_human_verification_timeout_blocks_and_stops(monkeypatch):
+    def goto_react(page, url):
+        page.url = url + "?__rr=1"
+        page._title = "Antibot Challenge Page"
+
+    def probe_react(page):
+        return _probe_state(
+            page.url, title="Antibot Challenge Page", state_nodes=0, body_len=0,
+            product_markers=False, challenge=True,
+        )
+
+    page = FakeCamoufoxPage(goto_react=goto_react, probe_react=probe_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    notifications = []
+    results = _run_batch(
+        ["30101", "30102"], notify=notifications.append, batch_size=1,
+        human_timeout=0.02, ready_timeout=0.02,
+    )
+    assert results == [
+        {"status": "blocked", "error": browser_worker.ERR_HUMAN_TIMEOUT},
+        {"status": "blocked", "error": browser_worker.ERR_HUMAN_TIMEOUT},
+    ]
+    assert page.batch_calls == []
+    assert [c["url"] for c in page.goto_calls] == ["https://www.ozon.ru/product/30101/"]
+    assert notifications[0]["needHuman"] is True and notifications[-1] is None
+    assert len(managers) == 1 and managers[0].exited == 1
+
+
+def test_inspect_batch_timeout_exhausted_does_not_block_next_group(monkeypatch, caplog):
+    calls = _no_sleep_backoff(monkeypatch)
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            if arg["skus"] == ["30101"]:
+                return [{"timeout": True}]
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([{"name": "Shop", "sku": "30202", "price": "500 ₽"}]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["30101", "30102"], batch_size=1)
+
+    assert results[0] == {"status": "failed", "error": browser_worker.ERR_PAGE_TIMEOUT}
+    assert results[1]["status"] == "success"
+    assert calls == [(0, 0.0), (1, 0.0)]
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
+        ("pdp", ["30101"]), ("pdp", ["30101"]), ("pdp", ["30101"]),
+        ("pdp", ["30102"]), ("offers", ["30102"]),
+    ]
+    assert len(managers) == 1 and managers[0].exited == 1
+    assert any("30101" in m and "code=timeout" in m for m in _patrol_logs(caplog))
+
+
+def test_inspect_batch_navigation_error_closes_and_restarts_browser(monkeypatch):
+    calls = _no_sleep_backoff(monkeypatch)
+    state = {"pdp_calls": 0}
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            state["pdp_calls"] += 1
+            if state["pdp_calls"] == 1:
+                raise RuntimeError("Target page, context or browser has been closed")
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([{"name": "Shop", "sku": "30202", "price": "500 ₽"}]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    results = _run_batch(["30101"])
+    assert results[0]["status"] == "success" and len(results[0]["sellers"]) == 1
+    assert calls == [(0, 0.0)]
+    assert len(managers) == 2
+    assert [m.entered for m in managers] == [1, 1]
+    assert [m.exited for m in managers] == [1, 1]
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
+        ("pdp", ["30101"]), ("pdp", ["30101"]), ("offers", ["30101"]),
+    ]
+    assert [c["url"] for c in page.goto_calls] == [
+        "https://www.ozon.ru/product/30101/", "https://www.ozon.ru/product/30101/",
+    ]
+
+
+def test_inspect_batch_unexpected_exception_fails_without_restart(monkeypatch, caplog):
+    calls = _no_sleep_backoff(monkeypatch)
+
+    def batch_react(page, arg):
+        raise ValueError("structure boom")
+
+    page = FakeCamoufoxPage(batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["30101"])
+    assert results == [{"status": "failed", "error": browser_worker.ERR_QUERY_FAILED}]
+    assert calls == [(0, 0.0), (1, 0.0)]
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [("pdp", ["30101"])] * 3
+    assert len(managers) == 1 and managers[0].exited == 1
+    assert any("30101" in m and "code=error" in m for m in _patrol_logs(caplog))
+
+
+def test_inspect_batch_cancel_before_start_and_mid_batch(monkeypatch):
+    page = FakeCamoufoxPage()
+    managers = _install_fake_camoufox(monkeypatch, page)
+    cancel = threading.Event()
+    cancel.set()
+    results = _run_batch(["30101", "30102"], cancel=cancel)
+    assert results == [{"status": "skipped"}, {"status": "skipped"}]
+    assert managers == [] and page.goto_calls == [] and page.batch_calls == []
+
+    cancel = threading.Event()
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            if arg["skus"] == ["30103", "30104"]:
+                cancel.set()  # 第二组请求在途时取消：结果丢弃，不再发后续请求
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([]) for _ in arg["skus"]]
+
+    page2 = FakeCamoufoxPage(batch_react=batch_react)
+    _install_fake_camoufox(monkeypatch, page2)
+    results = _run_batch(["30101", "30102", "30103", "30104"], cancel=cancel, batch_size=2)
+    assert [r["status"] for r in results] == ["success", "success", "skipped", "skipped"]
+    assert [(c["mode"], c["skus"]) for c in page2.batch_calls] == [
+        ("pdp", ["30101", "30102"]),
+        ("offers", ["30101", "30102"]),
+        ("pdp", ["30103", "30104"]),
+    ]
+
+
+def test_backoff_respects_cancel_without_sleeping():
+    cancel = threading.Event()
+    cancel.set()
+    started = time.monotonic()
+    with pytest.raises(browser_worker._Cancelled):
+        browser_worker._backoff(0, 5.0, cancel)
+    assert time.monotonic() - started < 0.5
+
+
+def test_inspect_batch_empty_batch_never_launches_browser(monkeypatch):
+    page = FakeCamoufoxPage()
+    managers = _install_fake_camoufox(monkeypatch, page)
+    assert _run_batch([]) == []
+    assert managers == [] and page.goto_calls == [] and page.batch_calls == []
+
+
+def test_run_with_batch_fetcher_records_progress_items_and_own(api_env, db_session, monkeypatch):
+    client = api_env["client"]
+    db_session.add(PricingConfig(id=1, exchange_rate_cny_to_rub=12.5))
+    store = _store(db_session)
+    p1 = _product(db_session, store, product_id="9001", sku="6773622090", name="Owned Offers")
+    p2 = _product(db_session, store, product_id="9002", sku="6102795640", name="Zero Offers")
+    p3 = _product(db_session, store, product_id="9003", sku="6523353157", name="Sold Out")
+    p4 = _product(db_session, store, product_id="9004", sku="6102793210", name="Header Only")
+    db_session.commit()
+    _inline(monkeypatch)
+    own_by_sku = {
+        "6773622090": {"cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽"},
+        "6102795640": {"cardPrice": "2 000 ₽", "sprice": "2 100 ₽", "originalPrice": None},
+        "6102793210": {"cardPrice": "1 400 ₽", "sprice": "1 500 ₽", "originalPrice": None},
+    }
+    offers_by_sku = {
+        "6773622090": [
+            {"name": "Shop A", "sku": "30202", "price": "1 100 ₽"},
+            {"name": "Shop B", "sku": "30303", "price": "1 400 ₽"},
+        ],
+        "6102795640": [],
+        "6102793210": None,  # 缺少 webSellerList，保持失败语义
+    }
+
+    def goto_react(page, url):
+        if "6523353157" in url:
+            page.url = "https://www.ozon.ru/search/?from_global=true&product_id=6523353157"
+            page._title = "Гамак для животных - купить на OZON"
+
+    def probe_react(page):
+        if "6523353157" in page.url:
+            return _probe_state(
+                page.url, title=page._title, state_nodes=12, body_len=800,
+                product_markers=False, sold_out=True, product_id="6523353157",
+            )
+        return _probe_state(page.url, title=page._title)
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp":
+            return [
+                {"redirect": True} if sku == "6523353157" else {"own": own_by_sku[sku]}
+                for sku in arg["skus"]
+            ]
+        return [
+            _batch_offers_row(offers_by_sku[sku], seller_list=offers_by_sku[sku] is not None)
+            for sku in arg["skus"]
+        ]
+
+    page = FakeCamoufoxPage(goto_react=goto_react, probe_react=probe_react, batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    created_fetchers = []
+
+    def make_fetcher():
+        fetcher = _fetcher(batch_size=2, fetch_concurrency=2)
+        created_fetchers.append(fetcher)
+        return fetcher
+
+    monkeypatch.setattr(browser_worker, "FETCHER_FACTORY", make_fetcher)
+    created = client.post("/api/patrol/runs", json={
+        "scope": "selected", "productIds": [p1.id, p2.id, p3.id, p4.id],
+    })
+    assert created.status_code == 202, created.text
+    run_id = created.json()["runId"]
+    body = client.get(f"/api/patrol/runs/{run_id}").json()
+    assert body["status"] == "partial"
+    assert body["total"] == 4 and body["processed"] == 4 and body["percent"] == 100
+    assert body["succeeded"] == 2 and body["failedCount"] == 2 and body["hijackedCount"] == 1
+    assert body["message"] == "2 个商品巡查失败，详见明细"
+    assert [item["productId"] for item in body["items"]] == [p1.id, p2.id, p3.id, p4.id]
+    assert [item["status"] for item in body["items"]] == ["success", "success", "failed", "failed"]
+    assert body["items"][2]["error"] == browser_worker.ERR_SOLD_OUT
+    assert body["items"][3]["error"] == browser_worker.ERR_NO_OFFERS
+    assert len(created_fetchers) == 1 and created_fetchers[0]._manager is None
+    assert len(managers) == 1 and managers[0].exited == 1
+    assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
+        ("pdp", ["6773622090", "6102795640"]),
+        ("offers", ["6773622090", "6102795640"]),
+        ("pdp", ["6523353157", "6102793210"]),
+        ("offers", ["6102793210"]),
+    ]
+    assert [c["url"] for c in page.goto_calls] == [
+        "https://www.ozon.ru/product/6773622090/",
+        "https://www.ozon.ru/product/6523353157/",
+    ]
+
+    db_session.expire_all()
+    row1 = db_session.get(PatrolProduct, p1.id)
+    assert row1.patrol_number == 2 and row1.patrol_staos == "2" and row1.patrol_status == "2"
+    assert row1.patrol_min == "1 100 ₽" and row1.patrol_max == "1 400 ₽"
+    assert row1.patrol_min_value == 1100 and row1.patrol_max_value == 1400
+    assert row1.card_price == "3 000 ₽" and row1.sprice == "3 100 ₽" and row1.original_price == "3 500 ₽"
+    assert row1.card_price_value == 3000
+    snap1 = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == p1.id))
+    assert snap1.status == "success" and snap1.competitor_count == 2 and snap1.hijacked is True
+    assert [s["name"] for s in snap1.sellers] == ["Shop A", "Shop B"]
+    assert snap1.sellers[0]["priceCny"] == 88.0
+
+    row2 = db_session.get(PatrolProduct, p2.id)
+    assert row2.patrol_number == 0 and row2.patrol_staos == "1" and row2.patrol_status == "2"
+    assert row2.card_price == "2 000 ₽" and row2.sprice == "2 100 ₽"
+    assert row2.original_price is None and row2.card_price_value == 2000
+    snap2 = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == p2.id))
+    assert snap2.status == "success" and snap2.competitor_count == 0 and snap2.hijacked is False
+    assert snap2.sellers == []
+
+    row3 = db_session.get(PatrolProduct, p3.id)
+    assert row3.patrol_number is None and row3.patrol_status == "0" and row3.card_price is None
+    snap3 = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == p3.id))
+    assert snap3.status == "failed" and snap3.error == browser_worker.ERR_SOLD_OUT
+    assert snap3.sellers is None and snap3.hijacked is None
+
+    row4 = db_session.get(PatrolProduct, p4.id)
+    assert row4.patrol_number is None and row4.patrol_status == "0" and row4.card_price is None
+    snap4 = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == p4.id))
+    assert snap4.status == "failed" and snap4.error == browser_worker.ERR_NO_OFFERS
+
+
+def test_run_batch_fetcher_waiting_verification_then_resume(api_env, db_session, monkeypatch):
+    client = api_env["client"]
+    factory = api_env["factory"]
+    db_session.add(PricingConfig(id=1, exchange_rate_cny_to_rub=12.5))
+    store = _store(db_session)
+    product = _product(db_session, store, product_id="9001", sku="30101", name="Verify")
+    db_session.commit()
+    _inline(monkeypatch)
+    _no_sleep_backoff(monkeypatch)
+    state = {"challenge": False, "probe_calls": 0, "seen": None}
+
+    def goto_react(page, url):
+        if state["challenge"]:
+            page.url = url + "?__rr=1"
+            page._title = "Antibot Challenge Page"
+
+    def probe_react(page):
+        if state["challenge"]:
+            state["probe_calls"] += 1
+            if state["probe_calls"] == 1:
+                return _probe_state(
+                    page.url, title="Antibot Challenge Page", state_nodes=0, body_len=0,
+                    product_markers=False, challenge=True,
+                )
+            if state["probe_calls"] == 2:
+                with factory() as session:
+                    run = session.scalar(select(PatrolRun).where(PatrolRun.status.in_(jobs.ACTIVE)))
+                    item = session.get(PatrolRunItem, (run.id, product.id))
+                    state["seen"] = {
+                        "status": run.status, "stage": run.stage,
+                        "verification": run.verification,
+                        "itemStatus": item.status, "message": run.message,
+                    }
+            return _probe_state("https://www.ozon.ru/product/30101/", title="Товар купить на OZON")
+        return _probe_state(page.url, title=page._title)
+
+    def batch_react(page, arg):
+        if arg["mode"] == "pdp" and not state["challenge"] and not state["probe_calls"]:
+            state["challenge"] = True
+            return [{"challenge": True}]
+        if arg["mode"] == "pdp":
+            return [_batch_pdp_row() for _ in arg["skus"]]
+        return [_batch_offers_row([{"name": "Shop", "sku": "30202", "price": "500 ₽"}]) for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(goto_react=goto_react, probe_react=probe_react, batch_react=batch_react)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    monkeypatch.setattr(
+        browser_worker, "FETCHER_FACTORY",
+        lambda: _fetcher(batch_size=2, fetch_concurrency=2, human_timeout=1.0, ready_timeout=0.5),
+    )
+    created = client.post("/api/patrol/runs", json={"scope": "selected", "productIds": [product.id]})
+    assert created.status_code == 202, created.text
+    body = client.get(f"/api/patrol/runs/{created.json()['runId']}").json()
+    assert body["status"] == "completed" and body["succeeded"] == 1
+    assert body["verification"] is None and body["items"][0]["status"] == "success"
+    assert state["seen"] == {
+        "status": "waiting_verification", "stage": "waiting_verification",
+        "verification": {
+            "needHuman": True, "reason": "antibot_challenge", "sku": "30101",
+            "message": browser_worker.HUMAN_VERIFY_MESSAGE,
+            "tabUrl": "https://www.ozon.ru/product/30101/",
+        },
+        "itemStatus": "waiting_verification", "message": browser_worker.HUMAN_VERIFY_MESSAGE,
+    }
+    assert len(managers) == 1 and managers[0].exited == 1
+    db_session.expire_all()
+    row = db_session.get(PatrolProduct, product.id)
+    assert row.patrol_status == "2" and row.patrol_number == 1
+    assert row.card_price == "3 000 ₽" and row.sprice == "3 100 ₽"
 
 
 def _online(db, store, **kw):

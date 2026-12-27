@@ -1,4 +1,5 @@
 """持久化巡查。每轮独立会话，浏览器等待期间释放数据库连接。"""
+import logging
 from datetime import datetime, timezone
 from threading import Lock, Thread
 
@@ -13,6 +14,7 @@ from .models import (
     PatrolProduct, PatrolRun, PatrolRunItem, PatrolSnapshot, amount,
 )
 
+logger = logging.getLogger("erp.patrol.jobs")
 ACTIVE = ("queued", "running", "waiting_verification")
 PENDING = ("pending", "fetching", "waiting_verification")
 _RESTART = "服务重启，任务已中断，请核对结果"
@@ -167,31 +169,53 @@ def _record(session, run, item, result):
                     .values(patrol_number=len(sellers)))
 
 
-def _inspect(factory, run_id, pk, rate, cancel_flag, fetcher=None):
+def _inspect_batch(factory, run_id, targets, rate, cancel_flag, fetcher):
     with factory.begin() as session:
         run = _get(session, run_id, lock=True)
         if run.status not in ACTIVE:
             return False
-        item = session.get(PatrolRunItem, (run_id, pk))
-        run.stage = item.status = "fetching"
-        run.message = "正在打开 Ozon 商品页"
-        sku = item.sku
-        session.get(PatrolProduct, pk).patrol_status = "1"
-    notify = lambda v: _verification(factory, run_id, pk, v)
-    if fetcher is not None:
-        result = fetcher.inspect_sku(sku, rate, notify, cancel_flag)
-    else:
-        result = browser_worker.inspect_sku(sku, rate, notify, cancel_flag)
-    with factory.begin() as session:
-        run = _get(session, run_id, lock=True)
-        if run.status not in ACTIVE:
-            return False
-        _record(session, run, session.get(PatrolRunItem, (run_id, pk)), result)
-        if run.processed == run.total:
-            if run.failed_count:
-                _finish(run, "partial" if run.succeeded else "failed", f"{run.failed_count} 个商品巡查失败，详见明细")
-            else:
-                _finish(run, "completed", "巡查完成")
+        run.stage = "fetching"
+        run.message = "正在读取报价"
+        skus = []
+        for pk in targets:
+            item = session.get(PatrolRunItem, (run_id, pk))
+            item.status = "fetching"
+            skus.append(item.sku)
+        session.execute(update(PatrolProduct).where(PatrolProduct.id.in_(targets)).values(patrol_status="1"))
+
+    verifying = targets[0]
+
+    def notify(value):
+        nonlocal verifying
+        if isinstance(value, dict):
+            wanted = str(value.get("sku") or "").strip()
+            verifying = next(
+                (pk for pk, sku in zip(targets, skus) if str(sku or "").strip() == wanted),
+                targets[0],
+            )
+        _verification(factory, run_id, verifying, value)
+
+    if hasattr(fetcher, "inspect_batch"):
+        results = fetcher.inspect_batch(skus, rate, notify, cancel_flag)
+    else:  # 兼容仅提供逐件入口的 fetcher
+        results = [fetcher.inspect_sku(sku, rate, notify, cancel_flag) for sku in skus]
+    results = list(results or [])
+    if len(results) != len(targets):
+        logger.warning("[patrol] 巡查 run=%s 报价结果数量异常 targets=%d results=%d",
+                       run_id, len(targets), len(results))
+        results = (results + [{"status": "failed", "error": "查询结果数量异常"}] * len(targets))[:len(targets)]
+    for pk, result in zip(targets, results):
+        with factory.begin() as session:
+            run = _get(session, run_id, lock=True)
+            if run.status not in ACTIVE:
+                return False
+            _record(session, run, session.get(PatrolRunItem, (run_id, pk)), result)
+            if run.processed == run.total:
+                if run.failed_count:
+                    status = "partial" if run.succeeded else "failed"
+                    _finish(run, status, f"{run.failed_count} 个商品巡查失败，详见明细")
+                else:
+                    _finish(run, "completed", "巡查完成")
     return True
 
 
@@ -208,10 +232,15 @@ def run_job(factory, run_id):
                 targets = list(session.scalars(select(PatrolRunItem.product_id)
                                .where(PatrolRunItem.run_id == run_id).order_by(PatrolRunItem.product_id)))
             cancel_flag = Cancellation(factory, run_id)
-            # 一次巡查 run 复用同一个 Camoufox 浏览器/页面，逐 SKU 串行读取并即时记录进度。
             fetcher = browser_worker.open_fetcher()
-            for pk in targets:
-                if not _inspect(factory, run_id, pk, rate, cancel_flag, fetcher):
+            size = 1
+            if hasattr(fetcher, "inspect_batch"):
+                try:
+                    size = max(1, int(getattr(fetcher, "batch_size", 1) or 1))
+                except (TypeError, ValueError):
+                    size = 1
+            for start in range(0, len(targets), size):
+                if not _inspect_batch(factory, run_id, targets[start:start + size], rate, cancel_flag, fetcher):
                     break
         except Exception:
             with factory.begin() as session:
