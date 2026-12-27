@@ -798,18 +798,18 @@ describe('巡查跟卖主页面 · 巡查方式与进度弹窗', () => {
     expect(dialog.text()).toContain('请选择本次巡查跟卖的打开方式，两种方式都会抓取跟卖数量和价格。')
     expect(dialog.text()).toContain('小窗口弹窗')
     expect(dialog.text()).toContain('由插件弹出很小的独立窗口抓取，请确认插件已开启。')
-    expect(dialog.text()).toContain('新建标签页')
-    expect(dialog.text()).toContain('在当前浏览器新开标签页抓取，巡查时会自动打开并关闭 ozon 标签页。')
+    expect(dialog.text()).toContain('独立浏览器查询')
+    expect(dialog.text()).toContain('使用 ERP 自带的独立浏览器（后台）打开 Ozon 商品页查询报价，无需人工操作。')
   })
 
-  it('小窗口为占位不发请求；新建标签页提交任务、轮询 waiting_verification、完成后自动关闭', async () => {
+  it('小窗口为占位不发请求；独立浏览器查询提交任务、轮询 waiting_verification、完成后自动关闭', async () => {
     vi.useFakeTimers()
     const wrapper = await mountView()
     await rowEls(wrapper)[0].find('input[type="checkbox"]').setValue(true)
     await button(wrapper, '巡查跟卖').trigger('click')
     const dialog = wrapper.find('.pt-mode-dialog')
     await button(dialog as unknown as VueWrapper, '小窗口弹窗').trigger('click')
-    expect(lastToast()).toEqual(['小窗口插件暂未适配，请使用新建标签页', 'info'])
+    expect(lastToast()).toEqual(['小窗口插件暂未适配，请使用独立浏览器查询', 'info'])
     expect(postCalls('/api/patrol/runs').length).toBe(0)
     expect(wrapper.find('.pt-mode-dialog').exists()).toBe(true)
 
@@ -822,7 +822,7 @@ describe('巡查跟卖主页面 · 巡查方式与进度弹窗', () => {
           total: 1,
           processed: 0,
           percent: 0,
-          verification: { message: '请在浏览器标签页完成滑块验证' },
+          verification: { message: '请在 ERP 独立浏览器中完成 Ozon 验证' },
           items: [{ productId: 101, sku: '111222333', status: 'waiting_verification' }],
         }
       }
@@ -837,7 +837,7 @@ describe('巡查跟卖主页面 · 巡查方式与进度弹窗', () => {
       }
     })
 
-    await button(dialog as unknown as VueWrapper, '新建标签页').trigger('click')
+    await button(dialog as unknown as VueWrapper, '独立浏览器查询').trigger('click')
     await flushMicro()
     expect(lastPostBody('/api/patrol/runs')).toEqual({
       productIds: [101],
@@ -849,7 +849,7 @@ describe('巡查跟卖主页面 · 巡查方式与进度弹窗', () => {
     expect(progress.find('.pt-modal__title').text()).toBe('巡查跟卖进度')
     expect(progress.find('.pt-modal__close').exists()).toBe(false)
     expect(progress.text()).toContain('已完成 0 / 1')
-    expect(progress.text()).toContain('巡查期间会自动打开并关闭 ozon 标签页，请勿手动关闭标签页或切走本页面')
+    expect(progress.text()).toContain('巡查期间会使用 ERP 自带的独立浏览器（后台）打开 Ozon 商品页查询报价，无需人工操作')
     expect(progress.text()).toContain('111222333')
     expect(progress.text()).toContain('等待中')
     expect(progress.text()).toContain('停 止')
@@ -858,7 +858,7 @@ describe('巡查跟卖主页面 · 巡查方式与进度弹窗', () => {
     await flushMicro()
     expect(runPolls).toBe(1)
     expect(progress.text()).toContain('需要人工验证')
-    expect(progress.text()).toContain('请在浏览器标签页完成滑块验证')
+    expect(progress.text()).toContain('请在 ERP 独立浏览器中完成 Ozon 验证')
     expect(progress.text()).toContain('等待验证')
     expect(progress.text()).toContain('停 止')
 
@@ -882,7 +882,7 @@ describe('巡查跟卖主页面 · 巡查方式与进度弹窗', () => {
     const wrapper = await mountView()
     await rowEls(wrapper)[0].find('input[type="checkbox"]').setValue(true)
     await button(wrapper, '巡查跟卖').trigger('click')
-    await button(wrapper.find('.pt-mode-dialog') as unknown as VueWrapper, '新建标签页').trigger('click')
+    await button(wrapper.find('.pt-mode-dialog') as unknown as VueWrapper, '独立浏览器查询').trigger('click')
     await flushMicro()
 
     setGet(/^\/api\/patrol\/runs\/run-1$/, {
@@ -909,7 +909,7 @@ describe('巡查跟卖主页面 · 巡查方式与进度弹窗', () => {
     // 停止流程
     await rowEls(wrapper)[0].find('input[type="checkbox"]').setValue(true)
     await button(wrapper, '巡查跟卖').trigger('click')
-    await button(wrapper.find('.pt-mode-dialog') as unknown as VueWrapper, '新建标签页').trigger('click')
+    await button(wrapper.find('.pt-mode-dialog') as unknown as VueWrapper, '独立浏览器查询').trigger('click')
     await flushMicro()
     setGet(/^\/api\/patrol\/runs\/run-1$/, { status: 'running', total: 1, processed: 0, percent: 0, items: [] })
     await vi.advanceTimersByTimeAsync(0)

@@ -1,18 +1,40 @@
-"""Ozon 只读报价读取。页面形状未知时拒绝把解析错误当成无人跟卖。"""
+"""Ozon 只读报价读取：使用 ERP 自带的独立浏览器（Camoufox）打开商品页查询。
+
+沿用 ERP 独立浏览器采集链路（``erp.shared.ozon_enricher``）的浏览器启动参数、
+挑战清除等待与导航重试逻辑；页面形状未知时拒绝把解析错误当成无人跟卖，
+并把「已售罄/下架」与真正「未找到 Ozon 商品」区分开。
+"""
 from __future__ import annotations
 
 import json
+import logging
+import os
+import re
+import time
 from decimal import Decimal
 from urllib.parse import urljoin, urlsplit
 
-from ...shared.browser_tab_bridge import (
-    ERR_CANCELLED, ERR_CAPTCHA, ERR_CLI_UNAVAILABLE, ERR_INVALID_SKU, ERR_NOT_FOUND, ERR_TIMEOUT,
-    OrcaTabBridge, TabBridgeError, TabState, build_product_url,
-)
+from ...shared import ozon_enricher
+from ...shared.ozon_page_parser import _detect_antibot_challenge
 from .models import amount
 
-# 测试可替换为 fake 桥接；生产保持 Orca 标签页桥接。
-BRIDGE_FACTORY = OrcaTabBridge
+logger = logging.getLogger("erp.patrol.browser_worker")
+
+# 对外的失败/拦截文案（jobs._record 写入 patrol_snapshots.error / patrol_run_items.error）。
+ERR_INVALID_SKU = "缺少有效的 Ozon SKU"
+ERR_NOT_FOUND = "未找到 Ozon 商品"
+ERR_SOLD_OUT = "商品已售罄/下架"
+ERR_PAGE_TIMEOUT = "等待 Ozon 商品页超时"
+ERR_ANTIBOT = "Ozon 反爬拦截/验证未通过"
+ERR_HUMAN_TIMEOUT = "等待人工验证超时"
+ERR_NO_OFFERS = "未取得有效的卖家报价数据，请核对页面结构"
+ERR_BROWSER_UNAVAILABLE = "ERP 独立浏览器（Camoufox）不可用"
+ERR_NAVIGATION = "Ozon 商品页跳转/导航异常，页面内容读取失败，请稍后重试"
+ERR_QUERY_FAILED = "查询 Ozon 报价异常"
+
+HUMAN_VERIFY_MESSAGE = "请在 ERP 独立浏览器（Camoufox）中完成 Ozon 验证"
+
+_SKU_RE = re.compile(r"^[0-9]{5,20}$")
 
 # 保持页面上下文内同源只读请求，只传回报价组件和可选的本店价格。
 _SCRIPT = """(async () => {
@@ -27,6 +49,57 @@ _SCRIPT = """(async () => {
     return {widgetStates: data.widgetStates, sellers: data.sellers, offers: data.offers,
             own: {cardPrice: own.cardPrice, sprice: own.price, originalPrice: own.originalPrice}};
 })()"""
+
+# 只读页面状态探测：URL/title/state 节点/售罄与挑战标记；不读 cookie/localStorage，不发网络请求。
+_PAGE_PROBE_SCRIPT = r"""(() => {
+  const href = location.href || '';
+  const title = document.title || '';
+  let path = '';
+  let productIdQuery = '';
+  try {
+    const u = new URL(href);
+    path = u.pathname || '';
+    productIdQuery = u.searchParams.get('product_id') || '';
+  } catch (e) {}
+  const body = ((document.body && document.body.innerText) || '');
+  const nodes = document.querySelectorAll('[id^="state-"]');
+  const stateNodeCount = nodes.length;
+  let productMarkers = !!document.querySelector('[data-widget="webPrice"],[data-widget="webGallery"],[data-widget="webProductHeading"]');
+  if (!productMarkers) {
+    for (const el of nodes) {
+      if (/^state-(webPrice|webGallery|webProductHeading|webCurrentSeller)/.test(el.id || '')) {
+        productMarkers = true;
+        break;
+      }
+    }
+  }
+  const head = body.trim().slice(0, 500).toLowerCase();
+  const challengeMarkers = /(я не робот|подтвердите, что вы не робот|доступ ограничен|access restricted|verify you are human|antibot challenge)/.test(head);
+  const soldOut = /(товар закончился|нет в наличии|товар недоступен|распродано|снят с продажи)/i.test(body);
+  return JSON.stringify({
+    href, title, path, readyState: document.readyState || '',
+    stateNodeCount, bodyTextLength: body.trim().length, bodyHead: body.trim().slice(0, 160),
+    productMarkers, challengeMarkers, soldOut, productIdQuery
+  });
+})()"""
+
+_CHALLENGE_TITLE_MARKERS = (
+    "antibot", "challenge", "captcha", "доступ ограничен", "access restricted",
+    "verify you are human",
+)
+_CHALLENGE_PATH_MARKERS = ("/antibot", "/challenge", "/captcha")
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(str(os.getenv(name, "")).strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_camoufox_executable() -> str | None:
+    """与智选独立浏览器采集共用同一套 camoufox.exe 定位逻辑。"""
+    return ozon_enricher._resolve_camoufox_executable()
 
 
 def _widget_state(state):
@@ -121,39 +194,458 @@ def parse(data, sku, rate):
     return {"status": "success", "sellers": sellers, "own": prices}
 
 
-def inspect_sku(sku, rate, notify, cancel):
-    handle = None
-    bridge = None
+# ---------------------------------------------------------------------------
+# 页面状态判定与日志辅助
+# ---------------------------------------------------------------------------
+def _safe_url(url) -> str:
+    """日志只保留 scheme://host/path，去掉 query 与 fragment（避免敏感参数落盘）。"""
     try:
-        url = build_product_url(sku)
-        bridge = BRIDGE_FACTORY()
+        parts = urlsplit(str(url or ""))
+        host = parts.hostname or ""
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        if port:
+            host = f"{host}:{port}"
+        return f"{parts.scheme}://{host}{parts.path}"[:200]
+    except Exception:  # noqa: BLE001 - 仅用于日志展示
+        return str(url or "")[:200]
 
-        def on_state(state, snapshot=None):
-            if state == TabState.WAITING_HUMAN:
-                notify({"needHuman": True, "reason": "antibot_challenge", "sku": sku,
-                        "message": "请在浏览器标签页中完成 Ozon 验证", "tabUrl": url})
-            elif state == TabState.READY:
-                notify(None)
 
-        bridge.on_state = on_state
-        handle = bridge.open_product_tab(url=url, focus=True)
-        bridge.wait_until_ready(handle.page_id, expected_sku=sku, cancel_event=cancel)
-        if cancel.is_set():
+def _log_failure(sku, code, error, info=None, exc=None):
+    info = info if isinstance(info, dict) else {}
+    url = _safe_url(info.get("href") or "")
+    title = str(info.get("title") or "").strip()[:80]
+    if exc is not None:
+        logger.warning(
+            "[patrol] SKU %s 报价查询失败 code=%s error=%s url=%s title=%s detail=%s",
+            sku, code, error, url or "-", title or "-", str(exc)[:200],
+        )
+    else:
+        logger.warning(
+            "[patrol] SKU %s 报价查询失败 code=%s error=%s url=%s title=%s",
+            sku, code, error, url or "-", title or "-",
+        )
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_timeout_error(exc) -> bool:
+    if exc is None:
+        return False
+    if "timeout" in type(exc).__name__.lower():
+        return True
+    text = str(exc).lower()
+    return "timeout" in text or "timed out" in text
+
+
+def _cancelled(cancel) -> bool:
+    return bool(cancel.is_set()) if cancel is not None else False
+
+
+def _notify(notify, value):
+    if notify is None:
+        return
+    try:
+        notify(value)
+    except Exception as exc:  # noqa: BLE001 - 回调异常不影响采集
+        logger.debug("[patrol] notify 回调异常: %s", exc)
+
+
+def _challenge_reason(info):
+    """返回反爬/验证页原因；正常页面返回 None。
+
+    注意：Camoufox 过盾后最终 PDP URL 仍可能保留 ``?__rr=1&abt_att=1`` 参数，
+    只要标题/正文已不是验证页，就不能仅凭 URL 里的 ``__rr`` 判为挑战页。
+    """
+    href = str(info.get("href") or "")
+    try:
+        path_l = (urlsplit(href).path or "").lower()
+    except ValueError:
+        path_l = ""
+    if any(marker in path_l for marker in _CHALLENGE_PATH_MARKERS):
+        return "页面重定向至验证地址"
+    title = str(info.get("title") or "")
+    title_l = title.lower()
+    if any(marker in title_l for marker in _CHALLENGE_TITLE_MARKERS):
+        return f"页面标题: {title.strip()[:80] or 'unknown'}"
+    if info.get("challengeMarkers"):
+        return "页面出现验证标记"
+    return None
+
+
+def _classify_page(info, sku):
+    """把页面探测结果归类为 challenge / product / sold_out / not_found / loading。"""
+    href = str(info.get("href") or "")
+    try:
+        path = (urlsplit(href).path or "").lower()
+    except ValueError:
+        path = ""
+    challenge = _challenge_reason(info)
+    if challenge:
+        return "challenge", challenge
+    if "/product/" in path:
+        if sku and sku not in href.lower():
+            return "not_found", "已跳转到其他商品页"
+        state_count = _as_int(info.get("stateNodeCount"))
+        body_len = _as_int(info.get("bodyTextLength"))
+        product_markers = bool(info.get("productMarkers"))
+        ready_state = str(info.get("readyState") or "").lower()
+        if product_markers and state_count >= 5 and body_len >= 80:
+            return "product", ""
+        if state_count >= 10 and body_len >= 80 and ready_state in ("interactive", "complete"):
+            return "product", ""
+        return "loading", ""
+    if "/search" in path or "/category" in path or path.rstrip("/") == "":
+        query_sku = str(info.get("productIdQuery") or "").strip()
+        # 售罄/下架：Ozon 常把 /product/<sku>/ 重定向到 /search?...&product_id=<sku>，
+        # 页面出现「Товар закончился」等不可售标记，或跳转 URL 明确携带该 SKU。
+        if info.get("soldOut") or (query_sku and query_sku == sku):
+            return "sold_out", ""
+        return "not_found", ""
+    return "not_found", "页面跳转到非商品页"
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _FetchFailure(Exception):
+    def __init__(self, status, error, code, info=None, exc=None):
+        super().__init__(error)
+        self.status = status
+        self.error = error
+        self.code = code
+        self.info = info
+        self.exc = exc
+
+
+class _SessionUnavailable(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+# ---------------------------------------------------------------------------
+# Camoufox 独立浏览器报价抓取会话（一次巡查 run 复用同一浏览器/页面）
+# ---------------------------------------------------------------------------
+class PatrolQuoteFetcher:
+    """复用同一个 Camoufox 浏览器与页面，逐 SKU 串行读取 Ozon 跟卖报价。
+
+    - 懒启动：首次 ``inspect_sku`` 时才启动浏览器，并在整个会话期间持有
+      ``ozon_enricher._LOCK``，避免与智选独立浏览器采集同时抢窗口；
+    - 单 SKU 失败不阻断后续 SKU；取消通过 ``cancel.is_set()`` 在等待/人工验证轮询中响应。
+    """
+
+    def __init__(
+        self,
+        *,
+        ready_timeout: float | None = None,
+        human_timeout: float | None = None,
+        goto_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ):
+        self.ready_timeout = float(
+            ready_timeout if ready_timeout is not None
+            else _env_float("PATROL_CAMOUFOX_READY_TIMEOUT", 30.0)
+        )
+        self.human_timeout = float(
+            human_timeout if human_timeout is not None
+            else _env_float("PATROL_CAMOUFOX_HUMAN_TIMEOUT", 120.0)
+        )
+        self.goto_timeout = float(
+            goto_timeout if goto_timeout is not None
+            else _env_float("PATROL_CAMOUFOX_GOTO_TIMEOUT", 35.0)
+        )
+        self.poll_interval = float(
+            poll_interval if poll_interval is not None
+            else _env_float("PATROL_CAMOUFOX_POLL_INTERVAL", 0.5)
+        )
+        self._manager = None
+        self._browser = None
+        self._page = None
+        self._lock_held = False
+        self._browser_error = ""
+        self._browser_error_code = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    # ---- 浏览器生命周期 -------------------------------------------------
+    def _acquire_browser_lock(self, cancel) -> bool:
+        if self._lock_held:
+            return True
+        while not _cancelled(cancel):
+            if ozon_enricher._LOCK.acquire(timeout=0.5):
+                self._lock_held = True
+                if _cancelled(cancel):
+                    self._release_browser_lock()
+                    return False
+                return True
+        return False
+
+    def _release_browser_lock(self) -> None:
+        if not self._lock_held:
+            return
+        self._lock_held = False
+        try:
+            ozon_enricher._LOCK.release()
+        except RuntimeError:
+            logger.debug("[patrol] Camoufox 全局锁释放异常（可能已释放）")
+
+    def _ensure_page(self, cancel):
+        if self._page is not None:
+            return self._page
+        if self._browser_error:
+            raise _SessionUnavailable(self._browser_error, self._browser_error_code)
+        exe = _resolve_camoufox_executable()
+        if not exe:
+            self._browser_error = f"{ERR_BROWSER_UNAVAILABLE}：未找到执行文件"
+            self._browser_error_code = "no_browser"
+            raise _SessionUnavailable(self._browser_error, self._browser_error_code)
+        if not self._acquire_browser_lock(cancel):
+            raise _Cancelled()
+        manager = None
+        try:
+            manager = ozon_enricher._camoufox_launch(exe)
+            browser = manager.__enter__()
+            page = browser.new_page()
+        except Exception as exc:
+            if manager is not None:
+                try:
+                    manager.__exit__(None, None, None)
+                except Exception:  # noqa: BLE001 - 清理失败不覆盖启动错误
+                    pass
+            self._release_browser_lock()
+            logger.warning("[patrol] ERP 独立浏览器（Camoufox）启动失败 exe=%s: %s", exe, exc)
+            self._browser_error = f"{ERR_BROWSER_UNAVAILABLE}：启动失败"
+            self._browser_error_code = "browser_error"
+            raise _SessionUnavailable(self._browser_error, self._browser_error_code) from exc
+        self._manager, self._browser, self._page = manager, browser, page
+        return page
+
+    def close(self) -> None:
+        manager = self._manager
+        self._manager = self._browser = self._page = None
+        if manager is not None:
+            try:
+                manager.__exit__(None, None, None)
+            except Exception as exc:  # noqa: BLE001 - 关闭失败只记录
+                logger.warning("[patrol] 关闭 ERP 独立浏览器（Camoufox）异常: %s", exc)
+        self._release_browser_lock()
+
+    # ---- 页面探测与等待 -------------------------------------------------
+    def _probe(self, page, sku):
+        raw = ozon_enricher._evaluate_with_navigation_retry(page, _PAGE_PROBE_SCRIPT, sku)
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        return raw if isinstance(raw, dict) else None
+
+    def _wait_for_human(self, page, sku, url, notify, cancel):
+        """遇到需要人工完成的 Ozon 验证：通知前端等待并在有限时间内轮询清除。"""
+        _notify(notify, {
+            "needHuman": True, "reason": "antibot_challenge", "sku": sku,
+            "message": HUMAN_VERIFY_MESSAGE, "tabUrl": url,
+        })
+        deadline = time.monotonic() + self.human_timeout
+        last_info = None
+        while True:
+            if _cancelled(cancel):
+                raise _Cancelled()
+            if time.monotonic() >= deadline:
+                raise _FetchFailure("blocked", ERR_HUMAN_TIMEOUT, "captcha", last_info)
+            ozon_enricher._safe_wait(page, max(10, int(self.poll_interval * 1000)))
+            try:
+                info = self._probe(page, sku)
+            except Exception as exc:  # noqa: BLE001 - 导航中的读取失败继续轮询
+                if ozon_enricher._is_navigation_error(exc) or _is_timeout_error(exc):
+                    continue
+                raise
+            if info is not None:
+                last_info = info
+                if not _challenge_reason(info):
+                    _notify(notify, None)
+                    return info
+
+    def _wait_for_page(self, page, sku, url, notify, cancel):
+        """返回 (verdict, info)；verdict 为 product / sold_out / not_found，或抛出 _FetchFailure。"""
+        try:
+            ozon_enricher._wait_for_challenge_to_clear(page, sku)
+        except Exception as exc:  # noqa: BLE001 - 导航/超时异常交由后续探测兜底
+            if not (ozon_enricher._is_navigation_error(exc) or _is_timeout_error(exc)):
+                raise
+        if _cancelled(cancel):
+            raise _Cancelled()
+
+        initial = None
+        try:
+            initial = self._probe(page, sku)
+        except Exception as exc:  # noqa: BLE001
+            if not (ozon_enricher._is_navigation_error(exc) or _is_timeout_error(exc)):
+                raise
+        if initial is not None and _challenge_reason(initial):
+            self._wait_for_human(page, sku, url, notify, cancel)
+
+        if _cancelled(cancel):
+            raise _Cancelled()
+        try:
+            ozon_enricher._wait_for_state_widgets(page, sku)
+        except Exception as exc:  # noqa: BLE001
+            if not (ozon_enricher._is_navigation_error(exc) or _is_timeout_error(exc)):
+                raise
+        ozon_enricher._safe_wait(page, 400)
+        if _cancelled(cancel):
+            raise _Cancelled()
+
+        deadline = time.monotonic() + self.ready_timeout
+        while True:
+            info = None
+            last_error = None
+            try:
+                info = self._probe(page, sku)
+            except Exception as exc:  # noqa: BLE001
+                if ozon_enricher._is_navigation_error(exc) or _is_timeout_error(exc):
+                    last_error = exc
+                else:
+                    raise
+            if info is not None:
+                verdict, detail = _classify_page(info, sku)
+                if verdict == "challenge":
+                    self._wait_for_human(page, sku, url, notify, cancel)
+                    deadline = time.monotonic() + self.ready_timeout
+                    continue
+                if verdict in ("product", "sold_out", "not_found"):
+                    return verdict, info, detail
+            if time.monotonic() >= deadline:
+                if last_error is not None and ozon_enricher._is_navigation_error(last_error):
+                    raise _FetchFailure("failed", ERR_NAVIGATION, "navigation", info, last_error)
+                if info is not None:
+                    blocked_reason = _detect_antibot_challenge(
+                        str(info.get("href") or ""), str(info.get("title") or ""),
+                        _as_int(info.get("stateNodeCount")), _as_int(info.get("bodyTextLength")),
+                    )
+                    if blocked_reason:
+                        raise _FetchFailure(
+                            "blocked", ERR_ANTIBOT, "antibot", info, blocked_reason
+                        )
+                raise _FetchFailure("failed", ERR_PAGE_TIMEOUT, "timeout", info, last_error)
+            if _cancelled(cancel):
+                raise _Cancelled()
+            ozon_enricher._safe_wait(page, max(10, int(self.poll_interval * 1000)))
+
+    # ---- 单 SKU 读取 -----------------------------------------------------
+    def inspect_sku(self, sku, rate, notify=None, cancel=None):
+        clean_sku = str(sku if sku is not None else "").strip()
+        if not _SKU_RE.fullmatch(clean_sku):
+            _log_failure(clean_sku[:32], "invalid_sku", ERR_INVALID_SKU)
+            return {"status": "failed", "error": ERR_INVALID_SKU}
+        if _cancelled(cancel):
             return {"status": "skipped"}
-        data = bridge.eval_json(handle.page_id, _SCRIPT.replace("__SKU__", sku))
-        return parse(data, sku, rate)
-    except TabBridgeError as exc:
-        if exc.code == ERR_CANCELLED:
+        url = f"https://www.ozon.ru/product/{clean_sku}/"
+        started = time.monotonic()
+        info = None
+        try:
+            try:
+                page = self._ensure_page(cancel)
+            except _SessionUnavailable as exc:
+                _log_failure(clean_sku, exc.code, exc.message)
+                return {"status": "failed", "error": exc.message}
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=int(self.goto_timeout * 1000))
+            except Exception as exc:  # noqa: BLE001
+                if ozon_enricher._is_navigation_error(exc):
+                    logger.debug("[patrol] SKU %s goto 遇到导航重定向，继续等待页面稳定: %s", clean_sku, exc)
+                elif _is_timeout_error(exc):
+                    _log_failure(clean_sku, "timeout", ERR_PAGE_TIMEOUT, exc=exc)
+                    return {"status": "failed", "error": ERR_PAGE_TIMEOUT}
+                else:
+                    raise
+            if _cancelled(cancel):
+                return {"status": "skipped"}
+
+            verdict, info, detail = self._wait_for_page(page, clean_sku, url, notify, cancel)
+            if _cancelled(cancel):
+                return {"status": "skipped"}
+            if verdict == "sold_out":
+                _log_failure(clean_sku, "sold_out", ERR_SOLD_OUT, info)
+                return {"status": "failed", "error": ERR_SOLD_OUT}
+            if verdict == "not_found":
+                _log_failure(clean_sku, "not_found", ERR_NOT_FOUND, info, detail or None)
+                return {"status": "failed", "error": ERR_NOT_FOUND}
+
+            # 正常 PDP：页面上下文同源只读 fetch 报价组件（复用 v1.6.1 的 _SCRIPT/parse）。
+            script = _SCRIPT.replace("__SKU__", clean_sku)
+            try:
+                data = ozon_enricher._evaluate_with_navigation_retry(page, script, clean_sku)
+            except Exception as exc:  # noqa: BLE001
+                if _is_timeout_error(exc):
+                    _log_failure(clean_sku, "timeout", ERR_PAGE_TIMEOUT, info, exc)
+                    return {"status": "failed", "error": ERR_PAGE_TIMEOUT}
+                if ozon_enricher._is_navigation_error(exc):
+                    _log_failure(clean_sku, "navigation", ERR_NAVIGATION, info, exc)
+                    return {"status": "failed", "error": ERR_NAVIGATION}
+                raise
+            if isinstance(data, str):
+                try:
+                    data = json.loads(data)
+                except ValueError:
+                    data = None
+            try:
+                result = parse(data, clean_sku, rate)
+            except (TypeError, AttributeError, ValueError):
+                if info.get("soldOut") and not info.get("productMarkers"):
+                    _log_failure(clean_sku, "sold_out", ERR_SOLD_OUT, info)
+                    return {"status": "failed", "error": ERR_SOLD_OUT}
+                _log_failure(clean_sku, "parse_error", ERR_NO_OFFERS, info)
+                return {"status": "failed", "error": ERR_NO_OFFERS}
+            cost_ms = int((time.monotonic() - started) * 1000)
+            if result.get("status") == "success":
+                logger.info(
+                    "[patrol] SKU %s 报价查询成功：%d 条跟卖，耗时 %dms",
+                    clean_sku, len(result.get("sellers") or []), cost_ms,
+                )
+            else:
+                _log_failure(
+                    clean_sku, str(result.get("status") or "failed"),
+                    str(result.get("error") or ""), info,
+                )
+            return result
+        except _Cancelled:
             return {"status": "skipped"}
-        if exc.code == ERR_CAPTCHA:
-            return {"status": "blocked", "error": "等待人工验证超时"}
-        reasons = {ERR_CLI_UNAVAILABLE: "浏览器桥接不可用", ERR_INVALID_SKU: "缺少有效的 Ozon SKU",
-                   ERR_NOT_FOUND: "未找到 Ozon 商品", ERR_TIMEOUT: "等待商品页超时"}
-        return {"status": "failed", "error": reasons.get(exc.code, "读取 Ozon 标签页失败")}
-    except (TypeError, AttributeError, ValueError):
-        return {"status": "failed", "error": "未取得有效的卖家报价数据，请核对页面结构"}
-    except Exception:
-        return {"status": "failed", "error": "查询 Ozon 报价异常"}
+        except _FetchFailure as exc:
+            _log_failure(clean_sku, exc.code, exc.error, exc.info or info, exc.exc)
+            return {"status": exc.status, "error": exc.error}
+        except Exception as exc:  # noqa: BLE001 - 单条异常不阻断批量
+            _log_failure(clean_sku, "error", ERR_QUERY_FAILED, info, exc)
+            return {"status": "failed", "error": ERR_QUERY_FAILED}
+
+
+# 测试可替换为 fake fetcher；生产每次巡查 run 通过 open_fetcher 复用同一浏览器会话。
+FETCHER_FACTORY = PatrolQuoteFetcher
+
+
+def open_fetcher() -> PatrolQuoteFetcher:
+    return FETCHER_FACTORY()
+
+
+def inspect_sku(sku, rate, notify=None, cancel=None):
+    """单 SKU 兼容入口：独立启动一次 Camoufox，查询后关闭。"""
+    fetcher = open_fetcher()
+    try:
+        return fetcher.inspect_sku(sku, rate, notify, cancel)
     finally:
-        if handle is not None and bridge is not None:
-            bridge.close_tab(handle.page_id)
+        fetcher.close()

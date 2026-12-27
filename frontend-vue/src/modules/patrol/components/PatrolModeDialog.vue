@@ -34,8 +34,8 @@ function close() {
         <button type="button" class="pt-mode-option" @click="emit('select', 'tab')">
           <span class="pt-mode-option__icon"><ExternalLink :size="22" /></span>
           <span class="pt-mode-option__text">
-            <span class="pt-mode-option__title">新建标签页</span>
-            <span class="pt-mode-option__sub">在当前浏览器新开标签页抓取，巡查时会自动打开并关闭 ozon 标签页。</span>
+            <span class="pt-mode-option__title">独立浏览器查询</span>
+            <span class="pt-mode-option__sub">使用 ERP 自带的独立浏览器（后台）打开 Ozon 商品页查询报价，无需人工操作。</span>
           </span>
         </button>
       </div>

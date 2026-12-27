@@ -68,7 +68,7 @@ function statusIcon(status: string | null | undefined): string {
           <div class="pt-progress-bar__inner" :style="{ width: `${safePercent}%` }"></div>
         </div>
         <div class="pt-progress-dialog__tip">
-          巡查期间会自动打开并关闭 ozon 标签页，请勿手动关闭标签页或切走本页面
+          巡查期间会使用 ERP 自带的独立浏览器（后台）打开 Ozon 商品页查询报价，无需人工操作
         </div>
 
         <div v-if="verificationMessage" class="pt-alert pt-alert--warning pt-progress-dialog__verify">

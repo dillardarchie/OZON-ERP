@@ -115,7 +115,7 @@ def export_products(body: schemas.Export, session: Session = Depends(get_session
 # ------------------------------ 巡查任务 ------------------------------
 
 
-@router.post("/runs", status_code=202, summary="创建巡查任务（新建标签页）")
+@router.post("/runs", status_code=202, summary="创建巡查任务（ERP 独立浏览器查询）")
 def create_run(body: schemas.Run, session: Session = Depends(get_session)):
     run_id = jobs.create_run(session, body)
     return {"runId": run_id, "jobId": run_id}
