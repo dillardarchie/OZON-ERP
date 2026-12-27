@@ -29,20 +29,46 @@ _SCRIPT = """(async () => {
 })()"""
 
 
+def _widget_state(state):
+    if isinstance(state, str):
+        try:
+            state = json.loads(state)
+        except (TypeError, ValueError):
+            return None
+    return state if isinstance(state, dict) else None
+
+
 def _offers(data):
+    widgets = data.get("widgetStates")
+    if not isinstance(widgets, dict):
+        widgets = {}
+    # Ozon /modal/otherOffersFromSellers 真实形状：widgetStates["webSellerList-*"] 的 .sellers。
+    # 空数组是合法的「0 个跟卖」；完全没有卖家列表结构才失败。
+    empty_sellers = None
+    for key, state in widgets.items():
+        if not (isinstance(key, str) and key.lower().startswith("websellerlist")):
+            continue
+        payload = _widget_state(state)
+        if payload is None or not isinstance(payload.get("sellers"), list):
+            continue
+        if payload["sellers"]:
+            return payload["sellers"]
+        if empty_sellers is None:
+            empty_sellers = payload["sellers"]
+    if empty_sellers is not None:
+        return empty_sellers
     for key in ("sellers", "offers"):
         if isinstance(data.get(key), list):
             return data[key]
-    for key, state in (data.get("widgetStates") or {}).items():
-        if not any(part in key.lower() for part in ("otheroffers", "otherseller", "listofsellers")):
+    for key, state in widgets.items():
+        if not (isinstance(key, str) and any(part in key.lower() for part in ("otheroffers", "otherseller", "listofsellers"))):
             continue
-        if isinstance(state, str):
-            state = json.loads(state)
-        if not isinstance(state, dict):
+        payload = _widget_state(state)
+        if payload is None:
             continue
         for field in ("sellers", "offers", "items"):
-            if isinstance(state.get(field), list):
-                return state[field]
+            if isinstance(payload.get(field), list):
+                return payload[field]
     raise ValueError("缺少其他卖家报价组件")
 
 
@@ -59,8 +85,10 @@ def _link(value, *, image=False):
 def _seller(row, rate):
     seller = row.get("seller") or {}
     raw = row.get("price")
-    if isinstance(raw, dict):
-        raw = raw.get("cardPrice") or raw.get("price") or raw.get("text")
+    for _ in range(2):
+        if not isinstance(raw, dict):
+            break
+        raw = next((raw[key] for key in ("cardPrice", "price", "text") if raw.get(key)), None)
     price = amount(raw)
     name = row.get("name") or seller.get("name") or row.get("sellerName")
     sku = str(row.get("sku") or "").strip()
@@ -108,7 +136,7 @@ def inspect_sku(sku, rate, notify, cancel):
                 notify(None)
 
         bridge.on_state = on_state
-        handle = bridge.open_product_tab(url=url)
+        handle = bridge.open_product_tab(url=url, focus=True)
         bridge.wait_until_ready(handle.page_id, expected_sku=sku, cancel_event=cancel)
         if cancel.is_set():
             return {"status": "skipped"}
