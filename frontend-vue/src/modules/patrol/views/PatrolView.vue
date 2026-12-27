@@ -608,7 +608,7 @@ function openPatrolMode(items: PatrolProductRow[]) {
 
 function onSelectMode(mode: 'popup' | 'tab') {
   if (mode === 'popup') {
-    toast('小窗口插件暂未适配，请使用新建标签页', 'info')
+    toast('小窗口插件暂未适配，请使用独立浏览器查询', 'info')
     return
   }
   modeVisible.value = false
@@ -721,7 +721,7 @@ function handleRunUpdate(run: PatrolRun) {
     progress.verificationMessage =
       (verification?.message && String(verification.message).trim()) ||
       run.message ||
-      '检测到需要人工验证，请在浏览器标签页中完成验证。'
+      '检测到需要人工验证，请在 ERP 独立浏览器窗口中完成验证。'
     progress.phase = 'running'
     scheduleRunPoll(1000)
     return

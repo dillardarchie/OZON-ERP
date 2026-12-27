@@ -167,17 +167,21 @@ def _record(session, run, item, result):
                     .values(patrol_number=len(sellers)))
 
 
-def _inspect(factory, run_id, pk, rate, cancel_flag):
+def _inspect(factory, run_id, pk, rate, cancel_flag, fetcher=None):
     with factory.begin() as session:
         run = _get(session, run_id, lock=True)
         if run.status not in ACTIVE:
             return False
         item = session.get(PatrolRunItem, (run_id, pk))
         run.stage = item.status = "fetching"
-        run.message = "正在打开商品标签页"
+        run.message = "正在打开 Ozon 商品页"
         sku = item.sku
         session.get(PatrolProduct, pk).patrol_status = "1"
-    result = browser_worker.inspect_sku(sku, rate, lambda v: _verification(factory, run_id, pk, v), cancel_flag)
+    notify = lambda v: _verification(factory, run_id, pk, v)
+    if fetcher is not None:
+        result = fetcher.inspect_sku(sku, rate, notify, cancel_flag)
+    else:
+        result = browser_worker.inspect_sku(sku, rate, notify, cancel_flag)
     with factory.begin() as session:
         run = _get(session, run_id, lock=True)
         if run.status not in ACTIVE:
@@ -193,6 +197,7 @@ def _inspect(factory, run_id, pk, rate, cancel_flag):
 
 def run_job(factory, run_id):
     with _browser_lock:
+        fetcher = None
         try:
             with factory.begin() as session:
                 run = _get(session, run_id, lock=True)
@@ -203,14 +208,19 @@ def run_job(factory, run_id):
                 targets = list(session.scalars(select(PatrolRunItem.product_id)
                                .where(PatrolRunItem.run_id == run_id).order_by(PatrolRunItem.product_id)))
             cancel_flag = Cancellation(factory, run_id)
+            # 一次巡查 run 复用同一个 Camoufox 浏览器/页面，逐 SKU 串行读取并即时记录进度。
+            fetcher = browser_worker.open_fetcher()
             for pk in targets:
-                if not _inspect(factory, run_id, pk, rate, cancel_flag):
+                if not _inspect(factory, run_id, pk, rate, cancel_flag, fetcher):
                     break
         except Exception:
             with factory.begin() as session:
                 run = _get(session, run_id, lock=True)
                 if run.status in ACTIVE:
                     _stop(session, run, "failed", "巡查任务异常中断，未完成的商品已跳过")
+        finally:
+            if fetcher is not None:
+                fetcher.close()
 
 
 def mark_interrupted(factory):

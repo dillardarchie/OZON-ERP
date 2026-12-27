@@ -234,6 +234,25 @@ def _evaluate_with_navigation_retry(
     raise last_exc
 
 
+def _camoufox_launch(executable_path: str) -> Any:
+    """构造 ERP 独立浏览器（Camoufox）启动管理器；智选采集与巡查报价共用同一套参数。"""
+    from camoufox.sync_api import Camoufox
+    from camoufox import DefaultAddons
+
+    return Camoufox(
+        executable_path=executable_path,
+        headless=False,
+        humanize=True,
+        ff_version=135,
+        i_know_what_im_doing=True,
+        locale="ru-RU",
+        os="windows",
+        window=(1280, 900),
+        exclude_addons=[DefaultAddons.UBO],
+        firefox_user_prefs=_CAMOUFOX_PREFS,
+    )
+
+
 def fetch_product_full_detail(sku: str, timeout_sec: int = 35) -> dict[str, Any]:
     """单条 SKU 买家全量多模态数据补全。失败时安全返回空包，不抛出异常。"""
     res = batch_fetch_product_details([sku], timeout_sec=timeout_sec)
@@ -273,21 +292,7 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
 
     with _LOCK:
         try:
-            from camoufox.sync_api import Camoufox
-            from camoufox import DefaultAddons
-
-            with Camoufox(
-                executable_path=exe,
-                headless=False,
-                humanize=True,
-                ff_version=135,
-                i_know_what_im_doing=True,
-                locale="ru-RU",
-                os="windows",
-                window=(1280, 900),
-                exclude_addons=[DefaultAddons.UBO],
-                firefox_user_prefs=_CAMOUFOX_PREFS,
-            ) as browser:
+            with _camoufox_launch(exe) as browser:
                 page = browser.new_page()
 
                 for sku in clean_skus:
