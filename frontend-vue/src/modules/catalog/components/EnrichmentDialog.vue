@@ -1,0 +1,627 @@
+<script setup lang="ts">
+/**
+ * 采集箱「AI 丰富信息」弹窗：
+ * 选选项（默认只补缺失，不改写已有有效标题/描述）→ 创建后台 job → 轮询进度 →
+ * 逐项审核建议（默认勾选安全项）→ 应用选中项写回采集箱并刷新评分环。
+ *
+ * 只写采集箱 products，不自动发布、不写线上商品；AI 建议必须经后端证据/字典校验。
+ */
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { http } from '@/shared/api/http'
+import { toast } from '@/shared/toast'
+import {
+  displaySuggestionValue,
+  enrichmentSourceLabel,
+  formatCollectScore,
+  type EnrichmentApplyResult,
+  type EnrichmentJob,
+  type EnrichmentJobItem,
+  type EnrichmentSuggestion,
+} from '../utils/contentScore'
+
+const props = withDefaults(defineProps<{
+  visible: boolean
+  productIds: string[]
+}>(), {
+  productIds: () => [],
+})
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'applied'): void
+}>()
+
+type Phase = 'setup' | 'running' | 'review'
+
+const phase = ref<Phase>('setup')
+const allowRewriteTitle = ref(false)
+const allowRewriteDescription = ref(false)
+const job = ref<EnrichmentJob | null>(null)
+const jobId = ref('')
+const starting = ref(false)
+const applying = ref(false)
+const error = ref('')
+const applyResults = ref<EnrichmentApplyResult[] | null>(null)
+const selection = ref<Record<string, Record<string, boolean>>>({})
+const productCount = computed(() => new Set(props.productIds.filter(Boolean)).size)
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollSeq = 0
+
+const STATUS_LABELS: Record<string, string> = {
+  pending: '排队中',
+  running: '生成中',
+  success: '已生成',
+  failed: '失败',
+  skipped: '已跳过',
+}
+
+function clearTimer() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+function stopPolling() {
+  clearTimer()
+  pollSeq++
+}
+
+function resetForOpen() {
+  stopPolling()
+  phase.value = 'setup'
+  allowRewriteTitle.value = false
+  allowRewriteDescription.value = false
+  job.value = null
+  jobId.value = ''
+  starting.value = false
+  applying.value = false
+  error.value = ''
+  applyResults.value = null
+  selection.value = {}
+}
+
+watch(
+  () => props.visible,
+  (visible) => {
+    if (visible) resetForOpen()
+    else stopPolling()
+  },
+)
+onBeforeUnmount(() => stopPolling())
+
+function syncSelection(current: EnrichmentJob | null) {
+  if (!current) {
+    selection.value = {}
+    return
+  }
+  const next: Record<string, Record<string, boolean>> = {}
+  for (const item of current.items || []) {
+    const previous = selection.value[item.productId] || {}
+    const map: Record<string, boolean> = {}
+    for (const suggestion of item.suggestions || []) {
+      const old = previous[suggestion.key]
+      map[suggestion.key] = typeof old === 'boolean' ? old : Boolean(suggestion.safe)
+    }
+    next[item.productId] = map
+  }
+  selection.value = next
+}
+
+function isSelected(productId: string, key: string): boolean {
+  return Boolean(selection.value[productId]?.[key])
+}
+function setSelected(productId: string, key: string, checked: boolean) {
+  const current = selection.value[productId] || {}
+  selection.value = {
+    ...selection.value,
+    [productId]: { ...current, [key]: checked },
+  }
+}
+const selectedTotal = computed(() => {
+  let total = 0
+  for (const map of Object.values(selection.value)) {
+    for (const checked of Object.values(map)) if (checked) total += 1
+  }
+  return total
+})
+
+function schedulePoll() {
+  clearTimer()
+  pollTimer = setTimeout(() => {
+    pollTimer = null
+    void pollJob()
+  }, 600)
+}
+
+async function pollJob() {
+  if (!jobId.value) return
+  const seq = ++pollSeq
+  try {
+    const response = await http.get<EnrichmentJob>(`/api/catalog/enrichment/jobs/${jobId.value}`)
+    if (seq !== pollSeq) return
+    const data = response.data
+    if (!data || typeof data !== 'object' || !Array.isArray(data.items)) {
+      throw new Error('任务状态响应格式无效')
+    }
+    job.value = data
+    error.value = ''
+    syncSelection(data)
+    if (data.status === 'completed') {
+      clearTimer()
+      phase.value = 'review'
+      return
+    }
+    phase.value = 'running'
+    schedulePoll()
+  } catch (e) {
+    if (seq !== pollSeq) return
+    error.value = `查询任务进度失败：${(e as Error).message}`
+    if (phase.value === 'running') schedulePoll()
+  }
+}
+
+async function start() {
+  if (starting.value) return
+  const ids = [...new Set(props.productIds.filter(Boolean))]
+  if (!ids.length) {
+    toast('请先选择要丰富信息的商品', 'info')
+    return
+  }
+  stopPolling()
+  starting.value = true
+  error.value = ''
+  applyResults.value = null
+  job.value = null
+  jobId.value = ''
+  selection.value = {}
+  phase.value = 'running'
+  try {
+    const response = await http.post<{ jobId: string; job: EnrichmentJob }>('/api/catalog/enrichment/jobs', {
+      productIds: ids,
+      options: {
+        allowRewriteTitle: allowRewriteTitle.value,
+        allowRewriteDescription: allowRewriteDescription.value,
+      },
+    })
+    const data = response.data
+    const id = data?.jobId || data?.job?.id || ''
+    if (!id) throw new Error('后端未返回任务 ID')
+    jobId.value = id
+    job.value = data.job || null
+    syncSelection(job.value)
+    await pollJob()
+  } catch (e) {
+    error.value = `创建丰富信息任务失败：${(e as Error).message}`
+    phase.value = 'setup'
+    job.value = null
+    jobId.value = ''
+  } finally {
+    starting.value = false
+  }
+}
+
+async function retryItems() {
+  if (!jobId.value) return
+  stopPolling()
+  error.value = ''
+  applyResults.value = null
+  phase.value = 'running'
+  try {
+    const response = await http.post<{ jobId: string; job: EnrichmentJob }>(
+      `/api/catalog/enrichment/jobs/${jobId.value}/retry`,
+      { includeSkipped: true },
+    )
+    if (response.data?.job) {
+      job.value = response.data.job
+      syncSelection(job.value)
+    }
+    await pollJob()
+  } catch (e) {
+    error.value = `重试失败：${(e as Error).message}`
+    phase.value = 'review'
+  }
+}
+
+function buildApplyItems() {
+  const items: Array<{
+    productId: string
+    baseHash: string
+    selections: Array<{ key: string; value: unknown }>
+  }> = []
+  for (const item of job.value?.items || []) {
+    const chosen = (item.suggestions || []).filter(s => isSelected(item.productId, s.key))
+    if (!chosen.length) continue
+    items.push({
+      productId: item.productId,
+      baseHash: item.baseHash || '',
+      selections: chosen.map(s => ({ key: s.key, value: s.value })),
+    })
+  }
+  return items
+}
+
+async function applySelected() {
+  if (applying.value) return
+  const items = buildApplyItems()
+  if (!items.length) {
+    toast('请先勾选要应用的建议', 'info')
+    return
+  }
+  applying.value = true
+  error.value = ''
+  const total = selectedTotal.value
+  try {
+    const response = await http.post<{ results: EnrichmentApplyResult[]; applied: number }>(
+      '/api/catalog/enrichment/apply',
+      { items },
+    )
+    const results = Array.isArray(response.data?.results) ? response.data.results : []
+    applyResults.value = results
+    const okCount = results.filter(r => r.ok).length
+    if (okCount > 0) {
+      toast(`已应用 ${okCount} 个商品（${total} 项建议）`, 'success')
+      emit('applied')
+    } else if (results.length) {
+      toast('应用未成功，请查看失败原因', 'error')
+    } else {
+      toast('后端未返回应用结果', 'error')
+    }
+  } catch (e) {
+    toast('应用失败：' + (e as Error).message, 'error')
+  } finally {
+    applying.value = false
+  }
+}
+
+function statusLabel(status: string): string {
+  return STATUS_LABELS[status] || status
+}
+function suggestionBefore(s: EnrichmentSuggestion): string {
+  return displaySuggestionValue(s.before)
+}
+function suggestionAfter(s: EnrichmentSuggestion): string {
+  return displaySuggestionValue(s.after)
+}
+function scoreBefore(item: EnrichmentJobItem): string {
+  return formatCollectScore(item.scoreBefore)
+}
+function scoreAfter(item: EnrichmentJobItem): string {
+  return formatCollectScore(item.scoreAfterEstimate)
+}
+function close() {
+  stopPolling()
+  emit('close')
+}
+</script>
+
+<template>
+  <div
+    v-if="visible"
+    class="enrich-overlay"
+    @click.self="close"
+    @keydown.esc="close"
+  >
+    <section
+      class="enrichment-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-label="AI 丰富信息"
+      tabindex="-1"
+    >
+      <header class="dialog-head">
+        <div class="head-text">
+          <h2>AI 丰富信息</h2>
+          <p class="dialog-sub">
+            已选 {{ productCount }} 个采集箱商品 · 默认仅补全缺失项 · 审核后才写入，不自动发布、不写线上商品
+          </p>
+        </div>
+        <button type="button" class="icon-close" aria-label="关闭" title="关闭" @click="close">×</button>
+      </header>
+
+      <div class="dialog-body">
+        <div v-if="error" class="dialog-error" role="alert">
+          {{ error }}
+          <button
+            v-if="jobId && phase === 'running'"
+            type="button"
+            class="mini-btn"
+            @click="pollJob"
+          >重试查询</button>
+        </div>
+
+        <section v-if="phase === 'setup' && !job" class="enrich-options">
+          <div class="option-note">
+            默认只补全缺失内容：不会覆盖已有有效标题、描述和属性值；营销词标签会被清理且绝不写回。
+            AI 建议会校验原文引用、本地字典值与类型，缺少证据时跳过；所有变更需你勾选后才会应用。
+          </div>
+          <label class="option-row">
+            <input v-model="allowRewriteTitle" type="checkbox" class="rewrite-title-toggle" />
+            <span>
+              <strong>允许改写已有标题</strong>
+              <small>默认关闭；开启后仅为已有正常标题生成改写草稿，仍需人工审核勾选。</small>
+            </span>
+          </label>
+          <label class="option-row">
+            <input v-model="allowRewriteDescription" type="checkbox" class="rewrite-desc-toggle" />
+            <span>
+              <strong>允许改写已有描述</strong>
+              <small>默认关闭；开启后仅为已达标的描述生成改写草稿，仍需人工审核勾选。</small>
+            </span>
+          </label>
+          <div class="option-tips">
+            <p>属性补全：按本地类目字典与原文特征精确匹配；重量/尺寸/认证/国家/厂商/型号等受保护字段不自动补全。</p>
+            <p>描述目标：缺失或不足 101 字符时生成 101–500 字符俄语描述；富内容（richContent）本期不自动生成。</p>
+            <p>图片/视频生成待接入影策，本功能不生成媒体。</p>
+          </div>
+        </section>
+
+        <template v-if="job">
+          <section class="job-progress" aria-label="任务进度">
+            <div class="progress-head">
+              <span class="job-status" :class="`job-${job.status}`">
+                {{ job.status === 'completed' ? '生成完成' : job.status === 'running' ? '正在生成…' : '排队中' }}
+              </span>
+              <span class="progress-text">
+                共 {{ job.summary.total }} 项：成功 {{ job.summary.success }} · 跳过 {{ job.summary.skipped }} · 失败 {{ job.summary.failed }}
+                <template v-if="job.summary.pending || job.summary.running"> · 处理中 {{ job.summary.pending + job.summary.running }}</template>
+              </span>
+              <button
+                v-if="phase === 'review' && job.summary.failed > 0"
+                type="button"
+                class="mini-btn enrich-retry"
+                @click="retryItems"
+              >重试失败/跳过项</button>
+            </div>
+            <div class="progress-bar">
+              <span
+                class="progress-fill"
+                :style="{ width: Math.round(((job.summary.total - job.summary.pending - job.summary.running) / Math.max(1, job.summary.total)) * 100) + '%' }"
+              ></span>
+            </div>
+            <div v-if="job.persistence === 'memory'" class="progress-hint">
+              任务与草稿保存在当前服务进程内存，服务重启会丢失；离开本页后任务仍会在后台继续，重新打开可再次生成。
+            </div>
+          </section>
+
+          <section class="enrich-items" aria-label="商品与建议列表">
+            <article
+              v-for="item in job.items"
+              :key="item.productId"
+              class="enrich-item"
+              :data-status="item.status"
+              :data-product-id="item.productId"
+            >
+              <div class="item-head">
+                <span class="status-badge" :class="`status-${item.status}`">{{ statusLabel(item.status) }}</span>
+                <span class="item-title" :title="item.title || item.productId">{{ item.title || item.productId }}</span>
+                <span class="item-id">{{ item.productId }}</span>
+                <span v-if="item.status === 'success' && phase === 'review'" class="item-score">
+                  预估分 {{ scoreBefore(item) }} → {{ scoreAfter(item) }}
+                  <em v-if="Number(item.estimatedGain) > 0" class="gain">+{{ formatCollectScore(item.estimatedGain) }}</em>
+                </span>
+              </div>
+
+              <div v-if="item.status === 'failed'" class="item-reason error">
+                失败原因：{{ item.error || item.reason || '未知错误' }}
+              </div>
+              <div v-else-if="item.status === 'skipped'" class="item-reason">
+                已跳过：{{ item.reason || '未发现可安全补全的内容' }}
+              </div>
+              <div v-else-if="item.status === 'pending' || item.status === 'running'" class="item-reason">
+                正在分析商品数据并生成建议…
+              </div>
+
+              <template v-if="item.status === 'success' && phase === 'review'">
+                <div v-if="item.schemaStatus && item.schemaStatus !== 'ready'" class="schema-inline">
+                  {{ item.schemaNote || '待补类目：本地缺少类目属性定义' }}
+                </div>
+                <div v-if="!(item.suggestions && item.suggestions.length)" class="item-reason">
+                  未生成可审核建议：{{ item.reason || '未发现可安全补全的内容' }}
+                </div>
+                <div
+                  v-for="s in item.suggestions"
+                  :key="s.key"
+                  class="suggestion-item"
+                  :data-key="s.key"
+                  :data-safe="s.safe ? 'true' : 'false'"
+                >
+                  <div class="suggestion-head">
+                    <label class="suggestion-check">
+                      <input
+                        type="checkbox"
+                        :checked="isSelected(item.productId, s.key)"
+                        :aria-label="`选择 ${s.label} 建议`"
+                        @change="setSelected(item.productId, s.key, ($event.target as HTMLInputElement).checked)"
+                      />
+                      <span class="suggestion-label">{{ s.label }}</span>
+                    </label>
+                    <span class="source-badge" :class="`source-${s.source}`">{{ enrichmentSourceLabel(s.source) }}</span>
+                    <span class="safe-badge" :class="{ safe: s.safe }">{{ s.safe ? '安全项' : '需人工复核' }}</span>
+                    <span v-if="s.key.startsWith('attribute:')" class="attr-id">{{ s.key.replace('attribute:', '属性 #') }}</span>
+                  </div>
+                  <div class="suggestion-diff">
+                    <div class="diff-col before">
+                      <span class="diff-tag">原值</span>
+                      <span class="diff-text">{{ suggestionBefore(s) }}</span>
+                    </div>
+                    <span class="diff-arrow">→</span>
+                    <div class="diff-col after">
+                      <span class="diff-tag">建议</span>
+                      <span class="diff-text">{{ suggestionAfter(s) }}</span>
+                    </div>
+                  </div>
+                  <div class="suggestion-reason">{{ s.reason }}</div>
+                  <ul v-if="s.evidence && s.evidence.length" class="evidence-list">
+                    <li v-for="(ev, idx) in s.evidence" :key="idx">
+                      <span class="evidence-source">{{ ev.source || '原文' }}</span>
+                      <span class="evidence-quote">{{ ev.quote }}</span>
+                    </li>
+                  </ul>
+                </div>
+                <details v-if="item.notes && item.notes.length" class="item-notes">
+                  <summary>提示与跳过原因（{{ item.notes.length }}）</summary>
+                  <ul>
+                    <li v-for="(note, idx) in item.notes" :key="idx">
+                      <span v-if="note.scope" class="note-scope">{{ note.scope }}</span>
+                      {{ note.reason }}
+                    </li>
+                  </ul>
+                </details>
+              </template>
+
+              <details v-else-if="item.status === 'skipped' && item.notes && item.notes.length" class="item-notes">
+                <summary>提示与跳过原因（{{ item.notes.length }}）</summary>
+                <ul>
+                  <li v-for="(note, idx) in item.notes" :key="idx">
+                    <span v-if="note.scope" class="note-scope">{{ note.scope }}</span>
+                    {{ note.reason }}
+                  </li>
+                </ul>
+              </details>
+            </article>
+          </section>
+
+          <section v-if="applyResults" class="apply-results" aria-label="应用结果">
+            <h3>应用结果</h3>
+            <div
+              v-for="(result, index) in applyResults"
+              :key="`${result.productId}-${index}`"
+              class="apply-result"
+              :class="{ ok: result.ok, failed: !result.ok }"
+            >
+              <template v-if="result.ok">
+                <strong>{{ result.productId }}</strong>
+                已应用 {{ (result.appliedKeys || []).length }} 项（{{ (result.appliedKeys || []).join('、') }}）；
+                预估分 {{ formatCollectScore(result.scoreBefore) }} → {{ formatCollectScore(result.scoreAfter) }}
+              </template>
+              <template v-else>
+                <strong>{{ result.productId }}</strong>
+                应用失败（{{ result.code || result.status || 'error' }}）：{{ result.error }}
+                <span v-if="result.currentBaseHash" class="conflict-hash">
+                  最新 baseHash：{{ result.currentBaseHash }}；请重新生成建议后再应用
+                </span>
+              </template>
+            </div>
+            <div v-if="applyResults.some(r => r.ok)" class="apply-note">
+              已写回采集箱商品并记录审计日志；未自动发布，未写入线上商品；列表评分环已刷新。
+            </div>
+          </section>
+        </template>
+      </div>
+
+      <footer class="dialog-foot">
+        <template v-if="phase === 'setup' && !job">
+          <button type="button" class="btn" @click="close">取消</button>
+          <button
+            type="button"
+            class="btn primary enrich-start"
+            :disabled="starting || !productCount"
+            @click="start"
+          >{{ starting ? '正在创建任务…' : '开始生成' }}</button>
+        </template>
+        <template v-else-if="phase === 'running'">
+          <span class="foot-hint">任务在后台运行，关闭窗口不会终止任务</span>
+          <button type="button" class="btn" @click="close">关闭</button>
+        </template>
+        <template v-else>
+          <button type="button" class="btn" :disabled="applying" @click="start">重新生成</button>
+          <button type="button" class="btn" @click="close">关闭</button>
+          <button
+            v-if="!applyResults"
+            type="button"
+            class="btn primary enrich-apply"
+            :disabled="applying || selectedTotal === 0"
+            @click="applySelected"
+          >{{ applying ? '正在应用…' : `应用选中项（${selectedTotal} 项）` }}</button>
+        </template>
+      </footer>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.enrich-overlay{position:fixed;inset:0;z-index:1200;background:rgba(15,23,42,.42);display:flex;align-items:center;justify-content:center;padding:20px}
+.enrichment-dialog{width:min(980px,96vw);max-height:90vh;background:#fff;border-radius:10px;box-shadow:0 18px 48px rgba(15,23,42,.22);display:flex;flex-direction:column;overflow:hidden;outline:none}
+.dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:15px 20px;border-bottom:1px solid #ebeef5}
+.head-text{min-width:0}
+.dialog-head h2{margin:0;font-size:17px;font-weight:700;color:#1f2d3d}
+.dialog-sub{margin:5px 0 0;font-size:12px;color:#8492a6;line-height:1.5}
+.icon-close{border:0;background:transparent;color:#8492a6;cursor:pointer;font-size:22px;line-height:1;padding:0 4px;border-radius:4px}
+.icon-close:hover{background:#f2f4f7;color:#1f2d3d}
+.dialog-body{padding:16px 20px;overflow:auto;flex:1;min-height:0}
+.dialog-error{padding:9px 12px;border-radius:6px;background:#fef0f0;color:#c73535;font-size:12.5px;border:1px solid #fde2e2;margin-bottom:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.enrich-options{display:flex;flex-direction:column;gap:10px}
+.option-note{padding:10px 12px;border-radius:6px;background:#f4f8ff;border:1px solid #e1ecff;color:#365a8f;font-size:12.5px;line-height:1.65}
+.option-row{display:flex;align-items:flex-start;gap:9px;padding:10px 12px;border:1px solid #e4e8ee;border-radius:7px;background:#fafbfc;cursor:pointer}
+.option-row input{margin-top:2px;cursor:pointer}
+.option-row strong{display:block;font-size:13px;color:#1f2d3d;font-weight:600}
+.option-row small{display:block;margin-top:3px;font-size:12px;color:#8492a6;line-height:1.5}
+.option-tips{font-size:12px;color:#8492a6;line-height:1.7;padding:2px 2px 0}
+.option-tips p{margin:0}
+.job-progress{border:1px solid #e4e8ee;border-radius:8px;padding:11px 13px;background:#fafbfc;margin-bottom:12px}
+.progress-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px}
+.job-status{font-weight:700;color:#1a73e8}
+.job-completed{color:#16803c}
+.progress-text{color:#5a6a7d}
+.progress-bar{height:6px;border-radius:3px;background:#e8edf5;overflow:hidden;margin:9px 0 6px}
+.progress-fill{display:block;height:100%;background:#4b8bf5;transition:width .25s ease}
+.progress-hint{font-size:11.5px;color:#94a3b8;line-height:1.5}
+.enrich-items{display:flex;flex-direction:column;gap:10px}
+.enrich-item{border:1px solid #e4e8ee;border-radius:8px;padding:12px;background:#fff}
+.enrich-item[data-status="failed"]{border-color:#f3c4c4;background:#fffafa}
+.item-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.status-badge{display:inline-flex;align-items:center;padding:1px 8px;border-radius:9px;font-size:11.5px;font-weight:600;background:#f4f4f5;color:#909399}
+.status-success{background:#f0f9eb;color:#16803c}
+.status-failed{background:#fef0f0;color:#c73535}
+.status-skipped{background:#f4f4f5;color:#8492a6}
+.status-running,.status-pending{background:#ecf5ff;color:#1a73e8}
+.item-title{font-weight:600;font-size:13px;color:#1f2d3d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:420px}
+.item-id{font-size:11.5px;color:#a3aebd}
+.item-score{margin-left:auto;font-size:12px;color:#5a6a7d;font-variant-numeric:tabular-nums;white-space:nowrap}
+.item-score .gain{color:#16803c;font-style:normal;font-weight:700;margin-left:4px}
+.item-reason{font-size:12px;color:#8492a6;margin-top:6px;line-height:1.5}
+.item-reason.error{color:#c73535}
+.schema-inline{margin-top:7px;padding:6px 9px;border-radius:5px;background:#fdf6ec;color:#9a5b00;font-size:11.5px}
+.suggestion-item{margin-top:9px;border:1px solid #ebeef5;border-radius:7px;padding:9px 10px;background:#fafbfc}
+.suggestion-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.suggestion-check{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.suggestion-check input{cursor:pointer}
+.suggestion-label{font-size:12.5px;font-weight:600;color:#1f2d3d}
+.source-badge{padding:1px 7px;border-radius:8px;font-size:11px;background:#eef4fe;color:#365a8f}
+.source-badge.source-ai{background:#f3efff;color:#5b3fb5}
+.source-badge.source-cleanup{background:#fdf6ec;color:#8a5a00}
+.safe-badge{padding:1px 7px;border-radius:8px;font-size:11px;background:#f4f4f5;color:#909399}
+.safe-badge.safe{background:#f0f9eb;color:#16803c}
+.attr-id{font-size:11px;color:#a3aebd}
+.suggestion-diff{display:flex;align-items:stretch;gap:8px;margin-top:7px}
+.diff-col{flex:1;min-width:0;border-radius:5px;padding:6px 8px;background:#fff;border:1px solid #ebeef5}
+.diff-col.after{border-color:#cfe3ff;background:#f7fbff}
+.diff-tag{display:block;font-size:10.5px;color:#a3aebd;margin-bottom:3px}
+.diff-text{display:block;font-size:12.5px;color:#1f2d3d;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:150px;overflow:auto}
+.diff-arrow{align-self:center;color:#a3aebd;font-size:14px;flex-shrink:0}
+.suggestion-reason{margin-top:6px;font-size:12px;color:#5a6a7d;line-height:1.5}
+.evidence-list{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:3px}
+.evidence-list li{font-size:11.5px;color:#8492a6;line-height:1.5;display:flex;gap:6px}
+.evidence-source{flex-shrink:0;padding:0 5px;border-radius:4px;background:#f1f3f6;color:#606266;height:fit-content}
+.evidence-quote{word-break:break-word}
+.item-notes{margin-top:8px;font-size:11.5px;color:#8492a6}
+.item-notes summary{cursor:pointer;padding:2px 0;color:#6b7a8d}
+.item-notes ul{margin:4px 0 0;padding-left:18px;line-height:1.65}
+.note-scope{font-weight:600;color:#6b7a8d;margin-right:4px}
+.apply-results{margin-top:14px;border:1px solid #e4e8ee;border-radius:8px;padding:11px 13px;background:#fafbfc}
+.apply-results h3{margin:0 0 8px;font-size:13px;font-weight:700;color:#1f2d3d}
+.apply-result{font-size:12.5px;line-height:1.65;padding:5px 0;border-top:1px dashed #e4e8ee}
+.apply-result:first-of-type{border-top:0}
+.apply-result.ok{color:#16803c}
+.apply-result.failed{color:#c73535}
+.conflict-hash{display:block;font-size:11.5px;color:#9a5b00;word-break:break-all}
+.apply-note{margin-top:6px;font-size:11.5px;color:#8492a6;line-height:1.5}
+.mini-btn{border:1px solid #dcdfe6;background:#fff;border-radius:4px;padding:3px 8px;font-size:11.5px;color:#5a6a7d;cursor:pointer}
+.mini-btn:hover{color:#1a73e8;border-color:#b9d4f5}
+.dialog-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid #ebeef5;background:#fafbfc;flex-wrap:wrap}
+.foot-hint{font-size:11.5px;color:#94a3b8;margin-right:auto}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dcdfe6;background:#fff;border-radius:4px;padding:7px 14px;font-size:13px;color:#5a6a7d;cursor:pointer;white-space:nowrap}
+.btn:hover:not(:disabled){color:#1a73e8;border-color:#b9d4f5}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.primary{background:#1a73e8;border-color:#1a73e8;color:#fff}
+.btn.primary:hover:not(:disabled){background:#1558b0;border-color:#1558b0;color:#fff}
+</style>
