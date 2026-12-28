@@ -2936,10 +2936,18 @@ function generateSkuTable() {
           const skuTitle = productTitle || savedSku.title || ('SKU ' + (i + 1));
           // 货源价 = 1688 采集价格（CNY），优先使用SKU自身货源价，回退到商品级货源价
           const sourcePrice = savedSku.sourcePrice || window._editingProduct?.sourcePrice || '';
-          // 售价/划线价：优先使用已保存的值，否则从货源价自动计算（Ozon 售价 = 货源价 × 汇率 × 利润系数）
+          // 售价/划线价：优先使用SKU已保存值，其次使用商品级已设定售价/划线价（列表与发布同源），
+          // 仅当两者都没有有效值时，才按货源价自动估算（新商品/未定价商品兜底）。
           const autoCalc = sourcePrice ? calcPriceFromSource(parseFloat(sourcePrice)) : { price: 0, oldPrice: 0 };
-          const skuPrice = savedSku.price ?? autoCalc.price ?? '';
-          const skuOldPrice = savedSku.oldPrice ?? savedSku.old_price ?? autoCalc.oldPrice ?? '';
+          const productPrice = window._editingProduct?.price;
+          const productOldPrice = window._editingProduct?.oldPrice ?? window._editingProduct?.old_price;
+          const hasProductPrice = productPrice !== undefined && productPrice !== null && productPrice !== ''
+            && Number.isFinite(Number(productPrice)) && Number(productPrice) > 0;
+          const hasProductOldPrice = productOldPrice !== undefined && productOldPrice !== null && productOldPrice !== ''
+            && Number.isFinite(Number(productOldPrice)) && Number(productOldPrice) > 0;
+          const skuPrice = savedSku.price ?? (hasProductPrice ? productPrice : (autoCalc.price ?? ''));
+          const skuOldPrice = savedSku.oldPrice ?? savedSku.old_price
+            ?? (hasProductOldPrice ? productOldPrice : (hasProductPrice ? '' : (autoCalc.oldPrice ?? '')));
           const skuStock = savedSku.stock ?? '';
           const weight = savedSku.weight || window._editingProduct?.weight || '';
           const length = savedSku.length || window._editingProduct?.length || '';
