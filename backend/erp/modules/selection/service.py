@@ -605,6 +605,46 @@ def workbench_page(session, *, page=1, page_size=20, task_id="", verify_status="
     return {"rows": items, "total": total, "page": page, "pageSize": page_size}
 
 
+def _optional_cny(value):
+    """可选 CNY 金额（如运费）：保留 0，缺失/非法返回 None。"""
+    if value is None or value == "":
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(amount, 6) if amount >= 0 else None
+
+
+def catalog_freight_by_skus(session, skus):
+    """按竞品 SKU 批量读取智选资产上的货源运费快照（CNY）。
+
+    供采集箱导入、列表只读补全与历史回填写回共用，避免各入口各自解析字段：
+    ``domestic_freight_cny`` -> ``domesticFreight``（国内运费），
+    ``freight_cny`` -> ``internationalFreight``（国际运费/跨境物流）。
+    """
+    wanted = list(dict.fromkeys(str(sku).strip() for sku in (skus or []) if str(sku or "").strip()))
+    if not wanted:
+        return {}
+    rows = session.execute(
+        select(
+            SelectionAsset.competitor_sku,
+            SelectionAsset.domestic_freight_cny,
+            SelectionAsset.freight_cny,
+        ).where(
+            SelectionAsset.platform == "ozon",
+            SelectionAsset.competitor_sku.in_(wanted),
+        )
+    ).all()
+    result = {}
+    for sku, domestic, freight in rows:
+        result[str(sku)] = {
+            "domesticFreight": _optional_cny(domestic),
+            "internationalFreight": _optional_cny(freight),
+        }
+    return result
+
+
 def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_sources=None):
     """把资产映射成采集箱商品字段（供 /products/collect 契约）。
 
@@ -745,6 +785,8 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
         "price": price_cny,
         "oldPrice": old_price_cny,
         "sourcePrice": source_price,
+        "domesticFreight": _optional_cny(getattr(asset, "domestic_freight_cny", None)),
+        "internationalFreight": _optional_cny(getattr(asset, "freight_cny", None)),
         "weight": str(w_g) if w_g else "",
         "weightValue": w_g,
         "weight_value": w_g,
