@@ -46,6 +46,10 @@ _DEFAULT_FETCH_CONCURRENCY = 5
 _DEFAULT_PDP_CONCURRENCY = 5
 _DEFAULT_OFFERS_CONCURRENCY = 10
 _OFFERS_PATH = "/modal/otherOffersFromSellers?product_id=__SKU__&sort=price&page_changed=true"
+# Ozon offers modal 空态固定标题：在售但没有任何其他卖家时，modal 只返回该标题、
+# 排序组件和分隔条，不返回 webSellerList-*。售罄商品 modal 也具有同样空态，
+# 必须结合 PDP 已确认在售且归属本 SKU（有效本店价 own）才能判 0 跟卖。
+_EMPTY_OFFERS_TITLE = "Другие предложения от продавцов на Ozon"
 # 与 Ozon 页面自身接口请求一致的最小稳定头；不带会随前端发布变化的版本号。
 _BATCH_HEADERS = {
     "Accept": "application/json",
@@ -64,7 +68,8 @@ _SCRIPT = """(async () => {
     const price = document.querySelector('[id^="state-webPrice-"]');
     const own = JSON.parse(price?.getAttribute('data-state') || '{}');
     return {widgetStates: data.widgetStates, sellers: data.sellers, offers: data.offers,
-            own: {cardPrice: own.cardPrice, sprice: own.price, originalPrice: own.originalPrice}};
+            own: {cardPrice: own.cardPrice, sprice: own.price, originalPrice: own.originalPrice,
+                  isAvailable: own.isAvailable}};
 })()""".replace("__OFFERS_PATH__", _OFFERS_PATH)
 
 # 同一健康页面内批量并发查询：phase='pdp' 取该 SKU 自己的 webPrice（本店价），
@@ -225,7 +230,8 @@ def _offers(data):
     if not isinstance(widgets, dict):
         widgets = {}
     # Ozon /modal/otherOffersFromSellers 真实形状：widgetStates["webSellerList-*"] 的 .sellers。
-    # 空数组是合法的「0 个跟卖」；完全没有卖家列表结构才失败。
+    # 空数组是合法的「0 个跟卖」；完全没有卖家列表结构时由 parse 结合明确空态与
+    # 已确认本店价判定，无法确认的空结构仍失败。
     empty_sellers = None
     for key, state in widgets.items():
         if not (isinstance(key, str) and key.lower().startswith("websellerlist")):
@@ -252,6 +258,53 @@ def _offers(data):
             if isinstance(payload.get(field), list):
                 return payload[field]
     raise ValueError("缺少其他卖家报价组件")
+
+
+def _confirmed_own(own) -> bool:
+    """已确认在售的本店价：PDP JSON 的 webPrice 或商品页 DOM state-webPrice。"""
+    if not isinstance(own, dict) or own.get("isAvailable") is False:
+        return False
+    return amount(own.get("cardPrice")) is not None and amount(own.get("sprice")) is not None
+
+
+def _is_empty_offers_modal(data) -> bool:
+    """识别 Ozon「在售但没有任何其他卖家」时 offers modal 的固定空态结构。
+
+    实测（6523174470 / 6102793210 / 6102794762）HTTP 200、pageType=modal，
+    widgetStates 仅有 separator、标题 textBlock（Другие предложения от продавцов
+    на Ozon）和排序组件 webSellersSortSwitcher，完全没有 webSellerList-*。
+    售罄商品（6523353157）的 modal 也是同样空态，所以调用方必须同时满足
+    ``_confirmed_own``（PDP 已确认在售且归属本 SKU）才可判 0 跟卖；
+    webSellerList 存在但损坏、或缺少标题/排序组件的未知结构不算空态。
+    """
+    if not isinstance(data, dict):
+        return False
+    widgets = data.get("widgetStates")
+    if not isinstance(widgets, dict):
+        return False
+    has_title = False
+    has_sort = False
+    for key, state in widgets.items():
+        if not isinstance(key, str):
+            continue
+        low = key.lower()
+        if low.startswith("websellerlist"):
+            return False
+        payload = _widget_state(state)
+        if payload is None:
+            if low.startswith(("textblock", "websellerssortswitcher")):
+                return False
+            continue
+        if low.startswith("textblock"):
+            body = payload.get("body")
+            text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False, default=str)
+            if _EMPTY_OFFERS_TITLE in re.sub(r"\s+", " ", text):
+                has_title = True
+        elif low.startswith("websellerssortswitcher"):
+            tabs = payload.get("tabs")
+            if isinstance(tabs, list) and tabs:
+                has_sort = True
+    return has_title and has_sort
 
 
 def _link(value, *, image=False):
@@ -293,8 +346,16 @@ def parse(data, sku, rate):
     http = data.get("http")
     if http not in (None, 200):
         return {"status": "failed", "error": f"Ozon 报价接口返回 HTTP {http}"}
+    try:
+        rows = _offers(data)
+    except ValueError:
+        # 在售无其他卖家：offers modal 为固定空态且本店价已确认有效 → 0 跟卖；
+        # 其余缺 sellerList 的未知/异常结构保持解析失败。
+        if not (_confirmed_own(data.get("own")) and _is_empty_offers_modal(data)):
+            raise
+        rows = []
     sellers = []
-    for row in _offers(data):
+    for row in rows:
         if row.get("isSelf") is True or str(row.get("sku")) == sku:
             continue
         sellers.append(_seller(row, rate))
@@ -318,7 +379,8 @@ def _batch_outcome(data, sku, rate, phase, own=None):
     - 单请求超时/网络抖动（scope=item）：只在健康页面重试该 SKU，不阻断其余结果、
       不触发重开页面；
     - 重定向/404 或 PDP 取不到本店价返回 fallback，交给原有逐页流程判定售罄/未找到；
-    - 合法 modal 但缺少 webSellerList 维持 v1.6.2 语义：如实失败，不当作 0 跟卖。
+    - 合法 modal 且为 Ozon 固定空态（标题 textBlock + webSellersSortSwitcher、无
+      webSellerList）且 PDP 已确认在售本店价时判成功 0 跟卖；结构异常仍如实失败。
     """
     if data is None or not isinstance(data, dict):
         # 脚本因会话异常停止后，未发出的 SKU 为 null；需要会话恢复后重试用。
