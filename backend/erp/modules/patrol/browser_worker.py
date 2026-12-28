@@ -38,7 +38,13 @@ HUMAN_VERIFY_MESSAGE = "请在 ERP 独立浏览器（Camoufox）中完成 Ozon �
 
 _SKU_RE = re.compile(r"^[0-9]{5,20}$")
 _BATCH_ATTEMPTS = 3
-_BATCH_REQUEST_TIMEOUT_MS = 45000
+_BATCH_REQUEST_TIMEOUT_MS = 25000
+_BATCH_REQUEST_TIMEOUT_MIN_MS = 5000
+_BATCH_REQUEST_TIMEOUT_MAX_MS = 60000
+_DEFAULT_BATCH_SIZE = 10
+_DEFAULT_FETCH_CONCURRENCY = 5
+_DEFAULT_PDP_CONCURRENCY = 5
+_DEFAULT_OFFERS_CONCURRENCY = 10
 _OFFERS_PATH = "/modal/otherOffersFromSellers?product_id=__SKU__&sort=price&page_changed=true"
 # 与 Ozon 页面自身接口请求一致的最小稳定头；不带会随前端发布变化的版本号。
 _BATCH_HEADERS = {
@@ -62,14 +68,15 @@ _SCRIPT = """(async () => {
 })()""".replace("__OFFERS_PATH__", _OFFERS_PATH)
 
 # 同一健康页面内批量并发查询：phase='pdp' 取该 SKU 自己的 webPrice（本店价），
-# phase='offers' 取跟卖报价。一次最多发 concurrency 个同源只读 GET；遇到挑战/
-# 401/403/429/网络异常/响应结构异常立即停止发起队列里的新请求，由 Python 停顿重试。
+# phase='offers' 取跟卖报价。一次最多发 concurrency 个同源只读 GET；只有会话级
+# 异常（挑战/401/403/429/HTML/结构异常）才停止发起队列里的新请求，由 Python 重开
+# 页面重试；单请求超时/网络抖动不阻塞队列，由 Python 只重试该 SKU。
 # 绝不把当前打开的页面 DOM 价格套用到整批 SKU。
 _BATCH_SCRIPT = r"""async (arg) => {
     const skus = (arg && arg.skus) || [];
     const mode = (arg && arg.mode) || 'pdp';
     const concurrency = Math.max(1, Number((arg && arg.concurrency) || 1));
-    const timeoutMs = Number((arg && arg.timeoutMs) || 45000);
+    const timeoutMs = Number((arg && arg.timeoutMs) || 25000);
     const headers = (arg && arg.headers) || {};
     const challengeRe = /antibot|captcha|challenge|доступ ограничен|verify you are human|access restricted/i;
     if (location.origin !== 'https://www.ozon.ru' || challengeRe.test(document.title || '')) {
@@ -78,8 +85,8 @@ _BATCH_SCRIPT = r"""async (arg) => {
     const results = {};
     let cursor = 0;
     let stop = false;
-    const retryable = (r) => !!(r && (r.challenge || r.html || r.structural || r.timeout || r.network ||
-        (typeof r.http === 'number' && r.http !== 404)));
+    const sessionError = (r) => !!(r && (r.challenge || r.html || r.structural ||
+        r.http === 401 || r.http === 403 || r.http === 429));
     async function one(sku) {
         const isPdp = mode === 'pdp';
         const target = isPdp
@@ -143,7 +150,7 @@ _BATCH_SCRIPT = r"""async (arg) => {
             let result;
             try { result = await one(sku); } catch (e) { result = {network: true}; }
             results[sku] = result;
-            if (retryable(result)) stop = true;
+            if (sessionError(result)) stop = true;
         }
     }
     const workers = [];
@@ -296,28 +303,34 @@ def parse(data, sku, rate):
     return {"status": "success", "sellers": sellers, "own": prices}
 
 
-def _retry_outcome(status, error, *, code="", retry_status="transient", need_reopen=False, retry_after=0.0):
+def _retry_outcome(status, error, *, code="", scope="item", retry_after=0.0):
     return {
         "_kind": "retry", "status": status, "error": error, "code": code,
-        "retry_status": retry_status, "need_reopen": need_reopen, "retry_after": retry_after,
+        "scope": scope, "retry_after": retry_after,
     }
 
 
 def _batch_outcome(data, sku, rate, phase, own=None):
     """把页面批量脚本返回的一行映射为最终结果 / fallback / 可重试异常。
 
-    - 挑战、401/403/429、网络/超时、HTML/结构异常属于批级异常：停止新请求、退避并重试；
+    - 挑战、401/403/429、HTML/结构异常属于会话级异常（scope=session）：停止新请求、
+      重开页面并重试；
+    - 单请求超时/网络抖动（scope=item）：只在健康页面重试该 SKU，不阻断其余结果、
+      不触发重开页面；
     - 重定向/404 或 PDP 取不到本店价返回 fallback，交给原有逐页流程判定售罄/未找到；
     - 合法 modal 但缺少 webSellerList 维持 v1.6.2 语义：如实失败，不当作 0 跟卖。
     """
     if data is None or not isinstance(data, dict):
-        return _retry_outcome("failed", ERR_QUERY_FAILED)
+        # 脚本因会话异常停止后，未发出的 SKU 为 null；需要会话恢复后重试用。
+        return _retry_outcome("failed", ERR_QUERY_FAILED, scope="session")
     if data.get("challenge"):
-        return _retry_outcome("blocked", ERR_ANTIBOT, code="antibot", retry_status="blocked", need_reopen=True)
+        return _retry_outcome("blocked", ERR_ANTIBOT, code="antibot", scope="session")
     if data.get("timeout"):
-        return _retry_outcome("failed", ERR_PAGE_TIMEOUT, code="timeout")
-    if data.get("network") or data.get("html") or data.get("structural"):
-        return _retry_outcome("failed", ERR_QUERY_FAILED)
+        return _retry_outcome("failed", ERR_PAGE_TIMEOUT, code="timeout", scope="item")
+    if data.get("network"):
+        return _retry_outcome("failed", ERR_QUERY_FAILED, scope="item")
+    if data.get("html") or data.get("structural"):
+        return _retry_outcome("failed", ERR_QUERY_FAILED, scope="session")
     retry_after = retry_after_seconds(data.get("retryAfter")) or 0.0
     http = data.get("http")
     if data.get("redirect") or http == 404:
@@ -325,11 +338,12 @@ def _batch_outcome(data, sku, rate, phase, own=None):
     if http in (401, 403, 429):
         return _retry_outcome(
             "blocked", "Ozon 拦截了报价查询", code="blocked",
-            retry_status="blocked", need_reopen=True, retry_after=retry_after,
+            scope="session", retry_after=retry_after,
         )
     if http not in (None, 200):
         return _retry_outcome(
-            "failed", f"Ozon 报价接口返回 HTTP {http}", code="http", retry_after=retry_after,
+            "failed", f"Ozon 报价接口返回 HTTP {http}", code="http",
+            scope="item", retry_after=retry_after,
         )
     if data.get("fallback"):
         return {"_kind": "fallback"}
@@ -360,6 +374,15 @@ def _batch_outcome(data, sku, rate, phase, own=None):
 # ---------------------------------------------------------------------------
 # 页面状态判定与日志辅助
 # ---------------------------------------------------------------------------
+def _usable_origin(href) -> bool:
+    """售罄/未找到回退落地页仍属于同源 Ozon 页面时，可直接复用来批量查协议。"""
+    try:
+        parts = urlsplit(str(href or ""))
+    except ValueError:
+        return False
+    return parts.scheme == "https" and (parts.hostname or "").lower() == "www.ozon.ru"
+
+
 def _safe_url(url) -> str:
     """日志只保留 scheme://host/path，去掉 query 与 fragment（避免敏感参数落盘）。"""
     try:
@@ -562,6 +585,9 @@ class PatrolQuoteFetcher:
         poll_interval: float | None = None,
         batch_size: int | None = None,
         fetch_concurrency: int | None = None,
+        pdp_concurrency: int | None = None,
+        offers_concurrency: int | None = None,
+        request_timeout_ms: int | None = None,
     ):
         self.ready_timeout = float(
             ready_timeout if ready_timeout is not None
@@ -579,13 +605,37 @@ class PatrolQuoteFetcher:
             poll_interval if poll_interval is not None
             else _env_float("PATROL_CAMOUFOX_POLL_INTERVAL", 0.5)
         )
-        self.batch_size = env_int("PATROL_BATCH_SIZE", 5, 1, 10) if batch_size is None else int(batch_size)
-        self.fetch_concurrency = (
-            env_int("PATROL_FETCH_CONCURRENCY", 5, 1, 10)
-            if fetch_concurrency is None else int(fetch_concurrency)
+        self.batch_size = (
+            env_int("PATROL_BATCH_SIZE", _DEFAULT_BATCH_SIZE, 1, 10)
+            if batch_size is None else max(1, min(10, int(batch_size)))
         )
-        self.batch_size = max(1, min(10, self.batch_size))
-        self.fetch_concurrency = max(1, min(10, self.fetch_concurrency))
+        raw_fetch = str(os.getenv("PATROL_FETCH_CONCURRENCY", "")).strip()
+        if fetch_concurrency is not None:
+            self.fetch_concurrency = max(1, min(10, int(fetch_concurrency)))
+            fetch_explicit = True
+        else:
+            self.fetch_concurrency = env_int(
+                "PATROL_FETCH_CONCURRENCY", _DEFAULT_FETCH_CONCURRENCY, 1, 10,
+            )
+            fetch_explicit = bool(raw_fetch)
+        # 旧的 PATROL_FETCH_CONCURRENCY 仍可作为两阶段共同回退值；未显式设置时
+        # 默认 PDP 5 / offers 10（实测 offers 10 并发稳定且更快）。
+        pdp_default = self.fetch_concurrency if fetch_explicit else _DEFAULT_PDP_CONCURRENCY
+        offers_default = self.fetch_concurrency if fetch_explicit else _DEFAULT_OFFERS_CONCURRENCY
+        self.pdp_concurrency = (
+            max(1, min(10, int(pdp_concurrency))) if pdp_concurrency is not None
+            else env_int("PATROL_PDP_CONCURRENCY", pdp_default, 1, 10)
+        )
+        self.offers_concurrency = (
+            max(1, min(10, int(offers_concurrency))) if offers_concurrency is not None
+            else env_int("PATROL_OFFERS_CONCURRENCY", offers_default, 1, 10)
+        )
+        self.request_timeout_ms = (
+            env_int("PATROL_REQUEST_TIMEOUT_MS", _BATCH_REQUEST_TIMEOUT_MS,
+                    _BATCH_REQUEST_TIMEOUT_MIN_MS, _BATCH_REQUEST_TIMEOUT_MAX_MS)
+            if request_timeout_ms is None
+            else max(_BATCH_REQUEST_TIMEOUT_MIN_MS, min(_BATCH_REQUEST_TIMEOUT_MAX_MS, int(request_timeout_ms)))
+        )
         self._ready = False
         self._manager = None
         self._browser = None
@@ -787,23 +837,32 @@ class PatrolQuoteFetcher:
         verdict, info, detail = self._wait_for_page(page, sku, url, notify, cancel)
         _check_cancel(cancel)
         if verdict == "sold_out":
+            # 售罄常落在同源 /search 页；该页面仍是健康的 Ozon 会话，可直接供协议批量查询复用，
+            # 避免下一批无谓 goto；非 www.ozon.ru 落地页则保持未就绪。
+            self._ready = _usable_origin((info or {}).get("href"))
             raise _FetchFailure("failed", ERR_SOLD_OUT, "sold_out", info)
         if verdict == "not_found":
+            self._ready = _usable_origin((info or {}).get("href"))
             raise _FetchFailure("failed", ERR_NOT_FOUND, "not_found", info, detail or None)
         self._ready = True
         return info
 
     def _read_phase(self, phase, skus, rate, notify, cancel, *, prices=None):
-        """批量执行一个阶段（pdp=取本店价 / offers=取跟卖），失败项停批退避重试。
+        """批量执行一个阶段（pdp=取本店价 / offers=取跟卖）。
 
-        页面脚本内部遇异常会停止发起新请求，这里只把仍待处理的 SKU 带到下一次
-        尝试；下一次尝试会重新打开健康商品页（必要时进入人工验证）再继续查询。
+        区分两类异常：
+        - 会话级（挑战/401/403/429/HTML/结构异常）：页面脚本停止发起新请求，下一次
+          尝试退避后重新打开健康商品页（必要时人工验证）再重试受影响的 SKU；
+        - 单请求超时/网络抖动：不阻断同批其他结果，也不触发重开页面，只在当前健康
+          页面单独重试这些 SKU（最多 ``_BATCH_ATTEMPTS`` 次）。
+
         返回 ``{sku: outcome}``：outcome 的 ``_kind`` 为 final / fallback / retry，
         retry 仅在重试次数耗尽后落到最终 failed/blocked 结果。
         """
         pending = list(dict.fromkeys(skus))
         results = {}
         last = {}
+        concurrency = self.pdp_concurrency if phase == "pdp" else self.offers_concurrency
         for attempt in range(_BATCH_ATTEMPTS):
             if not pending:
                 break
@@ -812,7 +871,7 @@ class PatrolQuoteFetcher:
             try:
                 page = self._ensure_page(cancel)
                 # 首次查询或异常恢复：打开商品页并等待挑战清除/人工验证。首件也可能
-                # 已售罄/下架，逐一排除，避免将其页面状态套用到其他 SKU。
+                # 已售罄/下架，逐一排除；落地页若仍是同源 Ozon 页面则可直接沿用。
                 while pending and not self._ready:
                     sku = pending[0]
                     try:
@@ -828,34 +887,43 @@ class PatrolQuoteFetcher:
                 _check_cancel(cancel)
                 rows = page.evaluate(_BATCH_SCRIPT, {
                     "skus": pending, "mode": phase,
-                    "concurrency": self.fetch_concurrency,
-                    "timeoutMs": _BATCH_REQUEST_TIMEOUT_MS,
+                    "concurrency": concurrency,
+                    "timeoutMs": self.request_timeout_ms,
                     "headers": _BATCH_HEADERS,
                 })
                 _check_cancel(cancel)
                 if not isinstance(rows, list) or len(rows) != len(pending):
                     rows = [None] * len(pending)
                 next_pending = []
+                session_retry = False
                 for sku, data in zip(pending, rows):
                     own = prices.get(sku) if prices is not None else None
                     outcome = _batch_outcome(data, sku, rate, phase, own)
                     kind = outcome.pop("_kind", "final")
                     if kind == "retry":
                         retry_after = max(retry_after, float(outcome.pop("retry_after", 0.0) or 0.0))
-                        outcome.pop("retry_status", None)
+                        scope = outcome.pop("scope", "item")
                         last[sku] = outcome
                         next_pending.append(sku)
+                        if scope == "session":
+                            session_retry = True
                     elif kind == "fallback":
                         results[sku] = {"status": "fallback"}
                     else:
                         results[sku] = outcome
                 pending = next_pending
                 if pending:
-                    self._ready = False
-                    logger.warning(
-                        "[patrol] %s 批量查询第 %d 次异常，已停止发起后续请求，待重试 %d 个 SKU：%s",
-                        phase, attempt + 1, len(pending), last[pending[0]]["error"],
-                    )
+                    if session_retry:
+                        self._ready = False
+                        logger.warning(
+                            "[patrol] %s 批量查询第 %d 次会话异常，已停止发起后续请求，待重开页面重试 %d 个 SKU：%s",
+                            phase, attempt + 1, len(pending), last[pending[0]]["error"],
+                        )
+                    else:
+                        logger.warning(
+                            "[patrol] %s 批量查询第 %d 次有 %d 个 SKU 超时/网络异常，仅重试这些 SKU：%s",
+                            phase, attempt + 1, len(pending), last[pending[0]]["error"],
+                        )
             except _Cancelled:
                 raise
             except _SessionUnavailable as exc:
@@ -866,6 +934,7 @@ class PatrolQuoteFetcher:
             except _FetchFailure as exc:
                 if exc.status == "blocked":  # 人工验证已经完整等待过一次或页面持续反爬
                     self._blocked_error = self._blocked_error or exc.error
+                    self._ready = False
                     for sku in pending:
                         results[sku] = {"status": "blocked", "error": exc.error}
                     pending = []
@@ -900,8 +969,10 @@ class PatrolQuoteFetcher:
             result = {"status": failure.get("status") or "failed",
                       "error": failure.get("error") or ERR_QUERY_FAILED}
             results[sku] = result
-            if result["status"] == "blocked" and not self._blocked_error:
-                self._blocked_error = result["error"]
+            if result["status"] == "blocked":
+                self._ready = False
+                if not self._blocked_error:
+                    self._blocked_error = result["error"]
         return results
 
     def inspect_batch(self, skus, rate, notify=None, cancel=None):
@@ -1002,8 +1073,10 @@ class PatrolQuoteFetcher:
                     _log_failure(clean_sku, "timeout", ERR_PAGE_TIMEOUT, info, exc)
                     return {"status": "failed", "error": ERR_PAGE_TIMEOUT}
                 if ozon_enricher._is_navigation_error(exc):
+                    self._ready = False
                     _log_failure(clean_sku, "navigation", ERR_NAVIGATION, info, exc)
                     return {"status": "failed", "error": ERR_NAVIGATION}
+                self._ready = False
                 raise
             if isinstance(data, str):
                 try:
@@ -1029,17 +1102,25 @@ class PatrolQuoteFetcher:
                     clean_sku, str(result.get("status") or "failed"),
                     str(result.get("error") or ""), info,
                 )
-                if result.get("status") == "blocked" and not self._blocked_error:
-                    self._blocked_error = result["error"]
+                if result.get("status") == "blocked":
+                    self._ready = False
+                    if not self._blocked_error:
+                        self._blocked_error = result["error"]
             return result
         except _Cancelled:
             return {"status": "skipped"}
         except _FetchFailure as exc:
             _log_failure(clean_sku, exc.code, exc.error, exc.info or info, exc.exc)
-            if exc.status == "blocked" and not self._blocked_error:
-                self._blocked_error = exc.error
+            if exc.status == "blocked":
+                self._ready = False
+                if not self._blocked_error:
+                    self._blocked_error = exc.error
+            elif exc.code not in ("sold_out", "not_found"):
+                # 售罄/未找到由 _open_product 按落地页 origin 决定是否复用。
+                self._ready = False
             return {"status": exc.status, "error": exc.error}
         except Exception as exc:  # noqa: BLE001 - 单条异常不阻断批量
+            self._ready = False
             _log_failure(clean_sku, "error", ERR_QUERY_FAILED, info, exc)
             return {"status": "failed", "error": ERR_QUERY_FAILED}
 
