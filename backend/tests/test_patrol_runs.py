@@ -110,6 +110,32 @@ def _offers(sellers=None, own=None):
     return {"sellers": sellers or [], "own": own or {}}
 
 
+def _empty_modal_widgets():
+    """真实 Ozon 在售无其他卖家 offers modal 空态结构（6523174470 实测）。"""
+    return {
+        "separator-1-default-1": json.dumps({"height": 16}),
+        "textBlock-1-default-1": json.dumps({
+            "body": [{"type": "textAtom", "textAtom": {
+                "text": "Другие предложения от продавцов на Ozon",
+                "textStyle": "tsHeadXL", "textColor": "textPrimary",
+            }}],
+            "atomSpacing": 24,
+        }, ensure_ascii=False),
+        "webSellersSortSwitcher-1-default-1": json.dumps({
+            "tabs": [
+                {"title": "Быстрее доставка",
+                 "deeplink": "/modal/otherOffersFromSellers?product_id=6523174470&sort=date",
+                 "isActive": False},
+                {"title": "Ниже цена",
+                 "deeplink": "/modal/otherOffersFromSellers?product_id=6523174470&sort=price",
+                 "isActive": True},
+            ],
+            "params": {"btnNegativeText": "Ниже цена", "btnPositiveText": "Быстрее доставка"},
+        }, ensure_ascii=False),
+        "separator-2-default-1": json.dumps({"height": 24}),
+    }
+
+
 def _parse_offers(sku, sellers=None, own=None, rate=12.5):
     return browser_worker.parse(_offers(sellers, own), sku, rate)
 
@@ -510,6 +536,44 @@ def test_parse_missing_seller_list_still_fails_honestly():
     assert legacy["status"] == "success" and legacy["sellers"][0]["priceCny"] == 50.0
 
 
+def test_parse_explicit_empty_modal_requires_confirmed_own():
+    own = {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽", "isAvailable": True}
+    parsed = browser_worker.parse({
+        "widgetStates": _empty_modal_widgets(), "own": own,
+    }, "6523174470", 12.5)
+    assert parsed == {
+        "status": "success", "sellers": [],
+        "own": {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽"},
+    }
+    for bad_own in (
+        {},
+        {"cardPrice": "1 613 ₽"},
+        {"sprice": "1 698 ₽"},
+        {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽", "isAvailable": False},
+    ):
+        with pytest.raises(ValueError, match="缺少其他卖家报价组件"):
+            browser_worker.parse({
+                "widgetStates": _empty_modal_widgets(), "own": bad_own,
+            }, "6523174470", 12.5)
+
+    no_sort = _empty_modal_widgets()
+    no_sort.pop("webSellersSortSwitcher-1-default-1")
+    with pytest.raises(ValueError, match="缺少其他卖家报价组件"):
+        browser_worker.parse({"widgetStates": no_sort, "own": own}, "6523174470", 12.5)
+
+    other_title = _empty_modal_widgets()
+    other_title["textBlock-1-default-1"] = json.dumps({
+        "body": [{"textAtom": {"text": "Другое"}}],
+    }, ensure_ascii=False)
+    with pytest.raises(ValueError, match="缺少其他卖家报价组件"):
+        browser_worker.parse({"widgetStates": other_title, "own": own}, "6523174470", 12.5)
+
+    corrupt_list = _empty_modal_widgets()
+    corrupt_list["webSellerList-1-default-1"] = "not-json"
+    with pytest.raises(ValueError, match="缺少其他卖家报价组件"):
+        browser_worker.parse({"widgetStates": corrupt_list, "own": own}, "6523174470", 12.5)
+
+
 # ---------------------------------------------------------------------------
 # Camoufox 独立浏览器报价抓取（fake Camoufox page / session）
 # ---------------------------------------------------------------------------
@@ -885,6 +949,42 @@ def test_fetcher_missing_offer_widget_fails_honestly(monkeypatch, caplog):
     assert any("code=parse_error" in m for m in _patrol_logs(caplog))
 
 
+def test_fetcher_explicit_empty_offers_modal_in_sale_is_success_zero(monkeypatch, caplog):
+    quote_data = {
+        "widgetStates": _empty_modal_widgets(),
+        "own": {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽", "isAvailable": True},
+    }
+    page = FakeCamoufoxPage(quote_react=lambda p, s: quote_data)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    notifications = []
+    with caplog.at_level(logging.INFO, logger="erp.patrol.browser_worker"):
+        result = browser_worker.inspect_sku(
+            "6523174470", 12.5, notifications.append, threading.Event()
+        )
+    assert result == {
+        "status": "success", "sellers": [],
+        "own": {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽"},
+    }
+    assert notifications == []
+    assert len(managers) == 1 and managers[0].exited == 1
+    assert any("6523174470" in m and "0 条跟卖" in m for m in _patrol_logs(caplog, logging.INFO))
+
+
+@pytest.mark.parametrize("kind", ["no_own", "unavailable", "broken_structure"])
+def test_fetcher_empty_modal_without_confirmed_own_or_broken_still_fails(monkeypatch, kind):
+    widgets = _empty_modal_widgets()
+    own = {}
+    if kind == "unavailable":
+        own = {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽", "isAvailable": False}
+    elif kind == "broken_structure":
+        own = {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽", "isAvailable": True}
+        widgets.pop("webSellersSortSwitcher-1-default-1")
+    page = FakeCamoufoxPage(quote_react=lambda p, s: {"widgetStates": widgets, "own": own})
+    _install_fake_camoufox(monkeypatch, page)
+    result = browser_worker.inspect_sku("6523174470", 12.5, None, threading.Event())
+    assert result == {"status": "failed", "error": browser_worker.ERR_NO_OFFERS}
+
+
 def test_fetcher_quote_http_403_is_blocked(monkeypatch, caplog):
     page = FakeCamoufoxPage(quote_react=lambda p, s: {"http": 403})
     _install_fake_camoufox(monkeypatch, page)
@@ -1115,6 +1215,11 @@ def _batch_offers_row(sellers=None, *, seller_list=True, extra_widget=None):
     return {"widgetStates": widgets, "sellers": None, "offers": None}
 
 
+def _batch_empty_offers_row():
+    """真实 Ozon「在售但无其他卖家」offers modal 空态（无 webSellerList）。"""
+    return {"widgetStates": _empty_modal_widgets(), "sellers": None, "offers": None}
+
+
 def _run_batch(skus, *, rate=12.5, notify=None, cancel=None, **options):
     fetcher = _fetcher(**options)
     try:
@@ -1182,6 +1287,18 @@ def test_batch_outcome_maps_protocol_errors_and_prices():
     assert zero == {
         "_kind": "final", "status": "success", "sellers": [],
         "own": {"cardPrice": "100 ₽", "sprice": "110 ₽"},
+    }
+    empty_modal = outcome(
+        _batch_empty_offers_row(),
+        own={"cardPrice": "1 613 ₽", "sprice": "1 698 ₽"},
+    )
+    assert empty_modal == {
+        "_kind": "final", "status": "success", "sellers": [],
+        "own": {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽"},
+    }
+    # 没有 PDP 已确认本店价时，空态 modal 不能单独判 0 跟卖。
+    assert outcome(_batch_empty_offers_row()) == {
+        "_kind": "final", "status": "failed", "error": browser_worker.ERR_NO_OFFERS,
     }
 
 
@@ -1342,23 +1459,35 @@ def test_inspect_batch_invalid_skus_dedupe_and_no_browser(monkeypatch, caplog):
     ]
 
 
-def test_inspect_batch_missing_seller_list_fails_honestly_and_empty_list_is_zero(monkeypatch, caplog):
+def test_inspect_batch_explicit_empty_modal_is_zero_and_broken_modal_fails(monkeypatch, caplog):
     def batch_react(page, arg):
         if arg["mode"] == "pdp":
             return [_batch_pdp_row() for _ in arg["skus"]]
-        return [
-            _batch_offers_row([], seller_list=(sku == "30101"), extra_widget={"cardPrice": "1 000 ₽"})
-            for sku in arg["skus"]
-        ]
+        rows = []
+        for sku in arg["skus"]:
+            if sku == "6523174470":
+                rows.append(_batch_empty_offers_row())
+            elif sku == "30101":
+                rows.append(_batch_empty_offers_row() | {"widgetStates": {"webPrice-1-default-1": json.dumps({"cardPrice": "1 000 ₽"})}})
+            else:
+                rows.append(_batch_offers_row([], seller_list=False))
+        return rows
 
     page = FakeCamoufoxPage(batch_react=batch_react)
     _install_fake_camoufox(monkeypatch, page)
-    with caplog.at_level(logging.WARNING, logger="erp.patrol.browser_worker"):
-        results = _run_batch(["6102793210", "30101"])
-    assert results[0] == {"status": "failed", "error": browser_worker.ERR_NO_OFFERS}
-    assert results[1]["status"] == "success" and results[1]["sellers"] == []
-    assert page.quote_scripts == []  # 结构缺失不误判为 0 跟卖，也不无谓回退
-    assert any("6102793210" in m and "code=parse_error" in m for m in _patrol_logs(caplog))
+    with caplog.at_level(logging.INFO, logger="erp.patrol.browser_worker"):
+        results = _run_batch(["6523174470", "30101", "6102799999"])
+    # 在售无其他卖家：PDP 已确认本店价 + fixed empty modal → 0 跟卖。
+    assert results[0] == {
+        "status": "success", "sellers": [],
+        "own": {"cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽"},
+    }
+    # 非空态结构（缺标题/排序组件）仍如实失败。
+    assert results[1] == {"status": "failed", "error": browser_worker.ERR_NO_OFFERS}
+    assert results[2] == {"status": "failed", "error": browser_worker.ERR_NO_OFFERS}
+    assert page.quote_scripts == []  # 不回退逐页，也不误判异常结构为 0 跟卖
+    assert any("6523174470" in m and "0 条跟卖" in m for m in _patrol_logs(caplog, logging.INFO))
+    assert any("6102799999" in m and "code=parse_error" in m for m in _patrol_logs(caplog))
 
 
 def test_inspect_batch_sold_out_and_not_found_fall_back_to_page_flow(monkeypatch, caplog):
@@ -1911,13 +2040,15 @@ def test_run_with_batch_fetcher_records_progress_items_and_own(api_env, db_sessi
     p1 = _product(db_session, store, product_id="9001", sku="6773622090", name="Owned Offers")
     p2 = _product(db_session, store, product_id="9002", sku="6102795640", name="Zero Offers")
     p3 = _product(db_session, store, product_id="9003", sku="6523353157", name="Sold Out")
-    p4 = _product(db_session, store, product_id="9004", sku="6102793210", name="Header Only")
+    p4 = _product(db_session, store, product_id="9004", sku="6102793210", name="Empty Modal Zero")
+    p5 = _product(db_session, store, product_id="9005", sku="6102799999", name="Broken Modal")
     db_session.commit()
     _inline(monkeypatch)
     own_by_sku = {
         "6773622090": {"cardPrice": "3 000 ₽", "sprice": "3 100 ₽", "originalPrice": "3 500 ₽"},
         "6102795640": {"cardPrice": "2 000 ₽", "sprice": "2 100 ₽", "originalPrice": None},
         "6102793210": {"cardPrice": "1 400 ₽", "sprice": "1 500 ₽", "originalPrice": None},
+        "6102799999": {"cardPrice": "1 000 ₽", "sprice": "1 100 ₽", "originalPrice": None},
     }
     offers_by_sku = {
         "6773622090": [
@@ -1925,7 +2056,8 @@ def test_run_with_batch_fetcher_records_progress_items_and_own(api_env, db_sessi
             {"name": "Shop B", "sku": "30303", "price": "1 400 ₽"},
         ],
         "6102795640": [],
-        "6102793210": None,  # 缺少 webSellerList，保持失败语义
+        "6102793210": None,  # 真实空态 modal（无 webSellerList）→ 0 跟卖
+        "6102799999": None,  # 结构异常 modal（缺标题/排序组件）→ 仍失败
     }
 
     def goto_react(page, url):
@@ -1947,10 +2079,15 @@ def test_run_with_batch_fetcher_records_progress_items_and_own(api_env, db_sessi
                 {"redirect": True} if sku == "6523353157" else {"own": own_by_sku[sku]}
                 for sku in arg["skus"]
             ]
-        return [
-            _batch_offers_row(offers_by_sku[sku], seller_list=offers_by_sku[sku] is not None)
-            for sku in arg["skus"]
-        ]
+        rows = []
+        for sku in arg["skus"]:
+            if sku == "6102793210":
+                rows.append(_batch_empty_offers_row())
+            elif sku == "6102799999":
+                rows.append(_batch_offers_row([], seller_list=False, extra_widget={"cardPrice": "1 000 ₽"}))
+            else:
+                rows.append(_batch_offers_row(offers_by_sku[sku]))
+        return rows
 
     page = FakeCamoufoxPage(goto_react=goto_react, probe_react=probe_react, batch_react=batch_react)
     managers = _install_fake_camoufox(monkeypatch, page)
@@ -1963,19 +2100,22 @@ def test_run_with_batch_fetcher_records_progress_items_and_own(api_env, db_sessi
 
     monkeypatch.setattr(browser_worker, "FETCHER_FACTORY", make_fetcher)
     created = client.post("/api/patrol/runs", json={
-        "scope": "selected", "productIds": [p1.id, p2.id, p3.id, p4.id],
+        "scope": "selected", "productIds": [p1.id, p2.id, p3.id, p4.id, p5.id],
     })
     assert created.status_code == 202, created.text
     run_id = created.json()["runId"]
     body = client.get(f"/api/patrol/runs/{run_id}").json()
     assert body["status"] == "partial"
-    assert body["total"] == 4 and body["processed"] == 4 and body["percent"] == 100
-    assert body["succeeded"] == 2 and body["failedCount"] == 2 and body["hijackedCount"] == 1
+    assert body["total"] == 5 and body["processed"] == 5 and body["percent"] == 100
+    assert body["succeeded"] == 3 and body["failedCount"] == 2 and body["hijackedCount"] == 1
     assert body["message"] == "2 个商品巡查失败，详见明细"
-    assert [item["productId"] for item in body["items"]] == [p1.id, p2.id, p3.id, p4.id]
-    assert [item["status"] for item in body["items"]] == ["success", "success", "failed", "failed"]
+    assert [item["productId"] for item in body["items"]] == [p1.id, p2.id, p3.id, p4.id, p5.id]
+    assert [item["status"] for item in body["items"]] == [
+        "success", "success", "failed", "success", "failed",
+    ]
+    assert all(item["error"] is None for item in body["items"] if item["status"] == "success")
     assert body["items"][2]["error"] == browser_worker.ERR_SOLD_OUT
-    assert body["items"][3]["error"] == browser_worker.ERR_NO_OFFERS
+    assert body["items"][4]["error"] == browser_worker.ERR_NO_OFFERS
     assert len(created_fetchers) == 1 and created_fetchers[0]._manager is None
     assert len(managers) == 1 and managers[0].exited == 1
     assert [(c["mode"], c["skus"]) for c in page.batch_calls] == [
@@ -1983,6 +2123,8 @@ def test_run_with_batch_fetcher_records_progress_items_and_own(api_env, db_sessi
         ("offers", ["6773622090", "6102795640"]),
         ("pdp", ["6523353157", "6102793210"]),
         ("offers", ["6102793210"]),
+        ("pdp", ["6102799999"]),
+        ("offers", ["6102799999"]),
     ]
     assert [c["url"] for c in page.goto_calls] == [
         "https://www.ozon.ru/product/6773622090/",
@@ -2015,10 +2157,63 @@ def test_run_with_batch_fetcher_records_progress_items_and_own(api_env, db_sessi
     assert snap3.status == "failed" and snap3.error == browser_worker.ERR_SOLD_OUT
     assert snap3.sellers is None and snap3.hijacked is None
 
+    # 在售无其他卖家：真实空态 modal + 有效本店价 → success 0 跟卖落库。
     row4 = db_session.get(PatrolProduct, p4.id)
-    assert row4.patrol_number is None and row4.patrol_status == "0" and row4.card_price is None
+    assert row4.patrol_number == 0 and row4.patrol_staos == "1" and row4.patrol_status == "2"
+    assert row4.patrol_min is None and row4.patrol_max is None
+    assert row4.card_price == "1 400 ₽" and row4.sprice == "1 500 ₽"
+    assert row4.original_price is None and row4.card_price_value == 1400
     snap4 = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == p4.id))
-    assert snap4.status == "failed" and snap4.error == browser_worker.ERR_NO_OFFERS
+    assert snap4.status == "success" and snap4.error is None
+    assert snap4.competitor_count == 0 and snap4.hijacked is False and snap4.sellers == []
+    assert snap4.currency == "RUB" and snap4.min_price is None and snap4.max_price is None
+
+    row5 = db_session.get(PatrolProduct, p5.id)
+    assert row5.patrol_number is None and row5.patrol_status == "0" and row5.card_price is None
+    snap5 = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == p5.id))
+    assert snap5.status == "failed" and snap5.error == browser_worker.ERR_NO_OFFERS
+
+
+def test_run_batch_fallback_legacy_empty_modal_records_zero_competitors(api_env, db_session, monkeypatch):
+    client = api_env["client"]
+    db_session.add(PricingConfig(id=1, exchange_rate_cny_to_rub=12.5))
+    store = _store(db_session)
+    product = _product(db_session, store, product_id="9001", sku="6523174470", name="Legacy Empty Modal")
+    db_session.commit()
+    _inline(monkeypatch)
+    quote_data = {
+        "widgetStates": _empty_modal_widgets(),
+        "own": {"cardPrice": "1 613 ₽", "sprice": "1 698 ₽", "isAvailable": True},
+    }
+
+    def batch_react(page, arg):
+        return [{"fallback": True} for _ in arg["skus"]]
+
+    page = FakeCamoufoxPage(batch_react=batch_react, quote_react=lambda p, s: quote_data)
+    managers = _install_fake_camoufox(monkeypatch, page)
+    monkeypatch.setattr(
+        browser_worker, "FETCHER_FACTORY", lambda: _fetcher(batch_size=2, fetch_concurrency=2),
+    )
+    created = client.post("/api/patrol/runs", json={"scope": "selected", "productIds": [product.id]})
+    assert created.status_code == 202, created.text
+    body = client.get(f"/api/patrol/runs/{created.json()['runId']}").json()
+    assert body["status"] == "completed"
+    assert body["succeeded"] == 1 and body["failedCount"] == 0 and body["hijackedCount"] == 0
+    assert body["items"] == [{"productId": product.id, "sku": "6523174470", "status": "success", "error": None}]
+    assert [c["mode"] for c in page.batch_calls] == ["pdp"]
+    assert len(page.quote_scripts) == 1
+    assert "product_id=6523174470" in page.quote_scripts[0]
+    assert len(page.goto_calls) == 2  # 初始 PDP 页 + 回退逐页
+
+    db_session.expire_all()
+    row = db_session.get(PatrolProduct, product.id)
+    assert row.patrol_number == 0 and row.patrol_staos == "1" and row.patrol_status == "2"
+    assert row.card_price == "1 613 ₽" and row.sprice == "1 698 ₽"
+    snap = db_session.scalar(select(PatrolSnapshot).where(PatrolSnapshot.product_id == product.id))
+    assert snap.status == "success" and snap.competitor_count == 0
+    assert snap.hijacked is False and snap.sellers == [] and snap.currency == "RUB"
+    assert snap.min_price is None and snap.max_price is None
+    assert len(managers) == 1 and managers[0].exited == 1
 
 
 def test_run_batch_fetcher_waiting_verification_then_resume(api_env, db_session, monkeypatch):
