@@ -786,9 +786,8 @@ def _generate_rich_draft_material(session: Session, item: dict[str, Any], *, fla
                                   image_filters: list[Any] | None = None, layout: str | None = None,
                                   overwrite_existing: bool = False,
                                   overwrite_requested: bool = False) -> dict[str, Any]:
-    from ...shared import ai_service
     from ...shared.ai_config import get_purposes_summary
-    from ..rich_content.service import RichContentError
+    from . import rich_generation
 
     data = data or fetch_product_data(session, item)
     snapshot = data["attr_info"]
@@ -802,123 +801,27 @@ def _generate_rich_draft_material(session: Session, item: dict[str, Any], *, fla
         model_status = get_purposes_summary() if any(flags_raw.get(k) for k in ("optimizeRichContent",)) else {}
     except (RuntimeError, OSError, ValueError):
         model_status = {}
-    selection = product_context.select_original_images(info, all_attrs, gallery, max_images=4)
-    selected = list(selection["selected"])
-    if image_filters:
-        wanted = [str(value).strip() for value in image_filters if str(value).strip()]
-        if wanted:
-            by_key: dict[str, dict[str, Any]] = {}
-            for row in selected:
-                by_key[row["url"]] = row
-                by_key[row["image_id"]] = row
-                by_key[row["id"]] = row
-                by_key[str(row["index"])] = row
-            filtered: list[dict[str, Any]] = []
-            bad: list[str] = []
-            for key in wanted:
-                row = by_key.get(key)
-                if row is None:
-                    bad.append(key)
-                elif row not in filtered:
-                    filtered.append(row)
-            if bad:
-                raise DraftError("imageIds 不属于当前 SKU 的有效原图集合：" + ", ".join(bad[:3]), 422)
-            selected = filtered
-            selection = {**selection, "selected": selected, "validCount": len(selected),
-                         "manualReview": 1 <= len(selected) <= 2}
-    if not selected:
-        note = (selection.get("notes") or ["缺少可用商品原图，请补充清晰原图后再生成图文。"])[0]
-        raise DraftError(note, 422)
-    delivered: list[dict[str, Any]] = []
-    parts: list[dict[str, Any]] = []
-    excluded: list[dict[str, Any]] = []
-    degrade_reason = ""
-    if product_context.configured(model_status.get("vision")):
-        delivery = ai_service.deliver_images([row["url"] for row in selected], limit=4,
-                                             allow_remote_fallback=False, use_thumbnails=True)
-        delivered = list(delivery["delivered"])
-        parts = list(delivery["parts"])
-        excluded = list(delivery["excluded"])
-        if not delivered:
-            degrade_reason = "image_delivery_failed"
-    else:
-        degrade_reason = "vision_not_configured"
-    purpose = "vision" if delivered else "text"
-    if not product_context.configured(model_status.get(purpose)):
-        raise DraftError("未配置可用的文本模型（或读图模型），无法生成富内容草稿。", 422)
     source = _same_product_source(session, item)
-    basis = product_context.fact_basis(data, source)
     flags = normalize_flags({**flags_raw, "optimizeRichContent": True})
-    outputs = {"rich_blocks": {"minBlocks": 1, "maxBlocks": 4,
-                               "format": "paired_v1" if delivered else "text_only"}}
-
-    def build_request(active_delivered: list[dict[str, Any]]) -> dict[str, Any]:
-        request = product_context.request(data, source, {}, flags, outputs, gallery)
-        request["outputs"] = outputs
-        request["fact_basis"] = basis
-        request["product_info"]["vision_image_count"] = len(active_delivered)
-        request["product_info"]["attached_images"] = [
-            {"image_id": row.get("image_id"), "index": row.get("index")} for row in active_delivered
-        ]
-        return request
-
-    current_delivered = list(delivered)
-    current_parts = list(parts)
-    used_meta: dict[str, Any] = {}
-    reply: dict[str, Any] = {}
-    fallback_calls = 0
-    for attempt in range(2):
-        request = build_request(current_delivered)
-        params: dict[str, Any] = {
-            "purpose": purpose if attempt == 0 else "text", "language": "ru",
-            "max_tokens": 2200 if (current_delivered and attempt == 0) else 1400,
-        }
-        if current_delivered and attempt == 0:
-            params.update({
-                "image_urls": [row["originalUrl"] for row in current_delivered],
-                "image_parts": current_parts, "delivered_images": current_delivered,
-                "excluded_images": excluded, "output_protocol": "paired_v1",
-            })
-        try:
-            if hasattr(ai_service, "_reset_meta"):
-                ai_service._reset_meta()
-            raw_text = _call_ai("product_optimization", json.dumps(request, ensure_ascii=False), params)
-        except (RuntimeError, OSError, ValueError) as exc:
-            raise DraftError(f"富内容模型调用失败：{exc}", 502) from exc
-        if hasattr(ai_service, "consume_generation_meta"):
-            meta = ai_service.consume_generation_meta()
-            if isinstance(meta, dict) and meta:
-                used_meta.update(meta)
-        try:
-            reply = product_context.parse(raw_text)
-        except ValueError as exc:
-            if attempt == 0 and current_delivered:
-                if not product_context.configured(model_status.get("text")):
-                    raise DraftError("读图模型返回无效 JSON，且未配置文本降级模型。", 502) from exc
-                fallback_calls = 1
-                degrade_reason = "vision_parse_failed_text_fallback"
-                current_delivered = []
-                current_parts = []
-                purpose = "text"
-                continue
-            raise DraftError(f"富内容模型未返回有效 JSON：{exc}", 502) from exc
-        break
-    delivered = current_delivered
-    parts = current_parts
+    extra_warnings = [rich_state["reason"]] if rich_state["exists"] and not rich_state["valid"] else []
     try:
-        if delivered:
-            parsed = product_context.parse_paired_rich_blocks(
-                reply.get("rich_blocks"), delivered, basis, omitted=reply.get("omitted"))
-            blocks, omitted = parsed["blocks"], parsed["omitted"]
-            layout_use = layout or "chess"
-        else:
-            blocks = product_context.parse_text_rich_blocks(reply.get("rich_blocks"), basis)
-            omitted = []
-            layout_use = "text"
-        document = rich_content_ai.build_paired_rich_content(blocks, delivered, meta={"layout": layout_use})
-    except (ValueError, RichContentError) as exc:
-        raise DraftError(f"富内容校验未通过：{exc}", 422) from exc
-    meta_final = _model_meta(used_meta, model_status, purpose, delivered, degrade_reason, fallback_calls)
+        generated = rich_generation.generate_rich_material(
+            data=data, gallery=gallery, source=source, model_status=model_status,
+            layout=layout, flags=flags, image_filters=image_filters,
+            allow_text_only=False, call_ai=_call_ai, extra_warnings=extra_warnings,
+        )
+    except rich_generation.RichGenerationError as exc:
+        raise DraftError(exc.message, exc.status_code) from exc
+    document = generated["document"]
+    blocks = generated["blocks"]
+    omitted = generated["omitted"]
+    delivered = generated["delivered"]
+    excluded = generated["excluded"]
+    selection = generated["selection"]
+    layout_use = generated["layout"]
+    meta_final = generated["model"]
+    validation_warnings = generated["warnings"]
+    selected = list(selection.get("selected") or [])
     template_id = rating.positive_id((flags_raw or {}).get("retouchTemplateId") or flags.get("retouchTemplateId") or 0)
     template_meta = _snapshot_template(session, template_id)
     template_block = {"id": template_meta.get("id") or None, "name": template_meta.get("name") or "",
@@ -934,13 +837,6 @@ def _generate_rich_draft_material(session: Session, item: dict[str, Any], *, fla
         "title": original["title"], "description": original["description"],
         "template": template_block["configHash"],
     })
-    validation_warnings = list(selection.get("notes") or [])
-    if rich_state["exists"] and not rich_state["valid"]:
-        validation_warnings.append(rich_state["reason"])
-    if degrade_reason:
-        validation_warnings.append(f"视觉降级：{degrade_reason}")
-    if any(not block.get("image_id") for block in blocks) and delivered:
-        validation_warnings.append("部分已送达图片被模型省略，未进入图文块。")
     requires_overwrite = bool(rich_state["exists"])
     payload = {
         "kind": "rich_content",

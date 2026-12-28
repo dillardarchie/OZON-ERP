@@ -225,6 +225,10 @@ function openScore(row: Product) {
   activeScoreProduct.value = row
 }
 function closeScore() { activeScoreProduct.value = null }
+function openScoreEnrichment(productId: string) {
+  activeScoreProduct.value = null
+  openEnrichment([productId])
+}
 function openEnrichment(ids: string[]) {
   const unique = [...new Set(ids.filter(Boolean))]
   if (!unique.length) { toast('请先选择商品', 'info'); return }
@@ -437,6 +441,7 @@ onBeforeUnmount(() => {
       :product="activeScoreProduct"
       :card="activeScoreCard"
       @close="closeScore"
+      @open-enrichment="openScoreEnrichment"
     />
     <EnrichmentDialog
       :visible="enrichmentVisible"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -171,12 +172,14 @@ def _url_values(value: Any) -> list[str]:
 def select_original_images(info: dict[str, Any], attrs: list[dict[str, Any]], gallery: list[str], *,
                            excluded_urls: set[str] | list[str] | None = None,
                            fetch: Any = None, max_images: int = 4,
-                           max_bytes: int = 6_000_000) -> dict[str, Any]:
+                           max_bytes: int = 6_000_000,
+                           allow_url: Callable[[str], bool] | None = None) -> dict[str, Any]:
     """Pick 1–4 current-SKU original images with URL + 64×64 pixel dedupe.
 
     Only the current SKU main/gallery list is eligible; color swatches, video covers
     (21845), other variants and this round's AI-generated images are excluded.
-    Each candidate is checked for HTTPS/Ozon host whitelist, size and decodability.
+    Each candidate is checked for HTTPS/Ozon host whitelist (or ``allow_url`` when a
+    caller supplies its own public-URL policy), size and decodability.
     """
     if fetch is None:
         from ..media import images as _storage
@@ -199,6 +202,7 @@ def select_original_images(info: dict[str, Any], attrs: list[dict[str, Any]], ga
         if isinstance(url, str) and url.strip():
             excluded_reasons.setdefault(url.strip(), "excluded_source")
     max_images = max(1, min(int(max_images), 4))
+    url_allowed = allow_url or _valid_original_image_url
     selected: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -209,7 +213,7 @@ def select_original_images(info: dict[str, Any], attrs: list[dict[str, Any]], ga
         url = str(raw_url or "").strip()
         if not url:
             continue
-        if not _valid_original_image_url(url):
+        if not url_allowed(url):
             skipped.append({"url": url[:300], "reason": "url_not_allowed"})
             continue
         if url in excluded_reasons:

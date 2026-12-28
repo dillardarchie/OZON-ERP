@@ -13,10 +13,14 @@ vi.mock('@/legacy/collect/adapter', () => ({ installLegacyApi: () => undefined }
 vi.mock('@/legacy/collect/loader', () => ({ loadLegacyCollect: () => Promise.resolve() }))
 
 import CollectView from '../src/modules/catalog/views/CollectView.vue'
+import ContentScoreDialog from '../src/modules/catalog/components/ContentScoreDialog.vue'
 import {
   collectScoreColor,
   collectScoreTone,
+  displaySuggestionValue,
   formatCollectScore,
+  richLayoutLabel,
+  summarizeRichContentValue,
   type CollectScoreCard,
 } from '../src/modules/catalog/utils/contentScore'
 
@@ -230,5 +234,96 @@ describe('CollectView 属性评分环与评分详情', () => {
     await lowDialog.find('.icon-close').trigger('click')
     await flushPromises()
     expect(wrapper.find('.content-score-dialog').exists()).toBe(false)
+  })
+
+  it('文本 rich_or_length 缺口给出富内容入口并可直接打开 AI 丰富信息弹窗', async () => {
+    const richCard = baseCard('p-high', 60, {
+      score: 60,
+      grade: { level: 'basic', label: '基础' },
+      text: { descriptionLength: 680, hasRichContent: false, tier: 'long' },
+      gaps: [
+        {
+          id: 'text.rich_or_length',
+          module: 'text',
+          code: 'text.rich_or_length',
+          label: '描述超过 500 字符且无富内容：当前 680 字符；补充富内容或精简至 101–500 字可 +12.5 分',
+          current: 680,
+          target: 500,
+          deltaPoints: 12.5,
+          action: 'rich_text_builder',
+          auto: true,
+        },
+      ],
+    })
+    mocks.http.post.mockImplementation(async (url: string) => {
+      if (url === '/api/catalog/content-scores') {
+        return { data: { items: [cards[0], cards[1], richCard], missingIds: [] } }
+      }
+      return { data: {} }
+    })
+    wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('tbody tr')[2].find('.score-ring').trigger('click')
+    await flushPromises()
+
+    const scoreDialog = wrapper.find('.content-score-dialog')
+    expect(scoreDialog.exists()).toBe(true)
+    expect(scoreDialog.find('.gap-rich-entry').text()).toContain('用 AI 丰富信息生成富内容')
+    expect(scoreDialog.find('.gap-rich-entry').text()).toContain('+12.5 分')
+    await scoreDialog.find('.gap-rich-btn').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.content-score-dialog').exists()).toBe(false)
+    const enrichDialog = wrapper.find('.enrichment-dialog')
+    expect(enrichDialog.exists()).toBe(true)
+    expect(enrichDialog.text()).toContain('已选 1 个采集箱商品')
+    expect((enrichDialog.find('.allow-rich-toggle').element as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('101–500 字符无富内容时仅提示富内容不加分，不展示误导性入口', async () => {
+    const midCard = baseCard('p-mid', 70, {
+      score: 70,
+      text: { descriptionLength: 320, hasRichContent: false, tier: 'ok' },
+      gaps: [],
+    })
+    const dialog = mount(ContentScoreDialog, {
+      attachTo: document.body,
+      props: {
+        visible: true,
+        product: { id: 'p-mid', title: '中分商品' },
+        card: midCard,
+      },
+    })
+    await flushPromises()
+    const note = dialog.find('.text-rich-note')
+    expect(note.exists()).toBe(true)
+    expect(note.text()).toContain('101–500')
+    expect(note.text()).toContain('不会增加本项分数')
+    expect(note.text()).toContain('默认开启')
+    expect(dialog.find('.gap-rich-btn').exists()).toBe(false)
+    expect(dialog.text()).not.toContain('+12.5')
+    dialog.unmount()
+  })
+
+  it('richContent 展示摘要而非裸 JSON，布局可读', () => {
+    const paired = JSON.stringify({
+      version: 0.3,
+      content: [{
+        widgetName: 'raShowcase',
+        type: 'chess',
+        blocks: [{ title: 'A', text: 'B' }, { title: 'C', text: 'D' }],
+      }],
+    })
+    expect(displaySuggestionValue(paired, 'richContent')).toBe('V03 富内容：2 块 / 2 张原图')
+    expect(displaySuggestionValue(paired)).toBe('V03 富内容：2 块 / 2 张原图')
+    expect(displaySuggestionValue({
+      version: 0.3,
+      content: [{ widgetName: 'raTextBlock', title: 'A', text: 'B' }],
+    }, 'richContent')).toBe('V03 富内容：1 块纯文本')
+    expect(summarizeRichContentValue('V03 富内容：2 块')).toBe('')
+    expect(summarizeRichContentValue('not-json')).toBe('')
+    expect(richLayoutLabel('chess')).toContain('棋盘')
+    expect(richLayoutLabel('roll')).toContain('滚动')
+    expect(richLayoutLabel('text')).toContain('纯文本')
   })
 })

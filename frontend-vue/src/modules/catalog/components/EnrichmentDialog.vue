@@ -13,6 +13,7 @@ import {
   displaySuggestionValue,
   enrichmentSourceLabel,
   formatCollectScore,
+  richLayoutLabel,
   type EnrichmentApplyResult,
   type EnrichmentJob,
   type EnrichmentJobItem,
@@ -35,6 +36,7 @@ type Phase = 'setup' | 'running' | 'review'
 const phase = ref<Phase>('setup')
 const allowRewriteTitle = ref(false)
 const allowRewriteDescription = ref(false)
+const allowRichContent = ref(true)
 const job = ref<EnrichmentJob | null>(null)
 const jobId = ref('')
 const starting = ref(false)
@@ -70,6 +72,7 @@ function resetForOpen() {
   phase.value = 'setup'
   allowRewriteTitle.value = false
   allowRewriteDescription.value = false
+  allowRichContent.value = true
   job.value = null
   jobId.value = ''
   starting.value = false
@@ -99,7 +102,8 @@ function syncSelection(current: EnrichmentJob | null) {
     const map: Record<string, boolean> = {}
     for (const suggestion of item.suggestions || []) {
       const old = previous[suggestion.key]
-      map[suggestion.key] = typeof old === 'boolean' ? old : Boolean(suggestion.safe)
+      const isRich = suggestion.field === 'richContent' || suggestion.key === 'richContent'
+      map[suggestion.key] = typeof old === 'boolean' ? old : isRich ? false : Boolean(suggestion.safe)
     }
     next[item.productId] = map
   }
@@ -180,6 +184,7 @@ async function start() {
       options: {
         allowRewriteTitle: allowRewriteTitle.value,
         allowRewriteDescription: allowRewriteDescription.value,
+        allowRichContent: allowRichContent.value,
       },
     })
     const data = response.data
@@ -276,10 +281,35 @@ function statusLabel(status: string): string {
   return STATUS_LABELS[status] || status
 }
 function suggestionBefore(s: EnrichmentSuggestion): string {
-  return displaySuggestionValue(s.before)
+  return displaySuggestionValue(s.before, s.field)
 }
 function suggestionAfter(s: EnrichmentSuggestion): string {
-  return displaySuggestionValue(s.after)
+  return displaySuggestionValue(s.after, s.field)
+}
+function isRichSuggestion(s: EnrichmentSuggestion): boolean {
+  return s.field === 'richContent' || s.key === 'richContent'
+}
+function richBlockUrl(url: string | undefined): string {
+  const trimmed = (url || '').trim()
+  return /^https?:\/\//i.test(trimmed) ? trimmed : ''
+}
+function richModelText(s: EnrichmentSuggestion): string {
+  const model = s.richMeta?.model
+  if (!model) return ''
+  return [model.provider, model.model, model.protocol].filter(Boolean).join(' / ')
+}
+function richDegradeText(s: EnrichmentSuggestion): string {
+  return String(s.richMeta?.degradeReason || s.richMeta?.model?.degradeReason || '')
+}
+function richBlockCount(s: EnrichmentSuggestion): number {
+  return Number(s.richMeta?.blockCount ?? s.preview?.blocks?.length ?? 0) || 0
+}
+function richImageCount(s: EnrichmentSuggestion): number {
+  return Number(s.richMeta?.imageCount ?? s.preview?.imageCount ?? 0) || 0
+}
+function richDigestShort(s: EnrichmentSuggestion): string {
+  const digest = String(s.preview?.documentDigest || '')
+  return digest ? `${digest.slice(0, 16)}…` : ''
 }
 function scoreBefore(item: EnrichmentJobItem): string {
   return formatCollectScore(item.scoreBefore)
@@ -347,9 +377,16 @@ function close() {
               <small>默认关闭；开启后仅为已达标的描述生成改写草稿，仍需人工审核勾选。</small>
             </span>
           </label>
+          <label class="option-row">
+            <input v-model="allowRichContent" type="checkbox" class="allow-rich-toggle" />
+            <span>
+              <strong>生成富内容（图文描述）</strong>
+              <small>无富内容时用商品原图与俄语卖点生成 Ozon V03 图文；已有有效富内容不覆盖。</small>
+            </span>
+          </label>
           <div class="option-tips">
             <p>属性补全：按本地类目字典与原文特征精确匹配；重量/尺寸/认证/国家/厂商/型号等受保护字段不自动补全。</p>
-            <p>描述目标：缺失或不足 101 字符时生成 101–500 字符俄语描述；富内容（richContent）本期不自动生成。</p>
+            <p>描述目标：缺失或不足 101 字符时生成 101–500 字符俄语描述；富内容（richContent）按需生成 Ozon V03 图文草稿（已有有效富内容默认保留不覆盖），需人工审核后应用。</p>
             <p>图片/视频生成待接入影策，本功能不生成媒体。</p>
           </div>
         </section>
@@ -447,6 +484,52 @@ function close() {
                     <div class="diff-col after">
                       <span class="diff-tag">建议</span>
                       <span class="diff-text">{{ suggestionAfter(s) }}</span>
+                    </div>
+                  </div>
+                  <div v-if="isRichSuggestion(s)" class="rich-preview" :data-layout="s.preview?.layout || s.richMeta?.layout || 'text'">
+                    <div class="rich-meta">
+                      <span class="rich-tag">Ozon V03 · {{ richLayoutLabel(s.preview?.layout || s.richMeta?.layout) }}</span>
+                      <span>块数 {{ richBlockCount(s) }}</span>
+                      <span>原图 {{ richImageCount(s) }} 张</span>
+                      <span v-if="richModelText(s)" class="rich-model">模型 {{ richModelText(s) }}</span>
+                    </div>
+                    <div v-if="richDegradeText(s)" class="rich-degrade">降级原因：{{ richDegradeText(s) }}</div>
+                    <ol v-if="s.preview?.blocks?.length" class="rich-blocks">
+                      <li v-for="(block, idx) in s.preview.blocks" :key="idx" class="rich-block">
+                        <div v-if="richBlockUrl(block.url)" class="rich-thumb">
+                          <img
+                            :src="richBlockUrl(block.url)"
+                            :alt="block.title || (block.image_id ? `原图 ${block.image_id}` : '富内容原图')"
+                            loading="lazy"
+                          />
+                        </div>
+                        <div class="rich-block-body">
+                          <div class="rich-block-title">{{ block.title || '（无标题）' }}</div>
+                          <div v-if="block.text" class="rich-block-text">{{ block.text }}</div>
+                          <div class="rich-block-meta">
+                            <span v-if="block.image_id">图片 {{ block.image_id }}</span>
+                            <span v-if="!richBlockUrl(block.url) && block.url" class="rich-url">{{ block.url }}</span>
+                            <span v-if="block.fact_ids && block.fact_ids.length" class="rich-facts">
+                              依据：{{ block.fact_ids.join('、') }}
+                            </span>
+                          </div>
+                        </div>
+                      </li>
+                    </ol>
+                    <div v-else class="rich-empty">预览块不可用，请以摘要与富内容值为准。</div>
+                    <ul v-if="s.preview?.omitted?.length" class="rich-omitted">
+                      <li v-for="(row, idx) in s.preview.omitted" :key="idx">
+                        未使用原图 {{ row.image_id || '未知' }}：{{ row.reason || '未通过校验' }}
+                      </li>
+                    </ul>
+                    <ul v-if="(s.preview?.warnings || []).length || s.preview?.omitted?.length" class="rich-warnings">
+                      <li v-for="(warning, idx) in s.preview?.warnings || []" :key="idx">{{ warning }}</li>
+                      <li v-if="s.preview?.omitted?.length && !(s.preview?.warnings || []).length">
+                        部分原图未使用，详见上方说明
+                      </li>
+                    </ul>
+                    <div v-if="richDigestShort(s)" class="rich-digest" :title="s.preview?.documentDigest">
+                      文档摘要：{{ richDigestShort(s) }}
                     </div>
                   </div>
                   <div class="suggestion-reason">{{ s.reason }}</div>
@@ -599,6 +682,26 @@ function close() {
 .diff-text{display:block;font-size:12.5px;color:#1f2d3d;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:150px;overflow:auto}
 .diff-arrow{align-self:center;color:#a3aebd;font-size:14px;flex-shrink:0}
 .suggestion-reason{margin-top:6px;font-size:12px;color:#5a6a7d;line-height:1.5}
+.rich-preview{margin-top:8px;border:1px solid #e1eaf7;border-radius:6px;background:#fff;padding:8px 10px}
+.rich-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:#5a6a7d}
+.rich-tag{padding:1px 7px;border-radius:8px;background:#eef4fe;color:#365a8f;font-weight:600}
+.rich-model{color:#8492a6}
+.rich-degrade{margin-top:5px;font-size:11.5px;color:#9a5b00;background:#fdf6ec;border-radius:4px;padding:4px 7px;line-height:1.5}
+.rich-blocks{list-style:decimal;margin:8px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:7px}
+.rich-block{display:flex;gap:8px;align-items:flex-start;min-width:0}
+.rich-thumb{width:58px;height:58px;flex-shrink:0;border-radius:4px;overflow:hidden;background:#f5f7fa;border:1px solid #e4e8ee}
+.rich-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.rich-block-body{min-width:0;flex:1}
+.rich-block-title{font-size:12.5px;font-weight:600;color:#1f2d3d;line-height:1.45;word-break:break-word}
+.rich-block-text{margin-top:2px;font-size:12px;color:#5a6a7d;line-height:1.5;white-space:pre-wrap;word-break:break-word}
+.rich-block-meta{margin-top:3px;display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:#94a3b8}
+.rich-url{word-break:break-all}
+.rich-facts{color:#8492a6}
+.rich-empty{margin-top:6px;font-size:11.5px;color:#94a3b8}
+.rich-omitted,.rich-warnings{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:2px;font-size:11.5px;line-height:1.5}
+.rich-omitted{color:#8492a6}
+.rich-warnings{color:#9a5b00}
+.rich-digest{margin-top:5px;font-size:11px;color:#a3aebd;word-break:break-all}
 .evidence-list{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:3px}
 .evidence-list li{font-size:11.5px;color:#8492a6;line-height:1.5;display:flex;gap:6px}
 .evidence-source{flex-shrink:0;padding:0 5px;border-radius:4px;background:#f1f3f6;color:#606266;height:fit-content}

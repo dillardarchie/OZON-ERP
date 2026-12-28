@@ -32,6 +32,7 @@ from ..content_optimizer import attribute_rules, product_context
 from ...shared import ai_service
 from . import service as catalog_service
 from . import content_score
+from . import normalize as catalog_normalize
 from . import tags as tag_rules
 
 ENRICH_VERSION = "collect-enrich/v1"
@@ -1125,6 +1126,12 @@ def _simulate_suggestions(
             clean = tag_rules.normalize_tags(value)
             simulated["hashtags"] = clean
             simulated["tags"] = clean
+        elif key == "richContent":
+            rich_json = catalog_normalize.rich_content_to_json(value)
+            if rich_json:
+                simulated["richContent"] = rich_json
+                catalog_normalize.sync_rich_content_attribute(simulated)
+                catalog_normalize.classify_ozon_content(simulated)
         elif key.startswith("attribute:"):
             attr_id = content_score.normalize_attribute_id(key.split(":", 1)[1])
             attr = schema_by_id.get(attr_id)
@@ -1146,6 +1153,109 @@ def _simulate_suggestions(
     return float(card.get("score") or 0.0)
 
 
+def _rich_model_status() -> dict[str, Any]:
+    """Return AI purpose configuration summary for rich generation (never throws)."""
+    try:
+        from ...shared.ai_config import get_purposes_summary
+
+        return get_purposes_summary()
+    except (RuntimeError, OSError, ValueError):
+        return {}
+
+
+def _generate_rich_suggestion(
+    product: dict[str, Any],
+    *,
+    rich_state: dict[str, Any],
+    desc_len: int,
+    has_rich: bool,
+    notes: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Run the shared Ozon V03 rich generator for one collector product (draft only)."""
+    from . import enrichment_rich
+    from ..content_optimizer import rich_generation
+
+    data, gallery = enrichment_rich.build_collector_product_data(product)
+    state_status = str(rich_state.get("status") or "invalid")
+    state_reason = str(rich_state.get("reason") or "")
+    extra_warnings = [f"原富内容无效（{state_status}）：{state_reason}".rstrip("：")]
+    try:
+        generated = rich_generation.generate_rich_material(
+            data=data,
+            gallery=gallery,
+            source={},
+            model_status=_rich_model_status(),
+            flags={"optimizeRichContent": True},
+            allow_text_only=True,
+            select_images=lambda info, attrs, gallery_arg, *, max_images=4: enrichment_rich.select_collector_images(
+                product, max_images=max_images
+            ),
+            call_ai=None,
+            url_validator=enrichment_rich.collector_delivery_url_allowed,
+            extra_warnings=extra_warnings if rich_state.get("exists") and not rich_state.get("valid") else [],
+        )
+    except rich_generation.RichGenerationError as exc:
+        notes.append({"scope": "richContent", "reason": f"富内容生成未成功：{exc.message}"})
+        return None
+    except Exception as exc:  # noqa: BLE001 - rich failure must not block other suggestions
+        notes.append({"scope": "richContent", "reason": f"富内容生成未成功：{type(exc).__name__}: {str(exc)[:160]}"})
+        return None
+
+    try:
+        rich_json = enrichment_rich.rich_value_from_generated(generated)
+    except Exception as exc:  # noqa: BLE001
+        notes.append({"scope": "richContent", "reason": f"富内容生成未成功：{str(exc)[:160]}"})
+        return None
+    value_bytes = len(rich_json.encode("utf-8"))
+    if value_bytes > enrichment_rich.MAX_RICH_SUGGESTION_BYTES:
+        notes.append({
+            "scope": "richContent",
+            "reason": "生成的富内容体积过大，未加入列表建议（避免任务列表响应膨胀）",
+        })
+        return None
+
+    preview = enrichment_rich.build_rich_preview(generated)
+    rich_meta = enrichment_rich.build_rich_meta(generated)
+    block_count = len(generated.get("blocks") or [])
+    after_summary = enrichment_rich.summarize_rich_content(
+        layout=generated.get("layout") or "text",
+        block_count=block_count,
+        image_count=preview["imageCount"],
+    )
+    invalid_existing = bool(rich_state.get("exists")) and not bool(rich_state.get("valid"))
+    if invalid_existing:
+        before = f"已有无效富内容（{rich_state.get('status') or 'invalid'}）"
+        prefix = f"原富内容无效（{rich_state.get('status') or 'invalid'}），应用时替换 11254；"
+    else:
+        before = "无富内容"
+        prefix = ""
+    if desc_len > 500 and not has_rich:
+        score_reason = "补充 V03 富内容可提升文本评分（+12.5）"
+    elif desc_len < content_score.scoring_spec.DESCRIPTION_MIN_CHARS:
+        score_reason = "描述不足 101 字符，已生成富内容草稿；建议优先补齐描述"
+    else:
+        score_reason = "当前预估分已封顶 25，富内容不增加本项分数"
+    suggestion = _suggestion(
+        key="richContent",
+        field="richContent",
+        label="富内容（图文描述）",
+        before=before,
+        after=after_summary,
+        value=rich_json,
+        source="ai",
+        reason=f"{prefix}{score_reason}；需人工审核后应用",
+        evidence=[{
+            "source": "rich_generation",
+            "quote": f"基于商品标题/描述/属性与可用原图生成：{after_summary}（{value_bytes} 字节）",
+        }],
+        safe=False,
+    )
+    suggestion["preview"] = preview
+    suggestion["richMeta"] = rich_meta
+    notes.append({"scope": "richContent", "reason": f"已生成富内容草稿：{after_summary}，需审核后应用"})
+    return suggestion
+
+
 def generate_suggestions(
     session: Session,
     product: dict[str, Any],
@@ -1158,6 +1268,7 @@ def generate_suggestions(
     opts = options or {}
     rewrite_title = bool(opts.get("allowRewriteTitle"))
     rewrite_description = bool(opts.get("allowRewriteDescription"))
+    allow_rich = bool(opts.get("allowRichContent", True))
     allow_ai = bool(opts.get("allowAi", allow_ai))
     schema_cache = schema_cache if schema_cache is not None else {}
     dict_cache: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
@@ -1242,11 +1353,17 @@ def generate_suggestions(
         notes.append({"scope": "description", "reason": "已开启允许改写已有描述，仅生成草稿供审核"})
     else:
         notes.append({"scope": "description", "reason": "描述已达标，默认保留不改写"})
-        if desc_len > 500 and not has_rich:
-            notes.append({
-                "scope": "description",
-                "reason": "描述超过 500 字符且无富内容；富内容生成本期未接入（richContent 保持不自动生成）",
-            })
+        if not has_rich:
+            if desc_len > 500:
+                notes.append({
+                    "scope": "description",
+                    "reason": "补充 V03 富内容可提升文本评分（+12.5）",
+                })
+            elif desc_len >= content_score.scoring_spec.DESCRIPTION_MIN_CHARS:
+                notes.append({
+                    "scope": "description",
+                    "reason": "当前预估分已封顶 25，富内容不增加本项分数",
+                })
     need_description = desc_missing
     desc_needs_ai = need_description or rewrite_description
 
@@ -1500,8 +1617,37 @@ def generate_suggestions(
             ai_attr["before"] = "; ".join(str(v.get("value") or v.get("dictionary_value_id")) for v in existing_values)
         suggestions.append(ai_attr)
 
+    # ---------------- 富内容（独立步骤，不混入 _ai_copy 文本请求） ----------------
+    if not allow_rich:
+        if allow_ai:
+            notes.append({"scope": "richContent", "reason": "已关闭富内容生成（allowRichContent=false），跳过 richContent"})
+    elif allow_ai:
+        platform = str(product.get("platform") or "").strip().lower()
+        if platform != "ozon":
+            notes.append({"scope": "richContent", "reason": "仅 Ozon 商品支持富内容生成，已跳过 richContent"})
+        else:
+            from . import enrichment_rich
+
+            locked_reason = enrichment_rich.collector_content_locked(product)
+            if locked_reason:
+                notes.append({"scope": "richContent", "reason": f"{locked_reason}，已跳过富内容生成"})
+            else:
+                rich_state = enrichment_rich.collector_rich_state(product)
+                if rich_state.get("valid"):
+                    notes.append({"scope": "richContent", "reason": "已有有效富内容，默认保留不覆盖"})
+                else:
+                    rich_suggestion = _generate_rich_suggestion(
+                        product,
+                        rich_state=rich_state,
+                        desc_len=desc_len,
+                        has_rich=has_rich,
+                        notes=notes,
+                    )
+                    if rich_suggestion is not None:
+                        suggestions.append(rich_suggestion)
+
     # ---------------- 排序、预估分 ----------------
-    priority = {"title": 1, "description": 2, "hashtags": 3, "attribute": 4}
+    priority = {"title": 1, "description": 2, "hashtags": 3, "attribute": 4, "richContent": 5}
     suggestions.sort(key=lambda s: (priority.get(s.get("field"), 9), 0 if s.get("safe") else 1, s.get("key", "")))
     score_after = before_score
     if suggestions:
@@ -1543,6 +1689,7 @@ def generate_suggestions(
         "requestedOptions": {
             "allowRewriteTitle": rewrite_title,
             "allowRewriteDescription": rewrite_description,
+            "allowRichContent": allow_rich,
         },
     }
 
@@ -1600,6 +1747,52 @@ def _prepare_product_updates(
                 "before": product.get("hashtags") or product.get("tags") or tag_rules.read_product_tags(product),
                 "after": new_value,
             })
+        elif key == "richContent":
+            from . import enrichment_rich
+
+            platform = str(product.get("platform") or "").strip().lower()
+            if platform != "ozon":
+                raise EnrichmentError("仅 Ozon 商品支持富内容，不能应用 richContent", code="platform_not_supported")
+            locked_reason = enrichment_rich.collector_content_locked(product)
+            if locked_reason:
+                raise EnrichmentError(locked_reason, code="plain_description_locked")
+            rich_state = enrichment_rich.collector_rich_state(product)
+            if rich_state.get("valid"):
+                raise EnrichmentError(
+                    "已有有效富内容，默认不允许覆盖（richContent 锁定）",
+                    status_code=409,
+                    code="rich_content_locked",
+                )
+            try:
+                rich_json = enrichment_rich.validate_rich_content_value(raw_value)
+            except enrichment_rich.RichContentInvalid as exc:
+                raise EnrichmentError(f"富内容校验未通过：{exc}", code="invalid_rich_content") from exc
+            updates["richContent"] = rich_json
+            updates["contentType"] = "rich_content"
+            try:
+                document = json.loads(rich_json)
+            except (TypeError, ValueError) as exc:
+                raise EnrichmentError(f"富内容校验未通过：{exc}", code="invalid_rich_content") from exc
+            before_summary = {
+                "exists": bool(rich_state.get("exists")),
+                "valid": bool(rich_state.get("valid")),
+                "status": rich_state.get("status") or "missing",
+                "digest": rich_state.get("digest") or "",
+            }
+            after_summary = {
+                "exists": True,
+                "valid": True,
+                "status": "valid",
+                "digest": enrichment_rich.rich_document_digest(document),
+                "blocks": enrichment_rich.rich_document_block_count(document),
+                "bytes": len(rich_json.encode("utf-8")),
+            }
+            details.append({
+                "key": key,
+                "label": "富内容（图文描述）",
+                "before": before_summary,
+                "after": after_summary,
+            })
         elif key.startswith("attribute:"):
             attr_id = content_score.normalize_attribute_id(key.split(":", 1)[1])
             if not attr_id:
@@ -1632,7 +1825,10 @@ def _prepare_product_updates(
                 "after": [str(v.get("value") or "") for v in new_values],
             })
         else:
-            raise EnrichmentError(f"不支持的字段：{key}（只允许 title/description/hashtags/attribute:<id>）", code="field_not_allowed")
+            raise EnrichmentError(
+                f"不支持的字段：{key}（只允许 title/description/hashtags/richContent/attribute:<id>）",
+                code="field_not_allowed",
+            )
 
     if touched_attrs:
         existing_rows = copy.deepcopy(product.get("attributes") or [])

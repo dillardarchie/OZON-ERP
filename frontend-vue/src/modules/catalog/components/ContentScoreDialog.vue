@@ -22,7 +22,10 @@ const props = withDefaults(defineProps<{
   product: null,
   card: null,
 })
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'open-enrichment', productId: string): void
+}>()
 
 const tone = computed(() => collectScoreTone(props.card?.score))
 const scoreText = computed(() => formatCollectScore(props.card?.score))
@@ -33,6 +36,22 @@ const blockers = computed(() => props.card?.blockers || [])
 const attributes = computed(() => props.card?.attributes)
 const media = computed(() => props.card?.media)
 const schemaPending = computed(() => Boolean(props.card && props.card.schemaStatus && props.card.schemaStatus !== 'ready'))
+const descriptionLength = computed(() => Number(props.card?.text?.descriptionLength ?? 0))
+const hasRichContent = computed(() => Boolean(props.card?.text?.hasRichContent))
+
+function isRichGap(gap: CollectScoreGap): boolean {
+  return gap.code === 'text.rich_or_length' || gap.id === 'text.rich_or_length'
+}
+const richGap = computed(() => gaps.value.find(isRichGap) || null)
+const showMidRangeTextNote = computed(() => {
+  if (!props.card?.text) return false
+  if (richGap.value || hasRichContent.value) return false
+  return descriptionLength.value >= 101 && descriptionLength.value <= 500
+})
+function openRichEnrichment() {
+  if (!props.product) return
+  emit('open-enrichment', props.product.id)
+}
 
 function groupGaps(key: string): CollectScoreGap[] {
   return gaps.value.filter(gap => gap.module === key)
@@ -124,10 +143,23 @@ function gapClass(gap: CollectScoreGap): string[] {
                   <span class="gap-label">{{ gap.label }}</span>
                   <span v-if="deltaText(gap.deltaPoints)" class="gap-delta">{{ deltaText(gap.deltaPoints) }}</span>
                   <span v-if="gap.blocked" class="gap-blocked">{{ gap.blocked }}</span>
+                  <div v-if="isRichGap(gap)" class="gap-rich-entry">
+                    <span class="gap-rich-hint">
+                      用商品原图与俄语卖点生成 Ozon V03 富内容草稿，审核后应用可补齐此缺口（+12.5 分）。
+                    </span>
+                    <button type="button" class="gap-rich-btn" @click="openRichEnrichment">
+                      用 AI 丰富信息生成富内容
+                    </button>
+                  </div>
                 </li>
               </ul>
               <div v-else class="gap-empty">该模块暂无缺口</div>
             </article>
+          </div>
+
+          <div v-if="showMidRangeTextNote" class="text-rich-note" role="note">
+            当前描述 {{ descriptionLength }} 字符，处于 101–500 字评分档，文本分已封顶 25；
+            生成富内容不会增加本项分数。如需图文详情，可手动打开「AI 丰富信息」生成富内容（默认开启，需审核后应用）。
           </div>
 
           <section class="detail-section attr-detail">
@@ -238,6 +270,11 @@ function gapClass(gap: CollectScoreGap): string[] {
 .gap-delta{display:inline-block;margin-top:3px;font-weight:700;color:#16803c;font-variant-numeric:tabular-nums}
 .gap-blocked{display:block;margin-top:2px;color:#a3aebd;font-size:11px}
 .gap-empty{font-size:12px;color:#a3aebd}
+.gap-rich-entry{margin-top:6px;padding-top:6px;border-top:1px dashed #dbe7f7;display:flex;flex-direction:column;gap:5px}
+.gap-rich-hint{font-size:11px;color:#5a6a7d;line-height:1.5}
+.gap-rich-btn{align-self:flex-start;border:1px solid #b9d4f5;background:#f4f8ff;color:#1a73e8;border-radius:4px;padding:4px 9px;font-size:11.5px;cursor:pointer;line-height:1.4}
+.gap-rich-btn:hover{background:#e8f1fe;border-color:#8fbaf5}
+.text-rich-note{margin:-2px 0 12px;padding:8px 11px;border-radius:6px;background:#f8fafc;border:1px solid #e4e8ee;color:#6b7a8d;font-size:11.5px;line-height:1.6}
 .detail-section{border-top:1px solid #f0f2f5;padding-top:12px;margin-top:12px}
 .detail-section h3{margin:0 0 8px;font-size:13px;font-weight:700;color:#1f2d3d}
 .attr-summary{font-size:12.5px;color:#5a6a7d;margin-bottom:8px}
