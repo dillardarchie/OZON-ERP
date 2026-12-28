@@ -16,8 +16,10 @@ import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Any
+from urllib.parse import urljoin
 
 from ..core import config as _core_config
 from . import concurrency as _concurrency
@@ -170,19 +172,39 @@ def _thumbnail_bytes(data: bytes) -> tuple[bytes, int]:
         return out.getvalue(), len(data)
 
 
+class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, validator):
+        super().__init__()
+        self._validator = validator
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        candidate = urljoin(getattr(req, "full_url", "") or "", newurl)
+        try:
+            allowed = bool(self._validator(candidate))
+        except Exception:  # noqa: BLE001 - validator failure means redirect is not trusted
+            allowed = False
+        if not allowed:
+            raise urllib.error.HTTPError(newurl, code, "redirect_not_allowed", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def deliver_images(urls: list[str] | None, *, limit: int = MAX_DELIVERED_IMAGES,
                    max_bytes: int = MAX_IMAGE_BYTES, allow_remote_fallback: bool = False,
-                   use_thumbnails: bool = True) -> dict[str, Any]:
+                   use_thumbnails: bool = True, url_validator=None) -> dict[str, Any]:
     """Download candidates and return the ordered images actually delivered to the model.
 
     Only successful downloads enter ``delivered``; failures/oversize/duplicates are
     recorded in ``excluded`` with a reason and ids are re-numbered p1..pN in order.
+    ``url_validator`` is optional; when provided it is enforced for the initial URL
+    and every redirect (used by the catalog collector image-safe adapter).
     """
     limit = max(0, min(int(limit or MAX_DELIVERED_IMAGES), MAX_DELIVERED_IMAGES))
     parts: list[dict[str, Any]] = []
     delivered: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
+    opener = (urllib.request.build_opener(_ValidatedRedirectHandler(url_validator))
+              if url_validator is not None else None)
     for url in list(urls or []):
         if len(delivered) >= limit:
             break
@@ -192,11 +214,20 @@ def deliver_images(urls: list[str] | None, *, limit: int = MAX_DELIVERED_IMAGES,
         if url in seen_urls:
             excluded.append({"originalUrl": url[:300], "reason": "duplicate_url"})
             continue
+        if url_validator is not None:
+            try:
+                url_ok = bool(url_validator(url))
+            except Exception:  # noqa: BLE001 - validator failure rejects the URL
+                url_ok = False
+            if not url_ok:
+                excluded.append({"originalUrl": url[:300], "reason": "url_not_allowed"})
+                continue
         seen_urls.add(url)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": AI_USER_AGENT,
                                                        "Referer": "https://www.ozon.ru/"})
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            response = opener.open(req, timeout=25) if opener is not None else urllib.request.urlopen(req, timeout=25)
+            with response as resp:
                 data = resp.read(max_bytes + 1)
                 kind = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0]
         except Exception as exc:  # noqa: BLE001 - network failures are excluded, not fatal

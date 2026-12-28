@@ -41,6 +41,8 @@ def normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "allowRewriteTitle": bool(raw.get("allowRewriteTitle", False)),
         "allowRewriteDescription": bool(raw.get("allowRewriteDescription", False)),
+        # 富内容默认生成（已有有效富内容不覆盖）；显式 allowRichContent=false 可关闭
+        "allowRichContent": bool(raw.get("allowRichContent", True)),
         # allowAi 默认开启；仅用于本地/测试显式关闭 AI 调用（UI 不暴露）
         "allowAi": bool(raw.get("allowAi", True)),
     }

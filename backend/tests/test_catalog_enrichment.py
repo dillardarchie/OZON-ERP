@@ -340,7 +340,9 @@ def test_ai_enrichment_verifies_evidence_dictionary_and_builds_safe_suggestions(
         return json.dumps(reply, ensure_ascii=False)
 
     monkeypatch.setattr(enrichment_service.ai_service, "generate", fake_generate)
-    result = enrichment_service.generate_suggestions(db_session, product)
+    result = enrichment_service.generate_suggestions(
+        db_session, product, options={"allowRichContent": False}
+    )
 
     assert len(calls) == 1
     content_type, text, params = calls[0]
@@ -410,7 +412,9 @@ def test_default_does_not_rewrite_normal_title_description_but_option_enables(db
         }, ensure_ascii=False)
 
     monkeypatch.setattr(enrichment_service.ai_service, "generate", fake_generate)
-    default_result = enrichment_service.generate_suggestions(db_session, product)
+    default_result = enrichment_service.generate_suggestions(
+        db_session, product, options={"allowRichContent": False}
+    )
     assert calls == []
     assert _find_suggestion(default_result, "title") is None
     assert _find_suggestion(default_result, "description") is None
@@ -418,7 +422,11 @@ def test_default_does_not_rewrite_normal_title_description_but_option_enables(db
     rewrite_result = enrichment_service.generate_suggestions(
         db_session,
         product,
-        options={"allowRewriteTitle": True, "allowRewriteDescription": True},
+        options={
+            "allowRewriteTitle": True,
+            "allowRewriteDescription": True,
+            "allowRichContent": False,
+        },
     )
     assert len(calls) == 1
     assert "title" in calls[0]["outputs"] and "description" in calls[0]["outputs"]
@@ -439,7 +447,9 @@ def test_ai_invalid_marketing_title_and_short_description_rejected(db_session, m
             "description": "Слишком короткое описание",
         }, ensure_ascii=False),
     )
-    result = enrichment_service.generate_suggestions(db_session, product)
+    result = enrichment_service.generate_suggestions(
+        db_session, product, options={"allowRichContent": False}
+    )
     assert _find_suggestion(result, "title") is None
     assert _find_suggestion(result, "description") is None
     assert any("标题未通过校验" in n["reason"] for n in result["notes"])

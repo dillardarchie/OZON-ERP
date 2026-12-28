@@ -216,13 +216,19 @@ describe('采集箱 AI 丰富信息流程', () => {
     expect(dialog.text()).toContain('默认仅补全缺失项')
     expect((dialog.find('.rewrite-title-toggle').element as HTMLInputElement).checked).toBe(false)
     expect((dialog.find('.rewrite-desc-toggle').element as HTMLInputElement).checked).toBe(false)
+    const richToggle = dialog.find('.allow-rich-toggle')
+    expect(richToggle.exists()).toBe(true)
+    expect((richToggle.element as HTMLInputElement).checked).toBe(true)
+    expect(dialog.text()).toContain('生成富内容（图文描述）')
+    expect(dialog.text()).toContain('无富内容时用商品原图与俄语卖点生成 Ozon V03 图文；已有有效富内容不覆盖。')
+    expect(dialog.text()).not.toContain('富内容（richContent）本期不自动生成')
 
     await dialog.find('.enrich-start').trigger('click')
     await flushPromises()
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1'],
-      options: { allowRewriteTitle: false, allowRewriteDescription: false },
+      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true },
     })
     expect(mocks.http.get).toHaveBeenCalledWith('/api/catalog/enrichment/jobs/enr_1')
 
@@ -422,7 +428,7 @@ describe('采集箱 AI 丰富信息流程', () => {
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1', 'p2'],
-      options: { allowRewriteTitle: true, allowRewriteDescription: true },
+      options: { allowRewriteTitle: true, allowRewriteDescription: true, allowRichContent: true },
     })
 
     // 存在失败项时展示失败原因与重试入口
@@ -465,5 +471,213 @@ describe('采集箱 AI 丰富信息流程', () => {
     expect(failedResult.text()).toContain('new-base-hash')
     expect(productGetCalls).toBe(1)
     expect(mocks.toast).toHaveBeenCalledWith('应用未成功，请查看失败原因', 'error')
+  })
+
+  it('富内容建议默认不勾选、展示 V03 预览卡片与降级提示，应用时提交 richContent 值', async () => {
+    const richValue = JSON.stringify({
+      version: 0.3,
+      content: [{
+        widgetName: 'raShowcase',
+        type: 'chess',
+        blocks: [
+          { title: 'Заголовок 1', text: 'Текст 1' },
+          { title: 'Заголовок 2', text: 'Текст 2' },
+        ],
+      }],
+    })
+    const richSuggestion = {
+      key: 'richContent',
+      field: 'richContent',
+      label: '富内容（图文描述）',
+      before: '无富内容',
+      after: 'V03 富内容：2 块 / 2 张原图',
+      value: richValue,
+      source: 'ai',
+      reason: '补充 V03 富内容可提升文本评分（+12.5）；需人工审核后应用',
+      evidence: [{ source: 'rich_generation', quote: '基于商品标题/描述/属性与可用原图生成' }],
+      safe: false,
+      preview: {
+        blocks: [
+          { image_id: '1', url: 'https://cdn.example/a.jpg', title: 'Заголовок 1', text: 'Текст 1', fact_ids: ['title'] },
+          { image_id: '2', url: 'https://cdn.example/b.jpg', title: 'Заголовок 2', text: 'Текст 2', fact_ids: ['description'] },
+        ],
+        omitted: [{ image_id: '3', reason: '原图不可公开访问' }],
+        layout: 'chess',
+        imageCount: 2,
+        warnings: ['部分原图未使用'],
+        documentDigest: 'abcdef0123456789abcdef0123456789',
+      },
+      richMeta: {
+        version: 0.3,
+        blockCount: 2,
+        imageCount: 2,
+        layout: 'chess',
+        model: { provider: 'openai', model: 'gpt-x', protocol: 'chat' },
+        degradeReason: 'vision_not_configured',
+      },
+    }
+    const richJob = {
+      ...pendingJob('enr_rich', ['p1']),
+      status: 'completed',
+      summary: { total: 1, pending: 0, running: 0, success: 1, failed: 0, skipped: 0 },
+      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true },
+      items: [
+        {
+          productId: 'p1',
+          title: '商品 p1',
+          status: 'success',
+          baseHash: 'base-hash-rich',
+          scoreBefore: 60,
+          scoreAfterEstimate: 72.5,
+          estimatedGain: 12.5,
+          suggestions: [richSuggestion],
+          notes: [{ scope: 'richContent', reason: '已生成富内容草稿：V03 富内容：2 块 / 2 张原图，需审核后应用' }],
+        },
+      ],
+    }
+    let jobCreatePayload: unknown = null
+    let applyPayload: unknown = null
+    mocks.http.get.mockImplementation(async (url: string) => {
+      if (url === '/api/catalog/enrichment/jobs/enr_rich') return { data: richJob }
+      return baseGetMock()(url)
+    })
+    mocks.http.post.mockImplementation(async (url: string, body: unknown) => {
+      if (url === '/api/catalog/content-scores') {
+        return { data: { items: scoreItems(60), missingIds: [] } }
+      }
+      if (url === '/api/catalog/enrichment/jobs') {
+        jobCreatePayload = body
+        return { data: { jobId: 'enr_rich', job: pendingJob('enr_rich', ['p1']) } }
+      }
+      if (url === '/api/catalog/enrichment/apply') {
+        applyPayload = body
+        return {
+          data: {
+            applied: 1,
+            failed: 0,
+            results: [
+              {
+                productId: 'p1',
+                ok: true,
+                appliedKeys: ['richContent'],
+                scoreBefore: 60,
+                scoreAfter: 72.5,
+                baseHash: 'base-hash-after-rich',
+              },
+            ],
+          },
+        }
+      }
+      return { data: {} }
+    })
+
+    wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('tbody tr')[0].find('td.actions-col').findAll('button')
+      .find(btn => btn.text() === 'AI丰富信息')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('.enrichment-dialog')
+    await dialog.find('.enrich-start').trigger('click')
+    await flushPromises()
+
+    expect(jobCreatePayload).toEqual({
+      productIds: ['p1'],
+      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true },
+    })
+
+    const card = dialog.find('.suggestion-item[data-key="richContent"]')
+    expect(card.exists()).toBe(true)
+    expect(card.attributes('data-safe')).toBe('false')
+    expect(card.text()).toContain('富内容（图文描述）')
+    expect(card.text()).toContain('需人工复核')
+    expect(card.find('.diff-col.after .diff-text').text()).toContain('V03 富内容：2 块 / 2 张原图')
+    expect(card.find('.diff-col.after .diff-text').text()).not.toContain('"content"')
+    // 富内容即使后端 safe 标记异常也不默认勾选
+    expect((card.find('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    expect(dialog.find('.enrich-apply').attributes('disabled')).toBeDefined()
+
+    const preview = card.find('.rich-preview')
+    expect(preview.exists()).toBe(true)
+    expect(preview.attributes('data-layout')).toBe('chess')
+    expect(preview.text()).toContain('Ozon V03')
+    expect(preview.text()).toContain('棋盘图文')
+    expect(preview.text()).toContain('块数 2')
+    expect(preview.text()).toContain('原图 2 张')
+    expect(preview.text()).toContain('openai / gpt-x / chat')
+    expect(preview.text()).toContain('vision_not_configured')
+    expect(preview.text()).toContain('部分原图未使用')
+    expect(preview.text()).toContain('Заголовок 1')
+    expect(preview.text()).toContain('Текст 2')
+    expect(preview.text()).toContain('依据：title')
+    expect(preview.text()).toContain('原图不可公开访问')
+    expect(preview.text()).toContain('文档摘要：abcdef0123456789')
+    const images = preview.findAll('.rich-block img')
+    expect(images).toHaveLength(2)
+    expect(images[0].attributes('src')).toBe('https://cdn.example/a.jpg')
+
+    await card.find('input[type="checkbox"]').setValue(true)
+    expect(dialog.find('.enrich-apply').text()).toBe('应用选中项（1 项）')
+    await dialog.find('.enrich-apply').trigger('click')
+    await flushPromises()
+    expect(applyPayload).toEqual({
+      items: [
+        {
+          productId: 'p1',
+          baseHash: 'base-hash-rich',
+          selections: [{ key: 'richContent', value: richValue }],
+        },
+      ],
+    })
+  })
+
+  it('取消勾选生成富内容后提交 allowRichContent=false', async () => {
+    let jobCreatePayload: unknown = null
+    mocks.http.get.mockImplementation(async (url: string) => {
+      if (url === '/api/catalog/enrichment/jobs/enr_off') {
+        return {
+          data: {
+            ...pendingJob('enr_off', ['p1']),
+            status: 'completed',
+            summary: { total: 1, pending: 0, running: 0, success: 0, failed: 0, skipped: 1 },
+            items: [
+              {
+                productId: 'p1',
+                title: '商品 p1',
+                status: 'skipped',
+                reason: '未发现可安全补全的内容',
+                baseHash: '',
+                suggestions: [],
+                notes: [{ scope: 'richContent', reason: '已关闭富内容生成（allowRichContent=false），跳过 richContent' }],
+              },
+            ],
+          },
+        }
+      }
+      return baseGetMock()(url)
+    })
+    mocks.http.post.mockImplementation(async (url: string, body: unknown) => {
+      if (url === '/api/catalog/content-scores') return { data: { items: scoreItems(29.5), missingIds: [] } }
+      if (url === '/api/catalog/enrichment/jobs') {
+        jobCreatePayload = body
+        return { data: { jobId: 'enr_off', job: pendingJob('enr_off', ['p1']) } }
+      }
+      return { data: {} }
+    })
+
+    wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('tbody tr')[0].find('td.actions-col').findAll('button')
+      .find(btn => btn.text() === 'AI丰富信息')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('.enrichment-dialog')
+    await dialog.find('.allow-rich-toggle').setValue(false)
+    await dialog.find('.enrich-start').trigger('click')
+    await flushPromises()
+
+    expect(jobCreatePayload).toEqual({
+      productIds: ['p1'],
+      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: false },
+    })
+    expect(dialog.text()).toContain('allowRichContent=false')
   })
 })

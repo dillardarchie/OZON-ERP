@@ -19,6 +19,46 @@ export interface CollectScoreGap {
   attributes?: string[]
 }
 
+export interface RichContentPreviewBlock {
+  image_id?: string
+  url?: string
+  title?: string
+  text?: string
+  fact_ids?: string[]
+}
+
+export interface RichContentPreviewOmitted {
+  image_id?: string
+  reason?: string
+}
+
+export interface RichContentPreview {
+  blocks: RichContentPreviewBlock[]
+  omitted?: RichContentPreviewOmitted[]
+  layout?: string
+  imageCount?: number
+  warnings?: string[]
+  documentDigest?: string
+}
+
+export interface RichContentMeta {
+  version?: number | string
+  blockCount?: number
+  imageCount?: number
+  layout?: string
+  model?: {
+    provider?: string
+    model?: string
+    protocol?: string
+    promptVersion?: string
+    actualImageCount?: number
+    degradeReason?: string
+    fallbackCalls?: number
+    [key: string]: unknown
+  }
+  degradeReason?: string
+}
+
 export interface CollectScoreGroup {
   key: 'media' | 'text' | 'other_attributes' | string
   name: string
@@ -78,7 +118,7 @@ export interface CollectScoreCard {
 
 export interface EnrichmentSuggestion {
   key: string
-  field: 'title' | 'description' | 'hashtags' | 'attribute' | string
+  field: 'title' | 'description' | 'hashtags' | 'attribute' | 'richContent' | string
   label: string
   before: unknown
   after: unknown
@@ -88,6 +128,8 @@ export interface EnrichmentSuggestion {
   evidence?: Array<{ source?: string; quote?: string }>
   safe: boolean
   attributeId?: number
+  preview?: RichContentPreview | null
+  richMeta?: RichContentMeta | null
 }
 
 export interface EnrichmentNote {
@@ -117,7 +159,7 @@ export interface EnrichmentJob {
   status: 'pending' | 'running' | 'completed' | string
   createdAt?: string
   finishedAt?: string | null
-  options?: { allowRewriteTitle?: boolean; allowRewriteDescription?: boolean; allowAi?: boolean }
+  options?: { allowRewriteTitle?: boolean; allowRewriteDescription?: boolean; allowRichContent?: boolean; allowAi?: boolean }
   items: EnrichmentJobItem[]
   summary: { total: number; pending: number; running: number; success: number; failed: number; skipped: number }
   persistence?: string
@@ -171,8 +213,67 @@ export function enrichmentSourceLabel(source: string): string {
   } as Record<string, string>)[source] || source
 }
 
-export function displaySuggestionValue(value: unknown): string {
+export function richLayoutLabel(layout: string | null | undefined): string {
+  return ({
+    chess: '棋盘图文（chess）',
+    roll: '滚动图文（roll）',
+    text: '纯文本（text）',
+  } as Record<string, string>)[String(layout || '').toLowerCase()] || String(layout || 'text')
+}
+
+/**
+ * 把 Ozon V03 富内容文档压缩成人类可读摘要，避免在审核卡片里展示裸 JSON。
+ * 识别不了时返回空串，由调用方回退。
+ */
+export function summarizeRichContentValue(value: unknown): string {
+  let doc: unknown = value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed.startsWith('{')) return ''
+    try {
+      doc = JSON.parse(trimmed)
+    } catch {
+      return ''
+    }
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return ''
+  const row = doc as Record<string, unknown>
+  if (row.version === undefined || !Array.isArray(row.content)) return ''
+  let blocks = 0
+  let images = 0
+  for (const widget of row.content) {
+    if (!widget || typeof widget !== 'object') continue
+    const item = widget as Record<string, unknown>
+    const name = String(item.widgetName || item.widget || '')
+    if (name === 'raShowcase') {
+      const list = Array.isArray(item.blocks) ? item.blocks : []
+      blocks += list.length
+      const type = String(item.type || '').toLowerCase()
+      if (type === 'chess') {
+        images += list.length
+      } else {
+        images += list.filter(block => {
+          const img = block && typeof block === 'object' ? (block as Record<string, unknown>).img : null
+          return Boolean(img && typeof img === 'object' && (img as Record<string, unknown>).src)
+        }).length
+      }
+    } else if (name === 'raTextBlock') {
+      blocks += 1
+    } else if (name === 'raImageList') {
+      const list = Array.isArray(item.images) ? item.images : []
+      blocks += list.length
+      images += list.length
+    }
+  }
+  if (!blocks) blocks = row.content.length
+  if (images > 0) return `V03 富内容：${blocks} 块 / ${images} 张原图`
+  return `V03 富内容：${blocks} 块纯文本`
+}
+
+export function displaySuggestionValue(value: unknown, field?: string): string {
   if (value === null || value === undefined || value === '') return '（空）'
+  const richSummary = summarizeRichContentValue(value)
+  if (richSummary && (field === 'richContent' || field === undefined)) return richSummary
   if (Array.isArray(value)) {
     const parts = value.map((item) => {
       if (typeof item === 'string' || typeof item === 'number') return String(item)
@@ -186,7 +287,9 @@ export function displaySuggestionValue(value: unknown): string {
   }
   if (typeof value === 'object') {
     const row = value as Record<string, unknown>
-    return String(row.value ?? row.dictionary_value_id ?? JSON.stringify(value))
+    if (row.value !== undefined) return String(row.value)
+    if (row.dictionary_value_id !== undefined) return String(row.dictionary_value_id)
+    return richSummary || JSON.stringify(value)
   }
   return String(value)
 }
