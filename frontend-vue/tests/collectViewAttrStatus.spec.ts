@@ -147,11 +147,12 @@ describe('CollectView 属性状态列与筛选', () => {
     await flushPromises()
 
     const headers = wrapper.findAll('thead th').map(th => th.text())
-    expect(headers).toContain('属性状态')
+    expect(headers).toContain('属性评分')
     expect(headers).not.toContain('分组')
     expect(headers).toHaveLength(11)
     const statusHeader = wrapper.findAll('thead th')[2]
-    expect(statusHeader.text()).toBe('属性状态')
+    expect(statusHeader.text()).toBe('属性评分')
+    expect(statusHeader.attributes('title')).toContain('属性评分')
     expect(statusHeader.attributes('title')).toContain('已补全')
     expect(statusHeader.attributes('title')).toContain('待补充')
     expect(statusHeader.attributes('title')).toContain('需处理')
@@ -196,7 +197,8 @@ describe('CollectView 属性状态列与筛选', () => {
     const actionCell = rows[0].find('td.actions-col')
     expect(actionCell.exists()).toBe(true)
     expect(actionCell.find('.actions').exists()).toBe(true)
-    expect(actionCell.text()).toContain('AI优化')
+    expect(actionCell.text()).toContain('AI丰富信息')
+    expect(actionCell.text()).not.toContain('AI优化')
     expect(actionCell.text()).toContain('发布')
   })
 

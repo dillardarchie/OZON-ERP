@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ...core.database import get_session
-from . import service
+from . import content_score, enrichment_jobs, enrichment_service, service
 
 router = APIRouter(tags=["catalog"])
 
@@ -48,6 +48,34 @@ class RuleCreate(BaseModel):
     isAutoFavorite: bool = False
     isOpen: bool = False
     conditions: list[Any] | dict[str, Any] = Field(default_factory=list)
+
+
+class ContentScoresRequest(BaseModel):
+    productIds: list[str] = Field(default_factory=list)
+
+
+class EnrichmentJobCreate(BaseModel):
+    productIds: list[str] = Field(default_factory=list)
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class EnrichmentRetryRequest(BaseModel):
+    includeSkipped: bool = False
+
+
+class EnrichmentSelection(BaseModel):
+    key: str
+    value: Any = None
+
+
+class EnrichmentApplyItem(BaseModel):
+    productId: str
+    baseHash: str = ""
+    selections: list[EnrichmentSelection] = Field(default_factory=list)
+
+
+class EnrichmentApplyRequest(BaseModel):
+    items: list[EnrichmentApplyItem] = Field(default_factory=list)
 
 
 @router.get("/api/products", summary="商品池列表")
@@ -268,3 +296,62 @@ def toggle_rule(rule_id: int, body: dict[str, Any] | None = None, session: Sessi
     if not rule:
         raise HTTPException(status_code=404, detail="选品规则不存在")
     return rule
+
+
+# ===== 采集箱内容评分预估（只读） =====
+
+
+@router.post("/api/catalog/content-scores", summary="批量预估采集箱商品内容评分（只读）")
+def content_scores(body: ContentScoresRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+    ids = [str(pid).strip() for pid in body.productIds if str(pid or "").strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="productIds 不能为空")
+    if len(ids) > content_score.MAX_PREVIEW_ITEMS:
+        raise HTTPException(status_code=400, detail=f"单次最多查询 {content_score.MAX_PREVIEW_ITEMS} 个商品")
+    return content_score.preview_products(session, ids)
+
+
+@router.get("/api/catalog/content-scores/{product_id}", summary="单个采集箱商品内容评分预估（只读）")
+def content_score_one(product_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    result = content_score.preview_products(session, [product_id])
+    if not result["items"]:
+        raise HTTPException(status_code=404, detail="商品不存在")
+    return result["items"][0]
+
+
+# ===== 采集箱 AI 丰富信息（生成草稿 + 审核应用） =====
+
+
+@router.post("/api/catalog/enrichment/jobs", summary="创建 AI 丰富信息后台任务")
+def create_enrichment_job(body: EnrichmentJobCreate) -> dict[str, Any]:
+    try:
+        job = enrichment_jobs.create_job(body.productIds, body.options)
+    except enrichment_service.EnrichmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    enrichment_jobs.spawn_job_thread(job["id"])
+    return {"jobId": job["id"], "job": job}
+
+
+@router.get("/api/catalog/enrichment/jobs/{job_id}", summary="查询 AI 丰富信息任务进度与建议")
+def get_enrichment_job(job_id: str) -> dict[str, Any]:
+    job = enrichment_jobs.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在或服务重启后已丢失，请重新发起")
+    return job
+
+
+@router.post("/api/catalog/enrichment/jobs/{job_id}/retry", summary="重试 AI 丰富信息任务失败项")
+def retry_enrichment_job(job_id: str, body: EnrichmentRetryRequest | None = None) -> dict[str, Any]:
+    try:
+        job = enrichment_jobs.retry_job(job_id, include_skipped=bool(body.includeSkipped) if body else False)
+    except enrichment_service.EnrichmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"jobId": job_id, "job": job}
+
+
+@router.post("/api/catalog/enrichment/apply", summary="审核应用 AI 丰富信息建议到采集箱商品")
+def apply_enrichment(body: EnrichmentApplyRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+    if not body.items:
+        raise HTTPException(status_code=400, detail="items 不能为空")
+    items = [item.model_dump() for item in body.items]
+    return enrichment_service.apply_batch(session, items)

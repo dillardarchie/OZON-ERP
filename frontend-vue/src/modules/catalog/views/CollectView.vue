@@ -15,6 +15,10 @@ import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
 import { installLegacyApi } from '@/legacy/collect/adapter'
 import { loadLegacyCollect } from '@/legacy/collect/loader'
+import ScoreRing from '../components/ScoreRing.vue'
+import ContentScoreDialog from '../components/ContentScoreDialog.vue'
+import EnrichmentDialog from '../components/EnrichmentDialog.vue'
+import { formatCollectScore, type CollectScoreCard } from '../utils/contentScore'
 
 interface Product {
   id: string; title: string; sku: string; status: string; group: string
@@ -55,6 +59,13 @@ const activeStatus = ref('')
 const activeAttributeStatus = ref(String(route.query.attributeStatus || ''))
 const keyword = ref(String(route.query.keyword || ''))
 const legacyReady = ref(false)
+const scoreCards = ref<Record<string, CollectScoreCard>>({})
+const activeScoreProduct = ref<Product | null>(null)
+const enrichmentVisible = ref(false)
+const enrichmentProductIds = ref<string[]>([])
+const activeScoreCard = computed(() => (
+  activeScoreProduct.value ? scoreCards.value[activeScoreProduct.value.id] || null : null
+))
 
 const allSelected = computed(() => rows.value.length > 0 && rows.value.every(r => selected.value.has(r.id)))
 const tabCounts = computed<Record<string, number>>(() => ({ ...stats.value, '': total.value }))
@@ -120,6 +131,29 @@ async function load() {
     } catch {}
     const stat = await http.get<{ stats: Record<string, number>; total: number }>('/api/products/stats')
     stats.value = stat.data.stats || {}
+    const ids = rows.value.map(row => row.id)
+    if (ids.length) {
+      try {
+        const scoreResponse = await http.post<{ items: CollectScoreCard[]; missingIds: string[]; previewVersion: string }>(
+          '/api/catalog/content-scores',
+          { productIds: ids },
+        )
+        const items = scoreResponse?.data?.items
+        if (Array.isArray(items)) {
+          const nextCards: Record<string, CollectScoreCard> = {}
+          for (const card of items) {
+            if (card && card.productId) nextCards[card.productId] = card
+          }
+          scoreCards.value = nextCards
+        } else {
+          scoreCards.value = {}
+        }
+      } catch {
+        scoreCards.value = {}
+      }
+    } else {
+      scoreCards.value = {}
+    }
   } catch (e) { error.value = (e as Error).message; rows.value = [] }
   finally { loading.value = false }
 }
@@ -186,7 +220,23 @@ function batchPublish() {
   if (!selected.value.size) { toast('请先选择商品', 'info'); return }
   void callLegacy('batchPublish')
 }
-function aiOptimize(item: Product) { void callLegacy('aiOptimize', item.id) }
+function openScore(row: Product) {
+  if (!scoreCards.value[row.id]) return
+  activeScoreProduct.value = row
+}
+function closeScore() { activeScoreProduct.value = null }
+function openEnrichment(ids: string[]) {
+  const unique = [...new Set(ids.filter(Boolean))]
+  if (!unique.length) { toast('请先选择商品', 'info'); return }
+  enrichmentProductIds.value = unique
+  enrichmentVisible.value = true
+}
+function openRowEnrichment(item: Product) { openEnrichment([item.id]) }
+function openBatchEnrichment() { openEnrichment([...selected.value]) }
+function closeEnrichment() { enrichmentVisible.value = false }
+async function handleEnrichmentApplied() {
+  await load()
+}
 function search1688(item: Product) {
   if (item.sourceLink) {
     window.open(item.sourceLink, '_blank')
@@ -275,7 +325,7 @@ onBeforeUnmount(() => {
           <tr>
             <th class="col-center"><input type="checkbox" :checked="allSelected" aria-label="全选" @change="toggleAll" /></th>
             <th>产品信息</th>
-            <th class="col-center" title="属性状态：已补全=必填齐全且标准属性已补齐；待补充=必填齐全但有标准属性或来源特征未补齐；需处理=类目、标题、图片、详情或必填属性存在阻断项">属性状态</th>
+            <th class="col-center" title="属性评分：未上架预估分数（<40 红、40–79.9 橙、≥80 绿），点击评分环查看三模块拆分、缺口与阻断项。下方徽章为属性状态：已补全=必填齐全且标准属性已补齐；待补充=必填齐全但有标准属性或来源特征未补齐；需处理=类目、标题、图片、详情或必填属性存在阻断项">属性评分</th>
             <th>类目</th>
             <th class="col-right">售价</th>
             <th class="col-center">发布店铺</th>
@@ -310,14 +360,28 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </td>
-            <td class="col-center">
-              <span
-                v-if="row.attributeStatus"
-                class="attr-badge"
-                :class="`attr-${row.attributeStatus}`"
-                :title="attrStatusTitle(row)"
-              >{{ attrStatusLabel(row) }}</span>
-              <span v-else class="dim" title="暂无属性状态">-</span>
+            <td class="col-center attr-score-cell">
+              <div class="score-cell">
+                <ScoreRing
+                  v-if="scoreCards[row.id]"
+                  :score="scoreCards[row.id].score"
+                  clickable
+                  :label="`属性评分预估 ${formatCollectScore(scoreCards[row.id].score)} 分`"
+                  :title="`未上架预估 ${formatCollectScore(scoreCards[row.id].score)} 分，点击查看评分详情与缺口`"
+                  @click="openScore(row)"
+                />
+                <span
+                  v-if="row.attributeStatus"
+                  class="attr-badge attr-badge-mini"
+                  :class="`attr-${row.attributeStatus}`"
+                  :title="attrStatusTitle(row)"
+                >{{ attrStatusLabel(row) }}</span>
+                <span
+                  v-if="!scoreCards[row.id] && !row.attributeStatus"
+                  class="dim"
+                  title="暂无属性评分与属性状态"
+                >-</span>
+              </div>
             </td>
             <td><span class="cat" :title="row.categoryPath || row.category">{{ (row.categoryPath || row.category || '').split('/').pop() || '未分类' }}</span></td>
             <td class="col-right numeric">¥{{ money(row.price) }}</td>
@@ -345,7 +409,7 @@ onBeforeUnmount(() => {
             <td class="actions-col">
               <div class="actions">
                 <span v-if="row.publishStatus && row.publishStatus !== 'pending'" class="pub-badge" :class="`pub-${row.publishStatus}`">{{ ({processing:'发布中',published:'已发布',published_with_errors:'有警告',failed:'失败',skipped:'已跳过'} as Record<string,string>)[row.publishStatus] || row.publishStatus }}</span>
-                <button class="link" @click="aiOptimize(row)">AI优化</button>
+                <button class="link" @click="openRowEnrichment(row)">AI丰富信息</button>
                 <button class="link" @click="editProduct(row)">编辑</button>
                 <button class="link" @click="publishOne(row)">发布</button>
                 <button class="link danger" @click="deleteOne(row)">删除</button>
@@ -361,11 +425,25 @@ onBeforeUnmount(() => {
     <footer class="footer">
       <div class="footer-left">
         <span>已选 <strong>{{ selected.size }}</strong> 条</span>
+        <button class="btn sm" :disabled="busy || !selected.size" @click="openBatchEnrichment">AI 丰富信息</button>
         <button class="btn sm" :disabled="busy || !selected.size" @click="batchPublish">批量发布</button>
         <button class="btn sm danger" :disabled="busy || !selected.size" @click="batchDelete"><Trash2 :size="12" /> 批量删除</button>
       </div>
       <span class="footer-right">共 <strong>{{ total }}</strong> 条数据</span>
     </footer>
+
+    <ContentScoreDialog
+      :visible="Boolean(activeScoreProduct)"
+      :product="activeScoreProduct"
+      :card="activeScoreCard"
+      @close="closeScore"
+    />
+    <EnrichmentDialog
+      :visible="enrichmentVisible"
+      :product-ids="enrichmentProductIds"
+      @close="closeEnrichment"
+      @applied="handleEnrichmentApplied"
+    />
   </section>
 </template>
 
@@ -437,6 +515,8 @@ th.actions-col,td.actions-col{text-align:center;overflow:visible;min-width:260px
 .attr-complete{background:#f0f9eb;color:#4caf50}
 .attr-supplement{background:#fdf6ec;color:#e6a23c}
 .attr-action{background:#fef0f0;color:#e64545}
+.score-cell{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;line-height:1.2;min-height:44px}
+.attr-badge-mini{font-size:10.5px;padding:1px 6px;line-height:1.4;max-width:82px;overflow:hidden;text-overflow:ellipsis}
 .empty{text-align:center;padding:55px 20px;color:#909399}
 .footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0 0;flex-shrink:0}
 .footer-left{display:flex;align-items:center;gap:10px}
