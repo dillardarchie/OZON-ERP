@@ -1,6 +1,15 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
+
+# 反爬/验证页标记：URL 只看 path（Camoufox 过盾后正常 PDP 仍可能保留
+# ?__rr=1&abt_att=1 查询串，不能据 URL 中的 __rr 判为挑战页）。
+_CHALLENGE_PATH_MARKERS = ("/antibot", "/challenge", "/captcha")
+_CHALLENGE_TITLE_MARKERS = (
+    "antibot", "challenge", "captcha", "доступ ограничен", "access restricted",
+    "verify you are human",
+)
 
 _PAGE_PARSE_SCRIPT = r"""
 (function(j1, j2) {
@@ -274,21 +283,30 @@ _PAGE_PARSE_SCRIPT = r"""
 })
 """
 
+def _is_challenge_url(url: str) -> bool:
+    """最终 URL 的 path 是否为验证/挑战地址（忽略查询串，避免 __rr 误判）。"""
+    try:
+        path_l = (urlsplit(str(url or "")).path or "").lower()
+    except ValueError:
+        path_l = ""
+    return any(marker in path_l for marker in _CHALLENGE_PATH_MARKERS)
+
+
 def _detect_antibot_challenge(url: str, title: str, widget_count: int, body_text_length: int) -> str | None:
     """识别 Ozon 反爬挑战/未注水页面。
 
     返回可读拦截原因；正常页面返回 None。判定条件：
-      - 最终 URL 含 ``__rr`` 或 ``challenge``（Ozon 反爬跳转参数/验证页）；
-      - 页面 title 含 ``Antibot`` / ``challenge``；
+      - 最终 URL 的 path 为验证地址（``/antibot``、``/challenge``、``/captcha``）；
+        正常商品页保留 ``?__rr=1&abt_att=1`` 查询串不算挑战；
+      - 页面 title 含 ``Antibot`` / ``challenge`` / ``captcha`` 等验证标记；
       - 等待结束后 ``state-*`` 商品数据节点数为 0 且页面正文为空。
     """
-    url_text = str(url or "").lower()
-    title_text = str(title or "").lower()
-    if "__rr" in url_text or "challenge" in url_text:
+    if _is_challenge_url(url):
         return "Ozon 反爬挑战页拦截（页面重定向至验证地址）"
-    if "antibot" in title_text or "challenge" in title_text:
-        title_display = str(title or "").strip() or "unknown"
-        return f"Ozon 反爬挑战页拦截（页面标题: {title_display}）"
+    title_text = str(title or "").strip()
+    title_l = title_text.lower()
+    if any(marker in title_l for marker in _CHALLENGE_TITLE_MARKERS):
+        return f"Ozon 反爬挑战页拦截（页面标题: {title_text or 'unknown'}）"
     if int(widget_count or 0) <= 0 and int(body_text_length or 0) <= 0:
         return "Ozon 反爬挑战页拦截（页面无商品数据节点且内容为空）"
     return None
