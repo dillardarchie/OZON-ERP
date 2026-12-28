@@ -158,11 +158,28 @@ class _UrlFlakyPage(_FlakyPage):
         ("https://www.ozon.ru/product/338745587/?__rr=1", "Antibot Challenge Page", 0, 0, True),
         ("https://www.ozon.ru/product/338745587/", "Antibot Challenge Page", 12, 300, True),
         ("https://www.ozon.ru/antibot/challenge", "", 10, 200, True),
+        ("https://www.ozon.ru/challenge/captcha?__rr=1", "", 10, 200, True),
         ("https://www.ozon.ru/product/338745587/", "Antibot Challenge Page", 0, 0, True),
+        ("https://www.ozon.ru/product/338745587/", "Доступ ограничен", 12, 300, True),
         ("https://www.ozon.ru/product/338745587/", "Шарики Ньютона", 0, 0, True),
         ("https://www.ozon.ru/product/338745587/", "Шарики Ньютона", 0, 40, False),
         ("https://www.ozon.ru/product/338745587/", "Шарики Ньютона", 12, 0, False),
         ("https://www.ozon.ru/product/338745587/", "Шарики Ньютона", 12, 300, False),
+        # 正常 PDP 保留 ?__rr=1&abt_att=1 查询串不是挑战页（与 v1.6.2 巡查同类回归）。
+        (
+            "https://www.ozon.ru/product/6304457672/?__rr=1&abt_att=1",
+            "Силиконовая форма для льда купить на OZON",
+            23,
+            1166,
+            False,
+        ),
+        (
+            "https://www.ozon.ru/product/6304457672/?__rr=1&abt_att=1&sh=DWodyVb5fA",
+            "Силиконовая форма для льда купить на OZON",
+            0,
+            120,
+            False,
+        ),
     ],
 )
 def test_detect_antibot_challenge(url, title, widget_count, body_text_length, blocked):
@@ -223,6 +240,42 @@ def test_fetch_product_full_detail_propagates_blocked(monkeypatch, caplog):
 
     assert item["status"] == "blocked"
     assert "反爬挑战页拦截" in item["error"]
+
+
+def test_batch_fetch_success_when_pdp_url_keeps_rr_query(monkeypatch, caplog):
+    """Camoufox 过盾后正常 PDP 仍保留 ?__rr=1&abt_att=1，补全不得误判为 blocked。"""
+    page = _FakePage(
+        url="https://www.ozon.ru/product/6304457672/?__rr=1&abt_att=1&sh=DWodyVb5fA",
+        title="Силиконовая универсальная форма для льда купить на OZON",
+        widget_count=23,
+        body_text_length=1166,
+        parsed={
+            "images": ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"],
+            "videos": ["https://cdn.example/v1.mp4"],
+            "description": "Описание товара",
+            "tags": ["форма", "лёд"],
+            "characteristics": [{"title": "Материал", "value": "Силикон"}],
+            "hasDetailContent": True,
+        },
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    with caplog.at_level(logging.INFO, logger="erp.ozon_enricher"):
+        results = ozon_enricher.batch_fetch_product_details(["6304457672"], timeout_sec=5)
+
+    item = results["6304457672"]
+    assert item["status"] == "success"
+    assert "error" not in item
+    assert item["images"] == ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"]
+    assert item["description"] == "Описание товара"
+    assert any("(async () =>" in script for script in page.evaluate_calls)
+    assert any(
+        rec.levelno == logging.INFO
+        and "6304457672" in rec.getMessage()
+        and "全量补全成功" in rec.getMessage()
+        for rec in caplog.records
+    )
+    assert not any("status=blocked" in rec.getMessage() for rec in caplog.records)
 
 
 def test_batch_fetch_partial_logs_warning_not_success(monkeypatch, caplog):
@@ -573,7 +626,7 @@ def test_fetch_product_full_detail_returns_readable_error_on_navigation_failure(
 def test_final_state_read_failure_with_challenge_url_returns_blocked(monkeypatch, caplog):
     page = _FlakyPage(
         title_plan=["error"] * 40,
-        url="https://www.ozon.ru/product/5035374931/?__rr=1",
+        url="https://www.ozon.ru/antibot/challenge?__rr=1",
         title="Antibot Challenge Page",
         widget_count=12,
         body_text_length=500,
@@ -593,3 +646,26 @@ def test_final_state_read_failure_with_challenge_url_returns_blocked(monkeypatch
         and "5035374931" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+def test_final_state_read_failure_with_normal_pdp_rr_url_is_failed_not_blocked(monkeypatch, caplog):
+    """最终状态读取持续失败时，正常 PDP 的 ?__rr=1&abt_att=1 不能兜底判成 blocked。"""
+    page = _FlakyPage(
+        title_plan=["error"] * 40,
+        url="https://www.ozon.ru/product/5035374931/?__rr=1&abt_att=1",
+        title="Шарики Ньютона",
+        widget_count=12,
+        body_text_length=500,
+        parsed=_SUCCESS_PARSED,
+    )
+    _install_fake_camoufox(monkeypatch, page)
+
+    with caplog.at_level(logging.WARNING, logger="erp.ozon_enricher"):
+        results = ozon_enricher.batch_fetch_product_details(["5035374931"], timeout_sec=5)
+
+    item = results["5035374931"]
+    assert item["status"] == "failed"
+    assert item["error"] == "Ozon 商品页跳转/导航异常，页面内容读取失败，请稍后重试"
+    assert "反爬挑战页拦截" not in item["error"]
+    assert page.parse_calls == 0
+    assert not any("status=blocked" in rec.getMessage() for rec in caplog.records)

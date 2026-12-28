@@ -17,7 +17,11 @@ from urllib.parse import urljoin, urlsplit
 from ...core.config import env_int
 from ...shared import ozon_enricher
 from ...shared.concurrency import adaptive_backoff, retry_after_seconds
-from ...shared.ozon_page_parser import _detect_antibot_challenge
+from ...shared.ozon_page_parser import (
+    _CHALLENGE_PATH_MARKERS,
+    _CHALLENGE_TITLE_MARKERS,
+    _detect_antibot_challenge,
+)
 from .models import amount
 
 logger = logging.getLogger("erp.patrol.browser_worker")
@@ -196,13 +200,6 @@ _PAGE_PROBE_SCRIPT = r"""(() => {
     productMarkers, challengeMarkers, soldOut, productIdQuery
   });
 })()"""
-
-_CHALLENGE_TITLE_MARKERS = (
-    "antibot", "challenge", "captcha", "доступ ограничен", "access restricted",
-    "verify you are human",
-)
-_CHALLENGE_PATH_MARKERS = ("/antibot", "/challenge", "/captcha")
-
 
 def _env_float(name: str, default: float) -> float:
     try:

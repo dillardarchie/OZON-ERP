@@ -29,7 +29,13 @@ from typing import Any
 
 logger = logging.getLogger("erp.ozon_enricher")
 
-from .ozon_page_parser import _PAGE_PARSE_SCRIPT, _detect_antibot_challenge, parse_product_page_payload
+from .ozon_page_parser import (
+    _CHALLENGE_TITLE_MARKERS,
+    _PAGE_PARSE_SCRIPT,
+    _detect_antibot_challenge,
+    _is_challenge_url,
+    parse_product_page_payload,
+)
 
 _CAMOUFOX_PREFS = {
     "dom.timeout.enable_budget_timer_throttling": False,
@@ -149,7 +155,9 @@ def _wait_for_challenge_to_clear(page: Any, sku: str) -> None:
                 )
                 continue
             raise
-        if "challenge" not in current_url and "Antibot" not in current_title:
+        if not _is_challenge_url(current_url) and not any(
+            marker in current_title.lower() for marker in _CHALLENGE_TITLE_MARKERS
+        ):
             break
 
 
@@ -323,7 +331,7 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                                 fallback_url = str(getattr(page, "url", "") or "")
                             except Exception:  # noqa: BLE001 - 读取失败时仅用于兜底判定
                                 fallback_url = ""
-                            if "__rr" in fallback_url.lower() or "challenge" in fallback_url.lower():
+                            if _is_challenge_url(fallback_url):
                                 blocked_reason = "Ozon 反爬挑战页拦截（页面重定向至验证地址）"
                                 results[sku] = _empty_enrichment(sku, "blocked", blocked_reason)
                                 logger.warning(
@@ -352,15 +360,20 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
 
                         js_runner = """
                         (async () => {
+                            const collectDomWs = () => {
+                                const ws = {};
+                                document.querySelectorAll('[id^="state-"]').forEach(el => {
+                                    const id = el.id.replace(/^state-/, '').replace(/-default-\\d+$/, '');
+                                    const raw = el.getAttribute('data-state') || el.innerText;
+                                    if (raw) {
+                                        try { ws[id] = JSON.parse(raw); } catch(e) { ws[id] = raw; }
+                                    }
+                                });
+                                return ws;
+                            };
+
                             // 1. Layout 1 from DOM
-                            const domWs = {};
-                            document.querySelectorAll('[id^="state-"]').forEach(el => {
-                                const id = el.id.replace(/^state-/, '').replace(/-default-\\d+$/, '');
-                                const raw = el.getAttribute('data-state') || el.innerText;
-                                if (raw) {
-                                    try { domWs[id] = JSON.parse(raw); } catch(e) { domWs[id] = raw; }
-                                }
-                            });
+                            const domWs = collectDomWs();
 
                             // 2. Layout 2 via fetch using current URL search parameters
                             let pdp2Ws = {};
@@ -377,6 +390,9 @@ def batch_fetch_product_details(skus: list[str], timeout_sec: int = 60) -> dict[
                                     pdp2Ws = data.widgetStates || {};
                                 }
                             } catch(e) {}
+
+                            // 3. 页面注水可能在 layout2 请求期间继续挂载 state-*（如 webGallery），解析前再采集一次补齐
+                            Object.assign(domWs, collectDomWs());
 
                             const parser = __PARSER__;
                             const parsed = parser({ widgetStates: domWs }, { widgetStates: pdp2Ws }) || {};
