@@ -1018,3 +1018,59 @@ def test_clock_helper_normalizes_database_timestamp():
 
     fallback = publish_service._clock(_FailingSession())
     assert isinstance(fallback, datetime)
+
+
+def test_refresh_task_preserves_raw_ozon_errors_and_translates_for_display(api_client, db_session, monkeypatch):
+    from erp.modules.publish.models import PublishRecord, PublishTask
+
+    store = _store(api_client)
+    task, record = _task_with_record(
+        db_session, store["id"], task_id="task-raw-ozon-errors", status="processing"
+    )
+    raw_error = {
+        "code": "ERROR_ATTRIBUTE_IS_NOT_COLLECTION",
+        "attribute_id": 85,
+        "attribute_name": "Бренд",
+        "description": "В поле можно выбрать только одно значение. Удалите лишние значения",
+        "level": "error",
+        "state": "error",
+        "message": "single value attribute",
+    }
+    monkeypatch.setattr(
+        ozon_client,
+        "get_import_info",
+        lambda *a, **k: {"result": {"items": [{
+            "status": "failed",
+            "offer_id": "offer-raw",
+            "errors": [raw_error],
+        }]}},
+    )
+
+    result = publish_service.refresh_task(db_session, task.id)
+    assert result["status"] == "failed"
+    expected = "单值属性超限：属性 Бренд（ID 85）仅允许填写 1 个值，不能填写多个"
+    assert result["error"] == expected
+    assert result["errors"] == [expected]
+    assert result["error"] != ""
+
+    db_session.expire_all()
+    stored_task = db_session.get(PublishTask, task.id)
+    stored_record = db_session.get(PublishRecord, record.id)
+    assert stored_task.error == expected
+    # 原始错误对象保留在已有 JSON 字段中（task.errors / progress.ozonErrors / record.errors）
+    assert isinstance(stored_task.errors, list)
+    raw_stored = stored_task.errors[0]
+    assert raw_stored["code"] == "ERROR_ATTRIBUTE_IS_NOT_COLLECTION"
+    assert raw_stored["attribute_id"] == 85
+    assert raw_stored["attribute_name"] == "Бренд"
+    assert raw_stored["description"] == raw_error["description"]
+    assert raw_stored["level"] == "error"
+    assert raw_stored["message"] == "single value attribute"
+    assert stored_task.progress["ozonErrors"][0]["code"] == "ERROR_ATTRIBUTE_IS_NOT_COLLECTION"
+    assert stored_task.progress["ozonErrors"][0]["attribute_id"] == 85
+    assert stored_record.errors == stored_task.errors
+
+    # 前端展示接口仍返回翻译后的 string[]
+    displayed = publish_service.record_dict(stored_record, stored_task)
+    assert displayed["errors"] == [expected]
+    assert all(isinstance(item, str) for item in displayed["errors"])

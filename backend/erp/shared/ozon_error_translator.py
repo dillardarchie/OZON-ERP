@@ -16,10 +16,13 @@ _ERROR_TRANSLATION_RULES: list[tuple[re.Pattern, str]] = [
      "标签字符无效：仅允许字母、数字、下划线和 #，标签之间用空格隔开"),
     (re.compile(r"Превышено максимальное количество х[еэ]штегов.*", re.I),
      "标签数量超限：单商品最多允许 30 个主题标签"),
+    (re.compile(r"Х[еэ]штег:\s*уберите рекламные выражения.*|BR_hashtag_marketing", re.I),
+     "标签营销违规（BR_hashtag_marketing）：主题标签包含广告/营销表达或营销活动名称，"
+     "请删除促销、节日等营销词后再发布"),
 
     # 2. 视频与媒体文件相关
-    (re.compile(r"В поле можно выбрать только одно значение.*|ERROR_ATTRIBUTE_IS_NOT_COLLECTION", re.I),
-     "单值属性超限：该字段（如产品描述视频）在 Ozon 仅允许填写 1 个值，不能填写多个"),
+    # 单值属性错误需要结合 Ozon 返回的 attribute_name / attribute_id 动态生成，见下方
+    # _SINGLE_VALUE_ERROR_RE，不再使用写死的示例（如“产品描述视频”）。
     (re.compile(r"Количество медиафайлов превышает допустимое.*|MEDIA_LIMIT_EXCEEDED", re.I),
      "媒体文件超限：单商品图片加视频总数不得超过 30 个"),
     (re.compile(r"Не удалось загрузить видео.*|VIDEO_DOWNLOAD_ERROR", re.I),
@@ -89,28 +92,79 @@ _ERROR_TRANSLATION_RULES: list[tuple[re.Pattern, str]] = [
 ]
 
 
-def translate_ozon_error(error_text: str | None) -> str:
-    """将单条或组合错误文本翻译为规范中文。"""
-    if not error_text:
+# 单值属性超限：俄文 description 或英文 code 均命中，文案由 attribute_name/id 动态拼装。
+_SINGLE_VALUE_ERROR_RE = re.compile(
+    r"В поле можно выбрать только одно значение.*|ERROR_ATTRIBUTE_IS_NOT_COLLECTION",
+    re.I,
+)
+
+
+def _translate_single_value_error(attribute_name: Any = None, attribute_id: Any = None) -> str:
+    name = str(attribute_name or "").strip()
+    attr_id = "" if attribute_id in (None, "") else str(attribute_id).strip()
+    if name and attr_id:
+        label = f"{name}（ID {attr_id}）"
+    elif name:
+        label = name
+    elif attr_id:
+        label = f"ID {attr_id}"
+    else:
+        label = ""
+    if label:
+        # 带括号属性名（如“Бренд（ID 85）”）后直接接“仅允许”，避免中文括号后多空格
+        separator = "" if label.endswith("）") else " "
+        return f"单值属性超限：属性 {label}{separator}仅允许填写 1 个值，不能填写多个"
+    return "单值属性超限：该属性仅允许填写 1 个值，不能填写多个"
+
+
+def translate_ozon_error(
+    error_text: str | None,
+    *,
+    attribute_name: Any = None,
+    attribute_id: Any = None,
+    error_code: Any = None,
+) -> str:
+    """将单条或组合错误文本翻译为规范中文。
+
+    ``attribute_name`` / ``attribute_id`` / ``error_code`` 来自 Ozon 原始错误对象，
+    仅用于展示文案的上下文拼装（例如单值属性超限指明具体属性）。
+    """
+    if not error_text and not error_code:
         return ""
-    raw = str(error_text).strip()
-    if not raw:
+    raw = str(error_text or "").strip()
+    code_text = str(error_code or "").strip()
+    if not raw and not code_text:
         return ""
 
     # 支持多条错误以分号分隔的场景
     parts = [p.strip() for p in raw.split(";") if p.strip()]
+    if not parts and code_text:
+        parts = [code_text]
     translated_parts: list[str] = []
 
     for part in parts:
         matched = False
-        for pattern, replacement in _ERROR_TRANSLATION_RULES:
-            if pattern.search(part):
-                if "\\" in replacement:
-                    translated_parts.append(pattern.sub(replacement, part))
-                else:
-                    translated_parts.append(replacement)
-                matched = True
-                break
+        if _SINGLE_VALUE_ERROR_RE.search(part) or (
+            code_text and _SINGLE_VALUE_ERROR_RE.search(code_text)
+        ):
+            translated_parts.append(_translate_single_value_error(attribute_name, attribute_id))
+            matched = True
+        if not matched:
+            for pattern, replacement in _ERROR_TRANSLATION_RULES:
+                if pattern.search(part):
+                    if "\\" in replacement:
+                        translated_parts.append(pattern.sub(replacement, part))
+                    else:
+                        translated_parts.append(replacement)
+                    matched = True
+                    break
+                if code_text and pattern.search(code_text):
+                    if "\\" in replacement:
+                        translated_parts.append(replacement)
+                    else:
+                        translated_parts.append(replacement)
+                    matched = True
+                    break
         if not matched:
             translated_parts.append(part)
 
@@ -124,9 +178,22 @@ def translate_error_items(errors: list[Any] | None) -> list[str]:
     result: list[str] = []
     for item in errors:
         if isinstance(item, dict):
-            # Ozon 标准格式: {"code": "...", "message": "...", "description": "..."}
-            desc = item.get("description") or item.get("message") or item.get("code") or ""
-            translated = translate_ozon_error(str(desc))
+            # Ozon 标准格式: {"code": "...", "message": "...", "description": "...",
+            #                 "attribute_id": 85, "attribute_name": "Бренд"}
+            desc = item.get("description") or item.get("message") or item.get("text") or ""
+            code = item.get("code") or ""
+            attr_name = item.get("attribute_name") or item.get("attributeName") or ""
+            attr_id = item.get("attribute_id")
+            if attr_id in (None, ""):
+                attr_id = item.get("attributeId")
+            if not desc and not code:
+                continue
+            translated = translate_ozon_error(
+                str(desc),
+                attribute_name=attr_name,
+                attribute_id=attr_id,
+                error_code=code,
+            )
             if translated:
                 result.append(translated)
         elif isinstance(item, str):

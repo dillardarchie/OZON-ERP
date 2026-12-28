@@ -25,6 +25,52 @@ TAG_SOURCE_FIELDS = ("hashtags", "tags", "tagList", "labels")
 
 _TAG_SPLIT_RE = re.compile(r"[\s,，;；]+")
 
+# 显式广告/营销/节日促销词规则（确定性、可单测）。
+# 匹配前统一转小写；对整条词条与拆分后的 token 两层都生效。
+# 使用词根/边界而不是整句精确匹配，覆盖 подарок*、новогод*、скидка* 等变形。
+MARKETING_TAG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("подарок", re.compile(r"^подар")),
+    ("новый год", re.compile(r"^новогод|^новыйгод")),
+    ("скидка", re.compile(r"скид(?:к|оч)")),
+    ("распродажа", re.compile(r"распродаж")),
+    ("акция", re.compile(r"^акци")),
+    ("купить", re.compile(r"^куп(?:ить|и|лю|ит|им|ите|ят)$")),
+    ("хит", re.compile(r"^хит(?:ы|ов|ом|е)?$")),
+    ("лучший", re.compile(r"^лучш")),
+    ("дешево", re.compile(r"д[её]ш[её]в")),
+    ("бесплатно", re.compile(r"бесплатн")),
+    ("выгодно", re.compile(r"^выгод")),
+    ("sale", re.compile(r"^sale")),
+    ("discount", re.compile(r"^discount")),
+    ("best", re.compile(r"^best")),
+    ("cheap", re.compile(r"^cheap")),
+    ("promo", re.compile(r"^(?:promo|промо)")),
+    ("сейл", re.compile(r"^сейл")),
+)
+
+# "новый год" 可能被拆成两个相邻 token / 词条（例如旧 23171 解析结果 "#новый #год"）。
+# 单看 "новый" 或 "год" 不判违规，必须相邻成对才过滤，避免误伤普通类目词。
+_NEW_YEAR_FIRST = frozenset({
+    "новый", "новая", "новое", "новые", "нового", "новому", "новым",
+    "новом", "новую", "новой",
+})
+_NEW_YEAR_SECOND = frozenset({
+    "год", "года", "году", "годом", "годе", "годы", "годов", "годам",
+    "годами", "годах",
+})
+
+# 介词/连词等功能词：只在 format_ozon_hashtags 拆 token 后过滤，
+# 避免生成 #на / #для 这类没有检索意义且容易被判营销/无意义的 token。
+# 注意：这里刻意只放西里尔字母和少量英文功能词，避免误伤拉丁单字母测试标签 "a"/"b"。
+TAG_STOPWORDS = frozenset({
+    "на", "для", "с", "со", "в", "во", "и", "по", "от", "до", "под", "над",
+    "из", "к", "ко", "о", "об", "у", "за", "при", "про", "без", "или", "а",
+    "но", "не", "же", "ли", "бы",
+    "for", "and", "the", "with", "of", "in", "on", "to",
+})
+
+_TOKEN_RE = re.compile(r"[0-9a-zа-яё]+")
+
 
 def _attr_id(attr: Any) -> str:
     if not isinstance(attr, dict):
@@ -42,14 +88,88 @@ def is_tag_attribute(attr: Any) -> bool:
     return _attr_id(attr) == str(OZON_HASHTAG_ATTRIBUTE_ID)
 
 
+def _marketing_rule_for_token(token: str) -> str | None:
+    lower = token.lower()
+    for label, pattern in MARKETING_TAG_RULES:
+        if pattern.search(lower):
+            return label
+    return None
+
+
+def _collect_text_values(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        # 同时收集 value 与 values，避免 value 干净但 values 仍残留营销词的漏检。
+        texts: list[str] = []
+        for key in ("value", "name", "text"):
+            if value.get(key) not in (None, ""):
+                texts.extend(_collect_text_values(value.get(key)))
+        if isinstance(value.get("values"), (list, tuple)):
+            for entry in value.get("values") or []:
+                texts.extend(_collect_text_values(entry))
+        return texts
+    if isinstance(value, (list, tuple, set)):
+        texts = []
+        for entry in value:
+            texts.extend(_collect_text_values(entry))
+        return texts
+    return [str(value)]
+
+
+def find_marketing_terms(value: Any) -> list[str]:
+    """返回文本/标签中命中的广告营销词（保留原大小写、去重、按出现顺序）。
+
+    覆盖整条词条与拆分 token 两层，以及相邻的 "новый год" 组合。
+    """
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def add(term: str) -> None:
+        text = str(term or "").strip()
+        key = text.lower()
+        if text and key not in seen:
+            seen.add(key)
+            terms.append(text)
+
+    for text in _collect_text_values(value):
+        raw_tokens = re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", text)
+        lowered = [token.lower() for token in raw_tokens]
+        index = 0
+        while index < len(raw_tokens):
+            lower = lowered[index]
+            if (
+                lower in _NEW_YEAR_FIRST
+                and index + 1 < len(lowered)
+                and lowered[index + 1] in _NEW_YEAR_SECOND
+            ):
+                add(f"{raw_tokens[index]} {raw_tokens[index + 1]}")
+                index += 2
+                continue
+            if _marketing_rule_for_token(lower):
+                add(raw_tokens[index])
+            index += 1
+    return terms
+
+
+def is_marketing_tag(value: Any) -> bool:
+    """判断任意标签/文本是否包含广告营销词。"""
+    return bool(find_marketing_terms(value))
+
+
+def _entry_has_marketing(text: str) -> bool:
+    return bool(find_marketing_terms(text))
+
+
 def normalize_tags(raw: Any) -> list[str]:
     """把任意来源的标签规范化为原始词条列表（不带 ``#``）。
 
     - 接受 ``list/tuple/set/str/None``（以及带 ``value/name/text`` 的 dict）；
     - 去掉前导 ``#``、首尾空白、空值；词条内部连续空白折叠为单个空格；
+    - 在原始词条层与拆分 token 层过滤广告/营销/节日促销词（见 ``MARKETING_TAG_RULES``），
+      命中整条词条时整条丢弃；相邻拆开的 "новый" + "год" 也成对丢弃；
     - 保留原始词条形式（如 ``"Йо йо"``、``"Шар-трансформер"``）；
-    - 按出现顺序去重（大小写敏感，与 Ozon 去重规则一致）；
-    - 最多保留 30 个词条。
+    - 清洗完成后再按出现顺序去重（大小写敏感，与 Ozon 去重规则一致）并截断到 30 个。
     """
     if raw is None:
         return []
@@ -62,7 +182,7 @@ def normalize_tags(raw: Any) -> list[str]:
     else:
         items = [raw]
 
-    cleaned: list[str] = []
+    candidates: list[str] = []
     seen: set[str] = set()
     for item in items:
         if isinstance(item, dict):
@@ -71,18 +191,31 @@ def normalize_tags(raw: Any) -> list[str]:
         text = re.sub(r"\s+", " ", text).strip()
         if not text or text in seen:
             continue
+        # 原始词条层 + 拆分 token 层：命中任一营销/促销词则整条丢弃
+        if _entry_has_marketing(text):
+            continue
         seen.add(text)
-        cleaned.append(text)
-        if len(cleaned) >= MAX_TAGS:
-            break
-    return cleaned
+        candidates.append(text)
+
+    # 相邻单独词条组成的 "новый" + "год" 成对过滤（不误伤孤立的 "год"）
+    skipped: set[int] = set()
+    for index in range(len(candidates) - 1):
+        first = candidates[index].strip().lower()
+        second = candidates[index + 1].strip().lower()
+        if first in _NEW_YEAR_FIRST and second in _NEW_YEAR_SECOND:
+            skipped.add(index)
+            skipped.add(index + 1)
+    cleaned = [text for index, text in enumerate(candidates) if index not in skipped]
+    return cleaned[:MAX_TAGS]
 
 
 def format_ozon_hashtags(tags: Any) -> str:
     """生成 Ozon 23171 字符串（与旧 ``payload._format_ozon_hashtags`` 输出逐字符一致）。
 
     规则：每个标签以 ``#`` 开头；标签内按空白拆成多个 token；``-`` 转 ``_``；
-    去重（大小写敏感，``#Йо`` 与 ``#йо`` 都保留）；最多 30 个 token。
+    原始词条层与拆分 token 层均过滤广告/营销词，拆分后的介词/连词（``#на``/``#для``）
+    与相邻 "новый год" token 也过滤；清洗完成后再去重（大小写敏感，``#Йо`` 与
+    ``#йо`` 都保留）并截断最多 30 个 token。
     """
     if not tags:
         return ""
@@ -93,15 +226,42 @@ def format_ozon_hashtags(tags: Any) -> str:
     else:
         items = [str(tags)]
 
-    formatted: list[str] = []
+    candidates: list[tuple[str, str]] = []  # (lower_token, clean_token)
     for item in items:
         raw = str(item or '').strip()
         if not raw:
             continue
+        # 原始词条层：整条命中广告营销词/节日词时整条丢弃
+        if _entry_has_marketing(raw):
+            continue
         for token in raw.split():
-            clean = token.strip().lstrip('#').replace(' ', '_').replace('-', '_').strip('_')
-            if clean:
-                formatted.append('#' + clean)
+            stripped = token.strip().lstrip('#')
+            if not stripped:
+                continue
+            lower = stripped.lower()
+            # token 层：再次检查营销词与 "новый_год" 等带连接符形式
+            if _entry_has_marketing(lower.replace('_', ' ').replace('-', ' ')):
+                continue
+            if lower.strip('_-') in TAG_STOPWORDS:
+                continue
+            clean = stripped.replace(' ', '_').replace('-', '_').strip('_')
+            if clean and clean.lower() not in TAG_STOPWORDS:
+                candidates.append((lower.replace('-', '_'), clean))
+
+    skipped: set[int] = set()
+    for index in range(len(candidates) - 1):
+        if (
+            candidates[index][0] in _NEW_YEAR_FIRST
+            and candidates[index + 1][0] in _NEW_YEAR_SECOND
+        ):
+            skipped.add(index)
+            skipped.add(index + 1)
+
+    formatted: list[str] = []
+    for index, (_lower, clean) in enumerate(candidates):
+        if index in skipped:
+            continue
+        formatted.append('#' + clean)
 
     return ' '.join(list(dict.fromkeys(formatted))[:MAX_TAGS])
 
