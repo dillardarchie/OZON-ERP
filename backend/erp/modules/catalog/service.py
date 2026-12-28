@@ -52,13 +52,14 @@ PRODUCT_DEFAULTS: dict[str, Any] = {
     "brand": "", "images": [], "detailImages": [], "skuList": [], "variants": [], "skus": [],
     "attributes": [], "seller": None, "weight": "", "group": "未分组", "store": "", "storeId": None,
     "assignee": "", "sourcePrice": None, "sourceId": "", "sourceLink": "", "sourceName": "",
+    "domesticFreight": None, "internationalFreight": None,
     "note": "", "claimedAt": None, "skuAttrs": [], "descriptionCategoryId": None, "typeId": None,
     "categoryMatch": None, "weightValue": None, "weightUnit": "g", "dimensions": {}, "vatRate": "",
     "offerId": "", "barcodes": [], "videos": [], "videoList": [], "coverVideoUrl": "", "sourceLinks": [],
 }
 
 ALLOWED_UPDATE_FIELDS = {
-    "title", "price", "priceRange", "oldPrice", "description", "brand", "barcode", "currencyCode", "currency", "vatRate", "mergeCode", "offerId", "model_id", "modelId", "publishMode", "publish_mode", "status", "publishStatus", "publishTaskId", "ozonProductId", "aiDescription", "originalUrl", "platform", "productId", "sourceId", "sourceName", "sourceLink", "sourcePrice", "seller", "sourceLinks", "category", "categoryPath", "categoryName", "categoryId", "sourceCategoryId", "descriptionCategoryId", "typeId", "categoryMatch", "images", "detailImages", "videos", "coverVideoUrl", "videoList", "skuList", "skuAttrs", "skus", "variants", "attributes", "characteristics", "barcodes", "weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length", "packageMode", "pointsForReviews", "group", "store", "storeId", "assignee", "note", "claimedAt", "richContent", "contentType", "contentEvidence", "scannerVersion", "variantDetailCoverage", "tags", "hashtags", "tagList", "entrySource", "_cleaned",
+    "title", "price", "priceRange", "oldPrice", "description", "brand", "barcode", "currencyCode", "currency", "vatRate", "mergeCode", "offerId", "model_id", "modelId", "publishMode", "publish_mode", "status", "publishStatus", "publishTaskId", "ozonProductId", "aiDescription", "originalUrl", "platform", "productId", "sourceId", "sourceName", "sourceLink", "sourcePrice", "domesticFreight", "internationalFreight", "seller", "sourceLinks", "category", "categoryPath", "categoryName", "categoryId", "sourceCategoryId", "descriptionCategoryId", "typeId", "categoryMatch", "images", "detailImages", "videos", "coverVideoUrl", "videoList", "skuList", "skuAttrs", "skus", "variants", "attributes", "characteristics", "barcodes", "weight", "weightValue", "weightUnit", "dimensions", "width", "height", "length", "packageMode", "pointsForReviews", "group", "store", "storeId", "assignee", "note", "claimedAt", "richContent", "contentType", "contentEvidence", "scannerVersion", "variantDetailCoverage", "tags", "hashtags", "tagList", "entrySource", "_cleaned",
 }
 BATCH_FIELDS = {"status", "group", "store", "storeId", "assignee", "note"}
 
@@ -162,10 +163,40 @@ def attach_attribute_status(
     return attribute_status_module.attach_attribute_status(product, evaluator)
 
 
+def _attach_selection_freight(session: Session, items: list[dict[str, Any]]) -> None:
+    """只读补齐采集箱商品的国内/国际运费（CNY）。
+
+    历史智选导入商品只落了货源价，未把智选资产上的运费快照写入 extra；
+    读取时按竞品 SKU 经 selection 服务端口批量补齐（仅补缺失值，已有快照优先）。
+    读取失败（如模块未启用/表不存在）不影响列表与详情返回。
+    """
+    pending = [
+        item for item in items
+        if item.get("domesticFreight") in (None, "") or item.get("internationalFreight") in (None, "")
+    ]
+    skus = [str(item.get("sku") or "").strip() for item in pending]
+    if not any(skus):
+        return
+    try:
+        from ..selection import service as selection_service
+        freight_by_sku = selection_service.catalog_freight_by_skus(session, skus)
+    except Exception:  # noqa: BLE001 - 运费补全属于非关键只读增强
+        return
+    for item in items:
+        snapshot = freight_by_sku.get(str(item.get("sku") or "").strip())
+        if not snapshot:
+            continue
+        if item.get("domesticFreight") in (None, "") and snapshot.get("domesticFreight") is not None:
+            item["domesticFreight"] = snapshot["domesticFreight"]
+        if item.get("internationalFreight") in (None, "") and snapshot.get("internationalFreight") is not None:
+            item["internationalFreight"] = snapshot["internationalFreight"]
+
+
 def get_product_detail(session: Session, product_id: str) -> dict[str, Any] | None:
     product = find_by_id(session, product_id)
     if not product:
         return None
+    _attach_selection_freight(session, [product])
     evaluator = attribute_status_module.AttributeStatusEvaluator(session)
     try:
         return attribute_status_module.attach_attribute_status(product, evaluator)
@@ -216,11 +247,15 @@ def list_products(
             if item.get("attributeStatus") == attribute_status
         ]
         start = (page - 1) * page_size
-        return filtered[start:start + page_size], len(filtered)
+        page_items = filtered[start:start + page_size]
+        _attach_selection_freight(session, page_items)
+        return page_items, len(filtered)
 
     total = int(session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
     rows = session.scalars(stmt.order_by(Product.created_at.desc()).limit(page_size).offset((page - 1) * page_size)).all()
-    return _decorate([_product_to_dict(row) for row in rows]), total
+    items = _decorate([_product_to_dict(row) for row in rows])
+    _attach_selection_freight(session, items)
+    return items, total
 
 
 def product_stats(session: Session) -> dict[str, int]:
@@ -346,7 +381,7 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
                     }
                 elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                     merged[key] = value
-            elif is_selection_import and key in ("price", "oldPrice", "sourcePrice", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags", "tagList", "mergeCode"):
+            elif is_selection_import and key in ("price", "oldPrice", "sourcePrice", "domesticFreight", "internationalFreight", "sourceId", "sourceName", "sourceLink", "description", "richContent", "videos", "coverVideoUrl", "videoList", "tags", "hashtags", "tagList", "mergeCode"):
                 if not normalize.is_empty_value(value): merged[key] = value
             elif normalize.is_empty_value(merged.get(key)) and not normalize.is_empty_value(value):
                 merged[key] = value

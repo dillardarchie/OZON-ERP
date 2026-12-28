@@ -20,6 +20,7 @@ interface Product {
   id: string; title: string; sku: string; status: string; group: string
   category: string; categoryPath?: string; price: number; currency: string
   store: string; sourcePrice: number | null; sourceId: string; sourceName: string; sourceLink: string
+  domesticFreight?: number | null; internationalFreight?: number | null
   assignee: string; claimedAt: string | null; createdAt: string; note: string
   publishStatus: string | null; images: string[]; videos?: string[]; coverVideoUrl?: string
   attributeStatus?: string; attributeStatusLabel?: string; attributeStatusReasons?: string[]
@@ -78,6 +79,15 @@ function attrStatusTitle(row: Product) {
 
 function money(v: number | null | undefined) {
   return v == null ? '-' : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+}
+/** 金额字段是否可展示（空串/非数字/Infinity 视为缺失；运费允许为 0） */
+function hasAmount(v: number | string | null | undefined) {
+  if (v === null || v === undefined || v === '') return false
+  return Number.isFinite(Number(v)) && Number(v) >= 0
+}
+/** 货源价 0 视为未填写（与旧版列表 `v-if="row.sourcePrice"` 语义一致） */
+function hasSourcePrice(v: number | string | null | undefined) {
+  return hasAmount(v) && Number(v) > 0
 }
 function time(v: string | null) {
   if (!v) return '-'
@@ -255,7 +265,7 @@ onBeforeUnmount(() => {
           <col style="width:110px" />
           <col style="width:90px" />
           <col style="width:85px" />
-          <col style="width:90px" />
+          <col style="width:132px" />
           <col style="width:80px" />
           <col style="width:140px" />
           <col style="width:80px" />
@@ -312,9 +322,22 @@ onBeforeUnmount(() => {
             <td><span class="cat" :title="row.categoryPath || row.category">{{ (row.categoryPath || row.category || '').split('/').pop() || '未分类' }}</span></td>
             <td class="col-right numeric">¥{{ money(row.price) }}</td>
             <td class="col-center"><span class="badge">{{ row.store || 'Ozon' }}</span></td>
-            <td class="col-right numeric">
-              <span v-if="row.sourcePrice" :title="row.sourceName || '1688采购价'">¥{{ money(row.sourcePrice) }}</span>
-              <span v-else class="dim">—</span>
+            <td class="col-right numeric freight-cell">
+              <div class="price-line">
+                <span class="price-label">货源价格</span>
+                <span v-if="hasSourcePrice(row.sourcePrice)" class="price-value" :title="row.sourceName || '1688采购价（CNY）'">¥{{ money(row.sourcePrice) }}</span>
+                <span v-else class="price-value dim" title="暂无货源价格">—</span>
+              </div>
+              <div class="price-line">
+                <span class="price-label">国内运费</span>
+                <span v-if="hasAmount(row.domesticFreight)" class="price-value" title="国内运费（CNY）">¥{{ money(row.domesticFreight) }}</span>
+                <span v-else class="price-value dim" title="暂无国内运费">—</span>
+              </div>
+              <div class="price-line">
+                <span class="price-label">国际运费</span>
+                <span v-if="hasAmount(row.internationalFreight)" class="price-value" title="国际运费（CNY）">¥{{ money(row.internationalFreight) }}</span>
+                <span v-else class="price-value dim" title="暂无国际运费">—</span>
+              </div>
             </td>
             <td class="col-center">{{ row.assignee || '未认领' }}</td>
             <td class="col-center time">{{ time(row.claimedAt || row.createdAt) }}</td>
@@ -392,6 +415,11 @@ td{overflow:hidden;text-overflow:ellipsis}
 .badge{display:inline-block;background:#f4f4f5;color:#909399;border:1px solid #ececf0;border-radius:3px;padding:2px 8px;font-size:12px}
 .cat{color:#5a6a7d}
 .numeric{font-variant-numeric:tabular-nums}
+.freight-cell{line-height:1.35;white-space:normal}
+.price-line{display:flex;align-items:baseline;justify-content:space-between;gap:6px;white-space:nowrap}
+.price-label{color:#8492a6;font-size:11px;flex-shrink:0}
+.price-value{color:#1f2d3d;font-size:12px;overflow:hidden;text-overflow:ellipsis}
+.price-value.dim{color:#94a3b8}
 .time{color:#8492a6;font-size:12px}
 .note{color:#8492a6;font-size:12px}
 th.actions-col,td.actions-col{text-align:center;overflow:visible;min-width:260px}
