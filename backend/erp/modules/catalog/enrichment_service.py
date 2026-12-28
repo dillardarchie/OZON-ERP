@@ -584,6 +584,23 @@ def _source_lines(product: dict[str, Any], desc_text: str, unmapped: dict[str, l
     return lines
 
 
+def _stored_tag_marketing(product: dict[str, Any]) -> list[str]:
+    # find_by_id 将 extra 展平。读取规范化后的业务标签会丢失旧数据的清洗依据。
+    extra = product.get("extra") if isinstance(product.get("extra"), dict) else {}
+    removed: list[str] = []
+    for field in ("hashtags", "tags", "tagList"):
+        raw = product.get(field, extra.get(field))
+        terms = tag_rules.find_marketing_terms(raw)
+        if isinstance(raw, (list, tuple)):
+            # 相邻独立词条也可能组成营销短语（новый + год）。
+            entries = [tag for item in raw for tag in tag_rules.normalize_tags([item])]
+            for left, right in zip(entries, entries[1:]):
+                if not tag_rules.normalize_tags([left, right]):
+                    terms.extend(tag_rules.find_marketing_terms(f"{left} {right}"))
+        removed.extend(term for term in terms if term not in removed)
+    return removed
+
+
 def _derive_tags(product: dict[str, Any], schema_attrs: list[dict[str, Any]]) -> list[str]:
     """从俄语标题/类目/已填属性值中派生安全标签（纯确定性、过滤营销词）。"""
     candidates: list[str] = []
@@ -1235,7 +1252,7 @@ def generate_suggestions(
 
     # ---------------- 标签 ----------------
     existing_tags = tag_rules.read_product_tags(product)
-    marketing_removed: list[str] = []
+    marketing_removed = _stored_tag_marketing(product)
     cleaned_existing: list[str] = []
     for tag in existing_tags:
         if marketing_hits(tag):
@@ -1250,13 +1267,13 @@ def generate_suggestions(
             "scope": "hashtags",
             "reason": f"检测到营销词标签（{', '.join(marketing_removed[:5])}），应用后将移除，绝不写回",
         })
-    if final_tags != existing_tags:
+    if marketing_removed or final_tags != existing_tags:
         reasons = []
         if marketing_removed:
             reasons.append(f"移除营销词 {len(marketing_removed)} 个")
         if added_tags:
             reasons.append(f"补充类目/标题主题词 {len(added_tags)} 个")
-        if not existing_tags:
+        if not existing_tags and final_tags:
             reasons.append("补齐缺失标签")
         evidence = []
         if added_tags:
@@ -1267,7 +1284,7 @@ def generate_suggestions(
             key="hashtags",
             field="hashtags",
             label="标签（hashtags）",
-            before=existing_tags,
+            before=product.get("hashtags") or product.get("tags") or existing_tags,
             after=final_tags,
             value=final_tags,
             source="rules",
@@ -1580,7 +1597,7 @@ def _prepare_product_updates(
             details.append({
                 "key": key,
                 "label": "标签",
-                "before": tag_rules.read_product_tags(product),
+                "before": product.get("hashtags") or product.get("tags") or tag_rules.read_product_tags(product),
                 "after": new_value,
             })
         elif key.startswith("attribute:"):

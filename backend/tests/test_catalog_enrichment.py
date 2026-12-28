@@ -10,6 +10,7 @@ import pytest
 
 from erp.modules.catalog import enrichment_jobs, enrichment_service
 from erp.modules.catalog import service as catalog_service
+from erp.modules.catalog.models import Product
 from erp.modules.category.models import AttributeDictionaryValue, CategoryAttribute
 from erp.modules.online_products.models import OnlineProduct
 
@@ -148,7 +149,8 @@ def test_deterministic_fill_validates_dictionary_and_cleans_marketing_hashtags(d
     joined = " ".join(hashtags["value"]).casefold()
     assert "подар" not in joined and "скидк" not in joined and "новый год" not in joined
     assert "игрушка" in hashtags["value"]
-    assert any("移除营销词" in hashtags["reason"] for _ in [0])
+    assert "移除营销词" in hashtags["reason"]
+    assert "подарок" in hashtags["before"]
 
     # 已有模型属性值不被覆盖；正常标题/描述不改写
     assert _find_suggestion(result, "title") is None
@@ -178,6 +180,32 @@ def test_deterministic_fill_validates_dictionary_and_cleans_marketing_hashtags(d
     assert by_id[9048]["value"] == "MODEL-KEEP"
     assert stored["status"] == "unpublished" and not stored.get("ozonProductId")
     assert stored["enrichmentAudit"][-1]["resultHash"] == applied["baseHash"]
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ({"hashtags": ["подарок"]}, []),
+    ({"tags": ["игрушка", "новый", "год"]}, ["игрушка"]),
+    ({"hashtags": ["игрушка"], "tags": ["игрушка", "скидка"]}, ["игрушка"]),
+])
+def test_cleanup_stored_marketing_tags_is_idempotent(db_session, raw, expected):
+    _create_product(db_session, "p_raw", title="", **raw)
+    product = catalog_service.find_by_id(db_session, "p_raw")
+    generated = enrichment_service.generate_suggestions(db_session, product, options={"allowAi": False})
+    suggestion = _find_suggestion(generated, "hashtags")
+    assert suggestion and "移除营销词" in suggestion["reason"]
+    assert suggestion["value"] == expected
+    applied = enrichment_service.apply_batch(db_session, [{
+        "productId": "p_raw", "baseHash": generated["baseHash"],
+        "selections": [{"key": "hashtags", "value": suggestion["value"]}],
+    }])["results"][0]
+    assert applied["ok"] is True
+    db_session.expire_all()
+    clean = catalog_service.find_by_id(db_session, "p_raw")
+    stored = db_session.get(Product, "p_raw").extra
+    assert stored["hashtags"] == stored["tags"] == expected
+    assert clean["hashtags"] == clean["tags"] == expected
+    repeated = enrichment_service.generate_suggestions(db_session, clean, options={"allowAi": False})
+    assert _find_suggestion(repeated, "hashtags") is None
 
 
 def test_missing_dictionary_and_protected_weight_skipped_with_reason(db_session):
@@ -357,7 +385,8 @@ def test_ai_enrichment_verifies_evidence_dictionary_and_builds_safe_suggestions(
     assert _find_suggestion(result, "attribute:9048") is None
     # 营销词标签 cleanup 仍生效
     hashtags = _find_suggestion(result, "hashtags")
-    assert hashtags is not None and "подарок" not in " ".join(hashtags["value"]).lower()
+    assert hashtags is not None and "移除营销词" in hashtags["reason"]
+    assert "подарок" not in " ".join(hashtags["value"]).lower()
 
 
 def test_default_does_not_rewrite_normal_title_description_but_option_enables(db_session, monkeypatch):
