@@ -930,3 +930,112 @@ def test_backfill_all_only_published_products_with_ozon_id(api_env, db_session, 
     assert by_id["id_bf_all_yes"]["tags"] == OZON_TAG_ENTRIES
     assert by_id["id_bf_all_ozon_no_tags"]["status"] == "skipped_no_ozon_tags"
     assert len(calls) == 2
+
+
+# ===== 8. 营销/促销标签过滤回归（2026-12-28 上架失败商品）=====
+
+
+FAILED_PRODUCT_TAGS = [
+    "ящерицы",
+    "игрушкидлямальчиков",
+    "игрушки",
+    "3d",
+    "3д игрушка",
+    "дракон",
+    "фигурки",
+    "фигурка",
+    "антистресс",
+    "подарок",
+    "подарокнаденьрождения",
+    "подарок на новый год",
+    "подарокмальчику",
+    "подарокребенку",
+    "Фингерборды",
+    "Йойо игрушка",
+    "Шар-трансформер",
+    "Фингерспорт",
+    "Орбизы",
+    "Антистресс прыщи",
+    "Фиджет куб",
+    "Кнопка Enter антистресс",
+    "Мялка антистресс",
+    "Антистресс для рук",
+]
+
+
+def test_marketing_hashtags_are_filtered_from_failed_product():
+    cleaned = tag_rules.normalize_tags(FAILED_PRODUCT_TAGS)
+    assert len(cleaned) == 19
+    assert cleaned == [
+        "ящерицы",
+        "игрушкидлямальчиков",
+        "игрушки",
+        "3d",
+        "3д игрушка",
+        "дракон",
+        "фигурки",
+        "фигурка",
+        "антистресс",
+        "Фингерборды",
+        "Йойо игрушка",
+        "Шар-трансформер",
+        "Фингерспорт",
+        "Орбизы",
+        "Антистресс прыщи",
+        "Фиджет куб",
+        "Кнопка Enter антистресс",
+        "Мялка антистресс",
+        "Антистресс для рук",
+    ]
+    assert not any("подар" in tag.lower() for tag in cleaned)
+    assert "подарок на новый год" not in cleaned
+    assert "новый" not in [tag.lower() for tag in cleaned]
+    assert "год" not in [tag.lower() for tag in cleaned]
+
+    formatted = tag_rules.format_ozon_hashtags(FAILED_PRODUCT_TAGS)
+    tokens = formatted.split()
+    lowered = {token.lower() for token in tokens}
+    assert "#ящерицы" in tokens
+    assert "#антистресс" in tokens
+    assert "#Шар_трансформер" in tokens
+    assert "#3d" in tokens and "#игрушка" in tokens
+    assert "#подарок" not in lowered
+    assert "#подарокнаденьрождения" not in lowered
+    assert "#подарокмальчику" not in lowered
+    assert "#подарокребенку" not in lowered
+    for noise in ("#на", "#для", "#новый", "#год", "#с"):
+        assert noise not in lowered
+    assert tag_rules.find_marketing_terms(FAILED_PRODUCT_TAGS)
+    assert "подарок" in tag_rules.find_marketing_terms(FAILED_PRODUCT_TAGS)
+
+
+def test_marketing_word_rules_cover_required_roots_and_preserve_normal_tags():
+    offending = [
+        "подарок", "подарокнаденьрождения", "подарок на новый год",
+        "подарокмальчику", "подарокребенку", "ПОДАРОК", "подароки",
+        "новый год", "Новогодний", "новогодние", "скидка", "скидки",
+        "распродажа", "акция", "акции", "купить", "хит", "лучший",
+        "дешево", "дёшево", "бесплатно", "sale", "SALE", "discount",
+        "best", "cheap", "promo", "промокод",
+    ]
+    for raw in offending:
+        assert tag_rules.normalize_tags([raw]) == [], raw
+        assert tag_rules.format_ozon_hashtags([raw]) == "", raw
+        assert tag_rules.is_marketing_tag(raw), raw
+
+    normal = ["ящерицы", "3d", "3д игрушка", "Шар-трансформер",
+              "Фиджет куб", "Антистресс для рук", "игрушкидлямальчиков"]
+    assert tag_rules.normalize_tags(normal) == normal
+    assert tag_rules.format_ozon_hashtags(["#новый", "#год", "игрушки"]) == "#игрушки"
+    assert tag_rules.format_ozon_hashtags(["подарок на новый год"]) == ""
+    assert tag_rules.format_ozon_hashtags(["Антистресс для рук"]) == "#Антистресс #рук"
+    assert "#на" not in tag_rules.format_ozon_hashtags(["для", "на"]).lower()
+
+
+def test_tag_dedupe_and_truncate_happen_after_marketing_cleaning():
+    raw = ["подарок", "новый год", "скидка"] * 3 + [f"t{i}" for i in range(35)]
+    cleaned = tag_rules.normalize_tags(raw)
+    assert cleaned == [f"t{i}" for i in range(30)]
+    formatted = tag_rules.format_ozon_hashtags(raw).split()
+    assert len(formatted) == 30
+    assert formatted[0] == "#t0" and formatted[-1] == "#t29"

@@ -401,6 +401,8 @@ def test_validation_skips_when_local_category_library_empty():
     )
     assert result['valid'] is True
     assert result['skipped'] is True
+    assert result['schemaPending'] is True
+    assert any('待补类目数据' in warning for warning in result['warnings'])
 
 
 def test_validation_requires_category_ids():

@@ -4,6 +4,8 @@ payload 组装在 ``payload.py``（自旧 services/publish_service.py 平移）�
 图片预处理在 ``image_prep.py``；本模块只负责编排与状态流转。
 """
 from __future__ import annotations
+import copy
+import json
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -416,7 +418,9 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
         print(f'[发布] 特征提取/映射失败（非致命）: {char_err}')
 
     try:
-        match_result = payload_assembly.match_attributes_by_name(product, schema)
+        match_result = payload_assembly.match_attributes_by_name(
+            product, schema, diagnostics=attribute_diagnostics
+        )
         if match_result.get('total_no_id', 0) > 0:
             print(f'[发布] 属性名称匹配: {match_result["matched"]}/{match_result["total_no_id"]} 成功, {match_result["skipped"]} 未匹配')
     except Exception as match_err:  # noqa: BLE001 - 匹配失败不阻断发布
@@ -427,7 +431,9 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
         if prefill_result.get('prefilled', 0) > 0:
             print(f'[发布] 预填 {prefill_result["prefilled"]} 个必填属性')
             # 预填的品牌/型号等也可能是字典属性，需再次转换 dictionary_value_id
-            payload_assembly.match_attributes_by_name(product, schema)
+            payload_assembly.match_attributes_by_name(
+                product, schema, diagnostics=attribute_diagnostics
+            )
     except Exception as prefill_err:  # noqa: BLE001
         print(f'[发布] 属性预填失败（非致命）: {prefill_err}')
 
@@ -442,7 +448,7 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     )
     # 回写最终归一化属性与 characteristics，修复“上架后编辑页为空”
     try:
-        payload_assembly.persist_product_attributes(session, product, items=items)
+        payload_assembly.persist_product_attributes(session, product, items=items, schema=schema)
     except Exception as persist_err:  # noqa: BLE001 - 回写失败不阻断 Ozon 提交
         print(f'[发布] 属性回写失败（非致命）: {persist_err}')
     normalized_mode = payload_assembly._normalize_publish_mode(publish_mode)
@@ -1106,6 +1112,51 @@ def _refresh_published_task_stock(session, task, cid, key):
         rec.error = task.error
 
 
+def _normalize_ozon_raw_error(err, *, source=None, product_id=None, offer_id=None):
+    """把 Ozon 异步/审核错误规范为可 JSON 持久化的原始对象（不翻译、不丢字段）。"""
+    if isinstance(err, dict):
+        raw = copy.deepcopy(err)
+        texts = raw.get('texts') if isinstance(raw.get('texts'), dict) else {}
+        if not raw.get('description') and texts.get('description'):
+            raw['description'] = str(texts.get('description'))
+        if not raw.get('message') and texts.get('message'):
+            raw['message'] = str(texts.get('message'))
+        if raw.get('attributeId') not in (None, '') and raw.get('attribute_id') in (None, ''):
+            raw['attribute_id'] = raw['attributeId']
+        if raw.get('attributeName') not in (None, '') and raw.get('attribute_name') in (None, ''):
+            raw['attribute_name'] = raw['attributeName']
+        if source:
+            raw.setdefault('source', source)
+        if product_id not in (None, ''):
+            raw.setdefault('productId', product_id)
+        if offer_id not in (None, ''):
+            raw.setdefault('offerId', offer_id)
+        return raw
+    raw = {'message': str(err)}
+    if source:
+        raw['source'] = source
+    if product_id not in (None, ''):
+        raw['productId'] = product_id
+    if offer_id not in (None, ''):
+        raw['offerId'] = offer_id
+    return raw
+
+
+def _dedupe_raw_ozon_errors(raw_errors):
+    seen = set()
+    result = []
+    for raw in raw_errors or []:
+        try:
+            key = json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001
+            key = str(raw)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(raw)
+    return result
+
+
 def refresh_task(session, task_id):
     task = session.get(PublishTask, task_id)
     if not task:
@@ -1140,17 +1191,24 @@ def refresh_task(session, task_id):
         if ozon_ids:
             task.ozon_product_ids = ozon_ids
 
-        # 逐项错误明细（检测是否有 fatal/error 级别错误）
-        item_errors = []
+        # 逐项错误明细：保留 Ozon 原始错误对象（含 code/attribute_id/attribute_name/
+        # description/level 等），翻译只用于展示字段；检测是否有 fatal/error 级别错误。
+        raw_errors = []
         has_fatal_error = False
         for entry in items:
+            entry_product_id = entry.get('product_id') or entry.get('productId')
+            entry_offer_id = entry.get('offer_id') or entry.get('offerId')
             for err in (entry.get('errors') or []):
-                lvl = str(err.get('level') or '').lower()
+                raw = _normalize_ozon_raw_error(
+                    err,
+                    source='import_info',
+                    product_id=entry_product_id,
+                    offer_id=entry_offer_id,
+                )
+                raw_errors.append(raw)
+                lvl = str(raw.get('level') or '').lower()
                 if lvl in ('error', 'critical', 'fatal', 'error_level_error'):
                     has_fatal_error = True
-                text = err.get('message') or err.get('description') or err.get('code') or str(err)
-                if text:
-                    item_errors.append(str(text))
 
         # 若已分配 Ozon Product ID，进一步探测 Ozon 官方审核状态（机审/人工审核结果）
         # 多 SKU 时先按任务批量预取，避免每个 SKU 逐条请求形成 N+1。
@@ -1189,16 +1247,23 @@ def refresh_task(session, task_id):
                     if mod_status in ('declined', 'failed', 'rejected'):
                         has_fatal_error = True
                     for p_err in (p_info.get('errors') or []):
-                        lvl = str(p_err.get('level') or '').lower()
+                        raw = _normalize_ozon_raw_error(
+                            p_err,
+                            source='product_info',
+                            product_id=first_pid,
+                        )
+                        raw_errors.append(raw)
+                        lvl = str(raw.get('level') or '').lower()
                         if lvl in ('error', 'critical', 'fatal', 'error_level_error') or mod_status in ('declined', 'failed'):
                             has_fatal_error = True
-                        p_texts = p_err.get('texts') or {}
-                        desc = p_texts.get('description') or p_texts.get('message') or p_err.get('code') or ''
-                        if desc and desc not in item_errors:
-                            item_errors.append(str(desc))
 
-        translated_errors = translate_error_items(item_errors)
-        if translated_errors:
+        raw_errors = _dedupe_raw_ozon_errors(raw_errors)
+        translated_errors = translate_error_items(raw_errors)
+        if raw_errors:
+            # 现有 JSON 字段 task.errors/record.errors 保存原始错误对象；task_dict/record_dict
+            # 返回时用 translate_error_items 翻译为展示文本，前端仍拿 string[]。
+            task.errors = raw_errors
+        elif translated_errors:
             task.errors = translated_errors
 
         ok_statuses = {'imported', 'active', 'completed'}
@@ -1230,7 +1295,15 @@ def refresh_task(session, task_id):
             task.status = 'processing'
             catalog_service.update_product(session, task.product_id, {'status': 'scheduled', 'publishStatus': 'processing', 'publishTaskId': task.id})
 
-        task.progress = {**dict(task.progress or {}), 'step': 'polled', 'statuses': statuses, 'ozonProductIds': ozon_ids}
+        progress = {
+            **dict(task.progress or {}),
+            'step': 'polled',
+            'statuses': statuses,
+            'ozonProductIds': ozon_ids,
+        }
+        if raw_errors:
+            progress['ozonErrors'] = raw_errors
+        task.progress = progress
         task.updated_at = _clock(session)
         rec = session.scalar(select(PublishRecord).where(PublishRecord.publish_task_id == task.id))
         if rec:

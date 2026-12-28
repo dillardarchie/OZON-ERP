@@ -59,6 +59,10 @@ VAT_MAP = {
 # 属性名同义词映射（中 → 俄/英），用于采集属性与 Ozon 类目属性的跨语言匹配
 _ATTR_NAME_SYNONYMS = {
     '品牌': ['бренд', 'brand', 'производитель', 'торговая марка'],
+    'бренд': ['品牌', 'brand', 'производитель', 'торговая марка'],
+    'brand': ['品牌', 'бренд', 'производитель', 'торговая марка'],
+    'производитель': ['品牌', 'бренд', 'brand', 'торговая марка'],
+    'торговая марка': ['品牌', 'бренд', 'brand', 'производитель'],
     '材质': ['материал', 'material', 'состав'],
     '颜色': ['цвет', 'color'],
     '尺寸': ['размер', 'size'],
@@ -322,6 +326,82 @@ def _normalize_category_attr(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _schema_is_single_value(attr_schema: Any) -> bool:
+    """类目 schema 明确声明 is_collection=0/False 时返回 True（单值属性）。
+
+    字段缺失（None）不推断为单值，避免把历史/远端缺少标记的多值属性误判。
+    """
+    if not isinstance(attr_schema, dict):
+        return False
+    if 'is_collection' in attr_schema:
+        value = attr_schema.get('is_collection')
+    elif 'isCollection' in attr_schema:
+        value = attr_schema.get('isCollection')
+    else:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in ('0', 'false', 'no', 'off', 'нет')
+    return value is False or value == 0
+
+
+def _schema_attr_display_name(attr_schema: Any, attr_id: Any = None) -> str:
+    if isinstance(attr_schema, dict):
+        names: list[str] = []
+        for key in ('name_zh', 'name', 'name_ru'):
+            text = str(attr_schema.get(key) or '').strip()
+            if text and text not in names:
+                names.append(text)
+        if names:
+            return '/'.join(names)
+    return str(attr_id if attr_id is not None else '')
+
+
+def _format_attr_values_preview(values: Any) -> str:
+    parts: list[str] = []
+    for value in values or []:
+        if isinstance(value, dict):
+            if value.get('dictionary_value_id') not in (None, '', 0, '0'):
+                parts.append(f"dictionary_value_id={value.get('dictionary_value_id')}")
+            elif value.get('value') not in (None, ''):
+                parts.append(str(value.get('value')))
+            else:
+                parts.append(str(value))
+        else:
+            parts.append(str(value))
+    return '[' + ', '.join(parts) + ']'
+
+
+def _schema_single_value_ids_for_product(schema: Any, product: Any) -> set:
+    """汇总商品类目 schema 中的单值属性 id；包含默认已知品牌 85。
+
+    只读取已缓存/本地库的类目属性，不在组装热路径额外触发 Ozon 网络请求。
+    """
+    ids = {85}
+    if not isinstance(product, dict) or schema is None:
+        return ids
+    desc_cat_id = product.get('descriptionCategoryId') or product.get('description_category_id')
+    type_id = product.get('typeId') or product.get('type_id')
+    if not desc_cat_id or not type_id:
+        return ids
+    attrs = None
+    cache = getattr(schema, '_attr_cache', None)
+    if isinstance(cache, dict):
+        try:
+            attrs = cache.get((desc_cat_id, type_id))
+        except TypeError:
+            attrs = None
+    if attrs is None and getattr(schema, 'session', None) is not None:
+        try:
+            attrs = schema.bilingual_attributes(desc_cat_id, type_id)
+        except Exception:  # noqa: BLE001 - schema 读取失败时退回默认单值集合
+            attrs = None
+    if isinstance(attrs, list):
+        for attr in attrs:
+            if isinstance(attr, dict) and attr.get('id') is not None and _schema_is_single_value(attr):
+                ids.add(attr.get('id'))
+    return ids
+
+
 def _fetch_bilingual_attributes_from_api(description_category_id, type_id) -> list[dict[str, Any]]:
     """旧版 _get_bilingual_category_attributes（608-623）：RU + ZH 合并。"""
     ru_result = ozon_client.get_category_attributes(description_category_id, type_id, language='RU')
@@ -478,6 +558,10 @@ def _match_large_dictionary_values(description_category_id, type_id, attribute_i
 # ============================================================================
 
 _CHARACTERISTIC_ARTICLE_TITLES = {'артикул', 'артикул товара', '货号', 'sku'}
+_CHARACTERISTIC_BRAND_TITLES = {
+    'бренд', 'brand', '品牌', 'производитель', 'торговая марка',
+}
+KNOWN_SINGLE_VALUE_ATTRIBUTE_IDS = {85}
 _CHARACTERISTIC_COUNTRY_TITLES = {
     'страна-изготовитель', 'страна изготовитель', 'страна производства', '原产国', '产地', '生产国',
 }
@@ -737,6 +821,23 @@ def build_characteristic_attribute_candidates(characteristics, product, schema=N
         if key in _CHARACTERISTIC_COUNTRY_TITLES:
             continue
 
+        # 品牌特征统一映射到 Ozon 85，避免生成 id=None 的第二个品牌候选；
+        # “无品牌/Нет бренда” 直接使用标准字典值 126745801，与商品 brand 字段口径一致。
+        if key in _CHARACTERISTIC_BRAND_TITLES:
+            if _is_no_brand_value(value):
+                candidates.append({
+                    'id': 85, 'name': 'Бренд',
+                    'dictionary_value_id': 126745801,
+                    'sourceValue': value,
+                    '_sourceTitle': title,
+                })
+            else:
+                candidates.append({
+                    'id': 85, 'name': 'Бренд',
+                    'value': value, '_sourceTitle': title,
+                })
+            continue
+
         if key in _CHARACTERISTIC_TYPE_TITLES:
             matched_id = None
             try:
@@ -830,8 +931,103 @@ def build_characteristic_attribute_candidates(characteristics, product, schema=N
     return candidates
 
 
-def _merge_characteristic_attribute_candidates(product, candidates):
-    """合并候选属性到 product['attributes']，已有有效值不覆盖，按 id/name 去重。"""
+def _attribute_id_matches(attr: Any, target_id: Any) -> bool:
+    if not isinstance(attr, dict) or target_id in (None, ''):
+        return False
+    attr_id = attr.get('id')
+    if attr_id in (None, ''):
+        attr_id = attr.get('attrId')
+    if attr_id in (None, ''):
+        attr_id = attr.get('attribute_id')
+    return attr_id not in (None, '') and str(attr_id).strip() == str(target_id).strip()
+
+
+def _is_brand_attribute(attr: Any) -> bool:
+    if not isinstance(attr, dict):
+        return False
+    if _attribute_id_matches(attr, 85):
+        return True
+    combined = ' '.join(
+        str(attr.get(field) or '') for field in ('name', 'name_zh', 'name_ru', 'sourceTitle')
+    ).lower()
+    return any(keyword in combined for keyword in BRAND_KEYWORDS) or 'торговая марка' in combined
+
+
+def _brand_value_signature(value: Any) -> str:
+    """品牌值归一化签名：用于比较特征品牌与已有属性是否真正冲突。"""
+    if isinstance(value, dict):
+        dict_ids: list[Any] = []
+        texts: list[str] = []
+        for key in ('value', 'sourceValue'):
+            text = str(value.get(key) or '').strip()
+            if text:
+                texts.append(text)
+        for key in ('dictionary_value_id',):
+            vid = value.get(key)
+            if vid not in (None, '', 0, '0'):
+                dict_ids.append(vid)
+        ids = value.get('dictionary_value_ids')
+        if isinstance(ids, list):
+            dict_ids.extend(vid for vid in ids if vid not in (None, '', 0, '0'))
+        for entry in value.get('values') or []:
+            if not isinstance(entry, dict):
+                continue
+            vid = entry.get('dictionary_value_id')
+            if vid not in (None, '', 0, '0'):
+                dict_ids.append(vid)
+            text = entry.get('value')
+            if text not in (None, ''):
+                texts.append(str(text))
+        if any(str(vid).strip() == '126745801' for vid in dict_ids) or any(
+            _is_no_brand_value(text) for text in texts
+        ):
+            return 'no-brand'
+        for text in texts:
+            normalized = re.sub(r'\s+', ' ', str(text)).strip().lower()
+            if normalized:
+                return 'text:' + normalized
+        if dict_ids:
+            unique_ids = sorted({str(vid).strip() for vid in dict_ids})
+            return 'dict:' + ','.join(unique_ids)
+        return ''
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    if _is_no_brand_value(text):
+        return 'no-brand'
+    return 'text:' + re.sub(r'\s+', ' ', text).strip().lower()
+
+
+def _brand_display_value(attr: Any) -> str:
+    if not isinstance(attr, dict):
+        return str(attr or '')
+    for key in ('value', 'sourceValue'):
+        text = str(attr.get(key) or '').strip()
+        if text:
+            return text
+    for entry in attr.get('values') or []:
+        if isinstance(entry, dict) and str(entry.get('value') or '').strip():
+            return str(entry.get('value')).strip()
+    ids: list[str] = []
+    if attr.get('dictionary_value_id') not in (None, '', 0, '0'):
+        ids.append(str(attr.get('dictionary_value_id')))
+    for vid in attr.get('dictionary_value_ids') or []:
+        if vid not in (None, '', 0, '0') and str(vid) not in ids:
+            ids.append(str(vid))
+    for entry in attr.get('values') or []:
+        if isinstance(entry, dict):
+            vid = entry.get('dictionary_value_id')
+            if vid not in (None, '', 0, '0') and str(vid) not in ids:
+                ids.append(str(vid))
+    return ','.join(ids)
+
+
+def _merge_characteristic_attribute_candidates(product, candidates, diagnostics=None):
+    """合并候选属性到 product['attributes']，已有有效值不覆盖，按 id/name 去重。
+
+    品牌（85/Бренд/品牌）单独处理：已有有效品牌时不再追加 id=None 的第二个品牌候选，
+    若特征值与已有品牌值冲突则写入 ``brand_conflict`` 诊断，供上架预检/前端提示。
+    """
     attrs = product.get('attributes')
     if not isinstance(attrs, list):
         attrs = []
@@ -841,9 +1037,47 @@ def _merge_characteristic_attribute_candidates(product, candidates):
         if not isinstance(candidate, dict):
             continue
         candidate_id = candidate.get('id')
+        candidate_title = candidate.get('_sourceTitle') or candidate.get('name') or ''
+        candidate_is_brand = (
+            _is_brand_attribute(candidate)
+            or _normalize_characteristic_title(candidate_title) in _CHARACTERISTIC_BRAND_TITLES
+        )
+        if candidate_is_brand:
+            existing_brand = next(
+                (a for a in attrs if isinstance(a, dict) and _attribute_id_matches(a, 85)),
+                None,
+            )
+            if existing_brand is None:
+                existing_brand = next(
+                    (a for a in attrs if isinstance(a, dict) and _is_brand_attribute(a)),
+                    None,
+                )
+            if existing_brand is not None:
+                if _attr_has_usable_value(existing_brand):
+                    existing_sig = _brand_value_signature(existing_brand)
+                    candidate_sig = _brand_value_signature(candidate)
+                    if existing_sig and candidate_sig and existing_sig != candidate_sig:
+                        existing_text = _brand_display_value(existing_brand)
+                        candidate_text = candidate.get('value') or candidate.get('dictionary_value_id') or ''
+                        _add_attribute_diagnostic(
+                            diagnostics, 'brand_conflict',
+                            f'特征「{candidate_title}: {candidate_text}」与已有品牌属性值「{existing_text}」冲突，'
+                            '已保留已有品牌值，且不追加重复的品牌属性',
+                            attributeId=85, title=candidate_title,
+                            value=candidate.get('value'), existingValue=existing_text,
+                            candidateValue=candidate_text,
+                        )
+                    continue
+                existing_brand.update({k: v for k, v in candidate.items()})
+                added.append((candidate, existing_brand))
+                continue
+            attr = dict(candidate)
+            attrs.append(attr)
+            added.append((candidate, attr))
+            continue
         if candidate_id:
             existing = next(
-                (a for a in attrs if isinstance(a, dict) and a.get('id') == candidate_id),
+                (a for a in attrs if isinstance(a, dict) and _attribute_id_matches(a, candidate_id)),
                 None,
             )
             if existing is not None:
@@ -916,7 +1150,7 @@ def prepare_characteristics_attributes(product, schema=None, diagnostics=None):
     candidates = build_characteristic_attribute_candidates(
         characteristics, product, schema=schema, diagnostics=diagnostics
     )
-    added = _merge_characteristic_attribute_candidates(product, candidates)
+    added = _merge_characteristic_attribute_candidates(product, candidates, diagnostics=diagnostics)
     return {'characteristics': characteristics, 'added': added}
 
 
@@ -997,13 +1231,103 @@ def _ensure_attribute_values_array(attr):
     return attr
 
 
-def normalize_attributes_for_storage(attributes, *, ensure_values=True):
+def _attr_value_signature(value: Any) -> tuple:
+    if isinstance(value, dict):
+        if value.get('dictionary_value_id') not in (None, '', 0, '0'):
+            return ('dict', str(value.get('dictionary_value_id')))
+        if value.get('value') not in (None, ''):
+            return ('value', str(value.get('value')))
+        return ('json', repr(sorted((str(k), str(v)) for k, v in value.items())))
+    return ('scalar', str(value))
+
+
+def _sync_merged_attribute_scalars(attr: dict[str, Any], values: list[Any]) -> None:
+    dict_ids: list[Any] = []
+    text_values: list[str] = []
+    for value in values:
+        if not isinstance(value, dict):
+            text_values.append(str(value))
+            continue
+        vid = value.get('dictionary_value_id')
+        if vid not in (None, '', 0, '0'):
+            if vid not in dict_ids:
+                dict_ids.append(vid)
+        elif value.get('value') not in (None, ''):
+            text_values.append(str(value.get('value')))
+    if dict_ids:
+        if isinstance(attr.get('dictionary_value_ids'), list):
+            attr['dictionary_value_ids'] = list(dict_ids)
+            if len(dict_ids) > 1:
+                attr.pop('dictionary_value_id', None)
+        elif len(dict_ids) == 1:
+            attr['dictionary_value_id'] = dict_ids[0]
+        else:
+            attr.pop('dictionary_value_id', None)
+            attr['dictionary_value_ids'] = list(dict_ids)
+    if text_values:
+        if len(text_values) == 1 and not str(attr.get('value') or '').strip():
+            attr['value'] = text_values[0]
+        elif len(text_values) > 1 and not str(attr.get('value') or '').strip():
+            attr['value'] = ', '.join(text_values)
+
+
+def _merge_duplicate_attribute_into(base: dict[str, Any], duplicate: dict[str, Any]) -> None:
+    base_values = base.get('values') if isinstance(base.get('values'), list) else []
+    dup_values = duplicate.get('values') if isinstance(duplicate.get('values'), list) else []
+    if not dup_values:
+        return
+    merged = list(base_values)
+    seen = {_attr_value_signature(value) for value in merged}
+    for value in dup_values:
+        signature = _attr_value_signature(value)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        merged.append(copy.deepcopy(value))
+    if not merged:
+        return
+    base['values'] = merged
+    _sync_merged_attribute_scalars(base, merged)
+
+
+def _apply_single_value_to_attr(attr: dict[str, Any], values: list[Any]) -> None:
+    first = copy.deepcopy(values[0])
+    attr['values'] = [first]
+    if isinstance(first, dict):
+        vid = first.get('dictionary_value_id')
+        text = first.get('value')
+        if vid not in (None, '', 0, '0'):
+            attr.pop('dictionary_value_ids', None)
+            attr['dictionary_value_id'] = vid
+            if text not in (None, ''):
+                attr['value'] = str(text)
+        else:
+            attr.pop('dictionary_value_id', None)
+            attr.pop('dictionary_value_ids', None)
+            if text not in (None, ''):
+                attr['value'] = str(text)
+    else:
+        attr.pop('dictionary_value_id', None)
+        attr.pop('dictionary_value_ids', None)
+        if str(first).strip():
+            attr['value'] = str(first)
+
+
+def normalize_attributes_for_storage(attributes, *, ensure_values=True, single_value_ids=None):
     """撤销临时字段（_prefilled/_sourceTitle 等），得到可持久化的归一化属性。
 
-    ensure_values=True 时为有值但缺 values 的属性补齐 values 数组，保证编辑页回显与
-    上架 payload 结构一致；回填比对原始快照时可传 False 以检测旧数据缺失 values。
+    - ensure_values=True 时为有值但缺 values 的属性补齐 values 数组；
+    - 按属性 id 去重合并（保留首次出现位置与首个值顺序），重复同 id 不再随发布增长；
+    - 重复的相同值合并为一个；单值属性（类目 is_collection=0，默认至少包含品牌 85）
+      写回时只保留 1 个值，避免多值脏数据继续扩散；
+    - 回填比对原始快照时可传 ensure_values=False 以检测旧数据缺失 values。
     """
-    result = []
+    result: list[dict[str, Any]] = []
+    index_by_id: dict[str, int] = {}
+    if single_value_ids is None:
+        single_ids = {str(value) for value in KNOWN_SINGLE_VALUE_ATTRIBUTE_IDS}
+    else:
+        single_ids = {str(value) for value in single_value_ids}
     if not isinstance(attributes, list):
         return result
     for attr in attributes:
@@ -1025,7 +1349,24 @@ def normalize_attributes_for_storage(attributes, *, ensure_values=True):
             clean['value'] = clean['sourceValue']
         if ensure_values:
             _ensure_attribute_values_array(clean)
+        attr_id = clean.get('id')
+        if attr_id in (None, ''):
+            result.append(clean)
+            continue
+        key = str(attr_id).strip()
+        if key in index_by_id:
+            _merge_duplicate_attribute_into(result[index_by_id[key]], clean)
+            continue
+        index_by_id[key] = len(result)
         result.append(clean)
+
+    for attr in result:
+        attr_id = attr.get('id')
+        if attr_id in (None, '') or str(attr_id).strip() not in single_ids:
+            continue
+        values = attr.get('values') if isinstance(attr.get('values'), list) else []
+        if len(values) > 1:
+            _apply_single_value_to_attr(attr, values)
     return result
 
 
@@ -1089,7 +1430,11 @@ def map_product_attributes(
     characteristic_added = prepared.get('added') or []
     if product.get('descriptionCategoryId') and product.get('typeId'):
         try:
-            match_attributes_by_name(product, schema, resolve_large_dictionaries=resolve_large_dictionaries)
+            match_attributes_by_name(
+                product, schema,
+                resolve_large_dictionaries=resolve_large_dictionaries,
+                diagnostics=diagnostics,
+            )
         except Exception as exc:  # noqa: BLE001 - 单商品匹配失败记录诊断，不阻断后续
             _log(f'[属性映射] 属性名称匹配失败: {exc}')
             diagnostics.append({
@@ -1098,7 +1443,11 @@ def map_product_attributes(
             })
         try:
             prefill_required_attributes(product, schema)
-            match_attributes_by_name(product, schema, resolve_large_dictionaries=resolve_large_dictionaries)
+            match_attributes_by_name(
+                product, schema,
+                resolve_large_dictionaries=resolve_large_dictionaries,
+                diagnostics=diagnostics,
+            )
         except Exception as exc:  # noqa: BLE001
             _log(f'[属性映射] 必填属性预填失败: {exc}')
             diagnostics.append({
@@ -1154,11 +1503,12 @@ def _merge_built_item_attributes_into_product(product, items):
     return product
 
 
-def persist_product_attributes(session, product, items=None):
+def persist_product_attributes(session, product, items=None, schema=None):
     """把匹配/预填/组装后的最终属性与 characteristics 写回 products 表。
 
     标签按唯一真源同步：有 hashtags/tags 时重写 attributes[23171]（去掉重复/过期项）；
     无业务标签时仅保留单个历史 23171 供旧商品发布回退。
+    属性写回前按 id 去重并按类目 schema 的单值约束收敛，避免重复项随发布增长。
     """
     if not isinstance(product, dict) or not product.get('id'):
         return None
@@ -1170,7 +1520,10 @@ def persist_product_attributes(session, product, items=None):
         catalog_tags.sync_product_tags(product, canonical_tags)
     else:
         catalog_tags.dedupe_tag_attributes(product)
-    stored_attributes = normalize_attributes_for_storage(product.get('attributes'))
+    single_value_ids = _schema_single_value_ids_for_product(schema, product)
+    stored_attributes = normalize_attributes_for_storage(
+        product.get('attributes'), single_value_ids=single_value_ids
+    )
     product['attributes'] = stored_attributes
     characteristics = normalize_characteristics(product.get('characteristics'))
     updates = {'attributes': stored_attributes}
@@ -1183,7 +1536,7 @@ def persist_product_attributes(session, product, items=None):
     return catalog_service.update_product(session, product['id'], updates)
 
 
-def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=True):
+def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=True, *, diagnostics=None):
     """为无 id 的采集属性按名称匹配 Ozon 类目属性（旧 626-768）。"""
     schema = _resolve_schema(schema)
     normalize_collected_color_skus(product, schema)
@@ -1244,6 +1597,37 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
         attr_dict_id = matched_attr.get('dictionary_id')
         attr_name = matched_attr.get('name_zh') or matched_attr.get('name', src_name)
 
+        # 已有有效品牌属性时，不再把无 id 的品牌候选写回成第二个 85；
+        # 特征值与已有品牌冲突时记录诊断供预检/前端提示。
+        if not had_id and str(attr_id).strip() == '85':
+            existing_brand = next(
+                (
+                    other for other in attrs
+                    if isinstance(other, dict) and other is not attr
+                    and _is_brand_attribute(other) and _attr_has_usable_value(other)
+                ),
+                None,
+            )
+            if existing_brand is not None:
+                candidate_sig = _brand_value_signature(attr)
+                existing_sig = _brand_value_signature(existing_brand)
+                if candidate_sig and existing_sig and candidate_sig != existing_sig:
+                    existing_text = _brand_display_value(existing_brand)
+                    _add_attribute_diagnostic(
+                        diagnostics, 'brand_conflict',
+                        f'特征「{src_name}: {src_value}」与已有品牌属性值「{existing_text}」冲突，'
+                        '已保留已有品牌值，且不追加重复的品牌属性',
+                        attributeId=85, title=src_name, value=src_value,
+                        existingValue=existing_text, candidateValue=src_value,
+                    )
+                else:
+                    _log(
+                        f'[属性匹配] 已存在有效品牌属性，忽略重复无 id 品牌候选: '
+                        f'name="{src_name}", value="{str(src_value)[:50]}"'
+                    )
+                attr['_duplicate_brand_candidate'] = True
+                continue
+
         attr['id'] = attr_id
         if not attr.get('name') or attr['name'] != attr_name:
             attr['name'] = attr_name
@@ -1277,6 +1661,14 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
                 matched_ids = list(dict.fromkeys(value['value_id'] for value in matched_values))
                 if matched_ids:
                     attr['sourceValue'] = src_value
+                    # 单值属性（is_collection=0）即使源值拆出多个字典 id，也只保留首个，
+                    # 防止匹配阶段制造出会被 Ozon ERROR_ATTRIBUTE_IS_NOT_COLLECTION 拒绝的多值。
+                    if _schema_is_single_value(matched_attr) and len(matched_ids) > 1:
+                        _log(
+                            f'[属性匹配] 单值属性 {attr_id} 匹配到多个字典值 {matched_ids}，'
+                            f'仅保留首个 {matched_ids[0]}'
+                        )
+                        matched_ids = matched_ids[:1]
                     if matched_attr.get('is_collection') or len(matched_ids) > 1:
                         attr['dictionary_value_ids'] = matched_ids
                         attr['values'] = [{'dictionary_value_id': vid} for vid in matched_ids]
@@ -1300,10 +1692,17 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
             if not had_id:
                 matched_no_id_count += 1
 
-    product['attributes'] = [
-        attr for attr in attrs
-        if not (isinstance(attr, dict) and attr.pop('_invalid_dictionary_value', False))
-    ]
+    cleaned_attrs = []
+    for attr in attrs:
+        if not isinstance(attr, dict):
+            cleaned_attrs.append(attr)
+            continue
+        if attr.pop('_invalid_dictionary_value', False):
+            continue
+        if attr.pop('_duplicate_brand_candidate', False):
+            continue
+        cleaned_attrs.append(attr)
+    product['attributes'] = cleaned_attrs
     promote_product_color_to_skus(product, resolve_dictionary=resolve_large_dictionaries, schema=schema)
     _log(f'[属性匹配] 完成: {matched_no_id_count}/{len(no_id_attrs)} 个无ID属性已匹配')
 
@@ -1319,10 +1718,16 @@ def match_attributes_by_name(product, schema=None, resolve_large_dictionaries=Tr
 # ============================================================================
 
 
-def build_ozon_attributes(product_attrs):
-    """将本地属性格式转换为 Ozon API 要求的 attributes 格式（旧 771-831）。"""
+def build_ozon_attributes(product_attrs, *, single_value_ids=None, conflicts=None):
+    """将本地属性格式转换为 Ozon API 要求的 attributes 格式（旧 771-831）。
+
+    同一属性 id 的多个条目会合并 values 并去重；若提供 ``single_value_ids``
+    （类目 is_collection=0），合并后仍超过 1 个值时会记录到 ``conflicts`` 并打日志，
+    交由 validate_ozon_product_items 判为 invalid 阻断提交。
+    """
     if not isinstance(product_attrs, list):
         return []
+    single_ids = {str(value) for value in single_value_ids} if single_value_ids else set()
 
     by_id = {}
     for attr in product_attrs:
@@ -1361,7 +1766,21 @@ def build_ozon_attributes(product_attrs):
                 if signature not in seen:
                     target['values'].append(value)
                     seen.add(signature)
-    return list(by_id.values())
+    result = list(by_id.values())
+    if single_ids:
+        for attr in result:
+            if str(attr.get('id')) in single_ids and len(attr.get('values') or []) > 1:
+                conflict = {
+                    'attributeId': attr.get('id'),
+                    'values': copy.deepcopy(attr.get('values') or []),
+                }
+                if conflicts is not None:
+                    conflicts.append(conflict)
+                _log(
+                    f'[属性组装] 单值属性 {attr.get("id")} 合并出 {len(attr.get("values") or [])} 个值: '
+                    f'{attr.get("values")}'
+                )
+    return result
 
 
 # ============================================================================
@@ -1369,13 +1788,53 @@ def build_ozon_attributes(product_attrs):
 # ============================================================================
 
 
+def _collect_hashtag_marketing_errors(items) -> list[str]:
+    """预检 23171 标签属性是否残留广告/营销/促销词（不依赖类目 schema）。"""
+    errors: list[str] = []
+    for index, item in enumerate(items or [], start=1):
+        if not isinstance(item, dict):
+            continue
+        prefix = f'item[{index}]'
+        for attr in item.get('attributes') or []:
+            if not isinstance(attr, dict) or not catalog_tags.is_tag_attribute(attr):
+                continue
+            offending = catalog_tags.find_marketing_terms(attr)
+            if offending:
+                errors.append(
+                    f'{prefix} 属性 {catalog_tags.OZON_HASHTAG_ATTRIBUTE_ID} 标签包含营销/促销词'
+                    f'（BR_hashtag_marketing）: {", ".join(offending)}'
+                )
+        for source_index, source in enumerate(item.get('sources') or [], start=1):
+            if not isinstance(source, dict):
+                continue
+            source_prefix = f'{prefix}.sources[{source_index}]'
+            for attr in source.get('attributes') or []:
+                if not isinstance(attr, dict) or not catalog_tags.is_tag_attribute(attr):
+                    continue
+                offending = catalog_tags.find_marketing_terms(attr)
+                if offending:
+                    errors.append(
+                        f'{source_prefix} 属性 {catalog_tags.OZON_HASHTAG_ATTRIBUTE_ID} 标签包含营销/促销词'
+                        f'（BR_hashtag_marketing）: {", ".join(offending)}'
+                    )
+    return errors
+
+
+def _single_value_schema_error(prefix: str, attr_id: Any, attr_schema: dict, values: list) -> str:
+    attr_label = _schema_attr_display_name(attr_schema, attr_id)
+    return (
+        f'{prefix} 单值属性超限：属性 {attr_label}（ID {attr_id}）仅允许填写 1 个值，不能填写多个'
+        f'（当前 {len(values)} 个: {_format_attr_values_preview(values)}）'
+    )
+
+
 def validate_ozon_product_items(product, items, schema=None):
     """Validate assembled items against the target category's live schema.
 
     新版以本地类目库（category.service ORM）为准，缺失时回退 Ozon 类目接口；
-    两者都拿不到 schema 时跳过校验并给出 warning，不阻断发布
-    （发布 worker 不应因可选的 schema 读取失败而失败，Ozon 自身仍会校验；
-    这是与旧版「读取失败即判 invalid」的有意差异，见模块 docstring）。
+    两者都拿不到 schema 时跳过 schema 校验并给出 warning（valid=True/skipped=True），
+    同时显式返回 ``schemaPending=True`` 且 warning 标记「待补类目数据」，不静默视为
+    类目数据完整；23171 营销词检查不依赖 schema，仍会执行并阻断提交。
     """
     schema = _resolve_schema(schema)
     errors = []
@@ -1383,7 +1842,9 @@ def validate_ozon_product_items(product, items, schema=None):
     desc_cat_id = product.get('descriptionCategoryId')
     type_id = product.get('typeId')
     if not desc_cat_id or not type_id:
-        return {'valid': False, 'errors': ['缺少 descriptionCategoryId 或 typeId'], 'warnings': []}
+        return {'valid': False, 'errors': ['缺少 descriptionCategoryId 或 typeId'], 'warnings': [], 'schemaPending': True}
+
+    marketing_errors = _collect_hashtag_marketing_errors(items)
 
     if schema.session is not None:
         try:
@@ -1395,6 +1856,7 @@ def validate_ozon_product_items(product, items, schema=None):
                         'errors': [f'类目 ID 对无效: {pair_result.get("reason", "未知原因")}'],
                         'warnings': [],
                         'category': pair_result,
+                        'schemaPending': False,
                     }
         except Exception as exc:  # noqa: BLE001 - 本地校验异常不应阻断
             warnings.append(f'本地类目校验异常: {exc}')
@@ -1402,26 +1864,36 @@ def validate_ozon_product_items(product, items, schema=None):
     try:
         category_attrs = schema.bilingual_attributes(desc_cat_id, type_id)
     except Exception as exc:
+        warnings.append(f'无法加载 Ozon 类目属性定义，已跳过 schema 校验（待补类目数据）: {exc}')
         return {
-            'valid': True,
-            'errors': [],
-            'warnings': warnings + [f'无法加载 Ozon 类目属性定义，已跳过校验: {exc}'],
+            'valid': not marketing_errors,
+            'errors': marketing_errors,
+            'warnings': warnings,
             'skipped': True,
+            'schemaPending': True,
         }
 
     if not category_attrs:
-        warnings.append('本地类目库与 Ozon 接口都没有该类目属性定义，已跳过 schema 校验')
-        return {'valid': True, 'errors': [], 'warnings': warnings, 'skipped': True}
+        warnings.append('本地类目库与 Ozon 接口都没有该类目属性定义，已跳过 schema 校验（待补类目数据）')
+        return {
+            'valid': not marketing_errors,
+            'errors': marketing_errors,
+            'warnings': warnings,
+            'skipped': True,
+            'schemaPending': True,
+        }
 
     schema_by_id = {
         attr.get('id'): attr
         for attr in category_attrs
         if isinstance(attr, dict) and attr.get('id')
     }
+    schema_by_id_str = {str(key): value for key, value in schema_by_id.items()}
     required_ids = {
         attr_id for attr_id, attr in schema_by_id.items()
         if attr.get('is_required') or attr.get('required')
     }
+    errors.extend(marketing_errors)
 
     for index, item in enumerate(items or [], start=1):
         prefix = f'item[{index}]'
@@ -1448,7 +1920,7 @@ def validate_ozon_product_items(product, items, schema=None):
                 continue
             attr_id = attr['id']
             attr_ids.append(attr_id)
-            attr_schema = schema_by_id.get(attr_id)
+            attr_schema = schema_by_id.get(attr_id) or schema_by_id_str.get(str(attr_id))
             if not attr_schema:
                 warnings.append(f'{prefix} 属性 {attr_id} 不属于当前类目，已忽略风险')
                 continue
@@ -1460,6 +1932,8 @@ def validate_ozon_product_items(product, items, schema=None):
             max_count = int(attr_schema.get('max_value_count') or 0)
             if max_count and len(values) > max_count:
                 errors.append(f'{prefix} 属性 {attr_schema.get("name") or attr_id} 最多允许 {max_count} 个值')
+            if _schema_is_single_value(attr_schema) and len(values) > 1:
+                errors.append(_single_value_schema_error(prefix, attr_id, attr_schema, values))
 
         duplicate_ids = sorted({attr_id for attr_id in attr_ids if attr_ids.count(attr_id) > 1})
         if duplicate_ids:
@@ -1480,7 +1954,7 @@ def validate_ozon_product_items(product, items, schema=None):
                     continue
                 attr_id = attr['id']
                 source_attr_ids.append(attr_id)
-                attr_schema = schema_by_id.get(attr_id)
+                attr_schema = schema_by_id.get(attr_id) or schema_by_id_str.get(str(attr_id))
                 if not attr_schema:
                     warnings.append(f'{source_prefix} 属性 {attr_id} 不属于当前类目')
                     continue
@@ -1491,13 +1965,20 @@ def validate_ozon_product_items(product, items, schema=None):
                     errors.append(
                         f'{source_prefix} 字典属性 {attr_schema.get("name") or attr_id} 缺少 dictionary_value_id'
                     )
+                if _schema_is_single_value(attr_schema) and len(values) > 1:
+                    errors.append(_single_value_schema_error(source_prefix, attr_id, attr_schema, values))
             duplicate_source_ids = sorted({
                 attr_id for attr_id in source_attr_ids if source_attr_ids.count(attr_id) > 1
             })
             if duplicate_source_ids:
                 errors.append(f'{source_prefix} 存在重复属性 ID: {duplicate_source_ids}')
 
-    return {'valid': not errors, 'errors': errors, 'warnings': warnings}
+    return {
+        'valid': not errors,
+        'errors': errors,
+        'warnings': warnings,
+        'schemaPending': False,
+    }
 
 
 # ============================================================================
@@ -2492,6 +2973,8 @@ def _characteristic_is_represented(title, attrs):
     if key in _CHARACTERISTIC_ARTICLE_TITLES or key in _CHARACTERISTIC_COUNTRY_TITLES:
         return True
     ids = {a.get('id') for a in attrs if isinstance(a, dict) and a.get('id')}
+    if key in _CHARACTERISTIC_BRAND_TITLES:
+        return 85 in ids or any(isinstance(a, dict) and _is_brand_attribute(a) for a in attrs)
     if key in _CHARACTERISTIC_TYPE_TITLES:
         return 8229 in ids
     if key in _CHARACTERISTIC_ANTISTRESS_TITLES:
@@ -2667,6 +3150,8 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         price_str = str(raw_p or '')
         old_price_str = str(raw_op or '') if f_old_price > f_price else ''
 
+    single_value_ids = _schema_single_value_ids_for_product(schema, product)
+    attribute_conflicts: list[dict[str, Any]] = []
     item = {
         'name': cleaned_title,
         'offer_id': first_sku_code or str(product.get('id', '')),
@@ -2683,7 +3168,11 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         'depth': depth,
         'primary_image': primary_image,
         'images': images,
-        'attributes': build_ozon_attributes(product_attrs),
+        'attributes': build_ozon_attributes(
+            product_attrs,
+            single_value_ids=single_value_ids,
+            conflicts=attribute_conflicts,
+        ),
     }
 
     if old_price_str:
