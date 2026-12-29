@@ -50,6 +50,12 @@ export interface RichContentMeta {
   templateName?: string
   templateKind?: string
   imageSource?: string
+  replacement?: boolean
+  replaced?: {
+    status?: string
+    digest?: string
+    blockCount?: number
+  }
   model?: {
     provider?: string
     model?: string
@@ -258,6 +264,7 @@ export interface EnrichmentSuggestion {
   attributeId?: number
   preview?: RichContentPreview | null
   richMeta?: RichContentMeta | null
+  replacement?: boolean
 }
 
 export interface EnrichmentNote {
@@ -294,6 +301,7 @@ export interface EnrichmentJob {
     allowRewriteTitle?: boolean
     allowRewriteDescription?: boolean
     allowRichContent?: boolean
+    allowReplaceRichContent?: boolean
     allowAi?: boolean
     optimizeTitle?: boolean
     optimizeDescription?: boolean
@@ -388,6 +396,7 @@ export interface EnrichmentApplyResult {
   scoreBefore?: number
   scoreAfter?: number
   currentBaseHash?: string
+  replacedRichContent?: boolean
 }
 
 export function collectScoreColor(score: number | null | undefined): string {
@@ -418,6 +427,10 @@ export function scoreOptimizeActionLabel(kind: string): string {
     extend_description: '优化描述（extend_description）',
     add_rich_content: '生成富内容（add_rich_content）',
     fill_attributes: '补全属性（fill_attributes）',
+    rewrite_title: '改写已有标题（rewrite_title）',
+    rewrite_description: '改写已有描述（rewrite_description）',
+    generate_rich_content: '生成富内容（generate_rich_content）',
+    replace_rich_content: '替换已有副内容（replace_rich_content）',
   } as Record<string, string>)[kind] || kind
 }
 

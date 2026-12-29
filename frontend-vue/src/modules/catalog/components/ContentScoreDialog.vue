@@ -25,7 +25,6 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'open-enrichment', productId: string): void
-  (e: 'optimize-score', productId: string): void
 }>()
 
 const tone = computed(() => collectScoreTone(props.card?.score))
@@ -52,10 +51,6 @@ const showMidRangeTextNote = computed(() => {
 function openRichEnrichment() {
   if (!props.product) return
   emit('open-enrichment', props.product.id)
-}
-function openScoreOptimize() {
-  if (!props.product) return
-  emit('optimize-score', props.product.id)
 }
 
 function groupGaps(key: string): CollectScoreGap[] {
@@ -150,11 +145,8 @@ function gapClass(gap: CollectScoreGap): string[] {
                   <span v-if="gap.blocked" class="gap-blocked">{{ gap.blocked }}</span>
                   <div v-if="isRichGap(gap)" class="gap-rich-entry">
                     <span class="gap-rich-hint">
-                      用商品原图与俄语卖点生成 Ozon V03 富内容草稿，审核后应用可补齐此缺口（+12.5 分）。
+                      用商品原图与俄语卖点生成 Ozon V03 富内容草稿，审核后应用可补齐此缺口（+12.5 分）；点击下方「AI 丰富信息」生成。
                     </span>
-                    <button type="button" class="gap-rich-btn" @click="openRichEnrichment">
-                      用 AI 丰富信息生成富内容
-                    </button>
                   </div>
                 </li>
               </ul>
@@ -228,9 +220,9 @@ function gapClass(gap: CollectScoreGap): string[] {
         <button
           v-if="product"
           type="button"
-          class="btn primary score-optimize-btn"
-          @click="openScoreOptimize"
-        >一键优化评分缺口</button>
+          class="btn primary score-enrich-btn"
+          @click="openRichEnrichment"
+        >AI 丰富信息</button>
       </footer>
     </section>
   </div>

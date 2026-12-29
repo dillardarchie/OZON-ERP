@@ -32,29 +32,29 @@ import {
 const props = withDefaults(defineProps<{
   visible: boolean
   productIds: string[]
-  mode?: 'manual' | 'score'
 }>(), {
   productIds: () => [],
-  mode: 'manual',
 })
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'applied'): void
 }>()
 
-type Phase = 'setup' | 'preflight' | 'running' | 'review'
+type Phase = 'setup' | 'running' | 'review'
 
 const phase = ref<Phase>('setup')
-const isScoreMode = computed(() => props.mode === 'score')
-const dialogTitle = computed(() => (isScoreMode.value ? '一键优化评分缺口' : 'AI 丰富信息'))
+const dialogTitle = 'AI 丰富信息'
 const plan = ref<ScoreOptimizePlan | null>(null)
 const planLoading = ref(false)
+const planError = ref('')
 const notice = ref('')
 let planSeq = 0
 const allowRewriteTitle = ref(false)
 const allowRewriteDescription = ref(false)
 const allowRichContent = ref(true)
-// 副内容模板：手动「AI 丰富信息」与「一键优化评分缺口」共用同一选择；
+// 副内容「不为空也能替换」：默认关闭；仅在生成富内容开启时生效。
+const allowReplaceRichContent = ref(false)
+// 副内容模板：统一弹窗共用同一选择（含单商品与批量）；
 // 跨弹窗重开保留选择（模板仍存在时），模板被删除/恢复默认后自动回退默认模板。
 const richTemplates = ref<RichTemplate[]>(FALLBACK_RICH_TEMPLATES.map(row => ({ ...row })))
 const selectedRichTemplateId = ref(DEFAULT_RICH_TEMPLATE_ID)
@@ -120,10 +120,11 @@ function resetApplyState() {
 function resetForOpen() {
   stopPolling()
   planSeq++
-  phase.value = isScoreMode.value ? 'preflight' : 'setup'
+  phase.value = 'setup'
   allowRewriteTitle.value = false
   allowRewriteDescription.value = false
   allowRichContent.value = true
+  allowReplaceRichContent.value = false
   templateManagerOpen.value = false
   job.value = null
   jobId.value = ''
@@ -133,13 +134,14 @@ function resetForOpen() {
   notice.value = ''
   plan.value = null
   planLoading.value = false
+  planError.value = ''
   selection.value = {}
   resetApplyState()
   const loadSeq = ++templateLoadSeq
   void (async () => {
     await loadRichTemplates(loadSeq)
     if (loadSeq !== templateLoadSeq || !props.visible) return
-    if (isScoreMode.value) void loadScorePlan()
+    void loadScorePlan()
   })()
 }
 
@@ -182,14 +184,21 @@ function onTemplatesUpdated(list: RichTemplate[]) {
   richTemplates.value = list
   richTemplatesError.value = ''
   ensureSelectedTemplateValid()
-  if (selectedRichTemplateId.value !== previous && isScoreMode.value && phase.value === 'preflight' && !job.value) {
+  if (selectedRichTemplateId.value !== previous && phase.value === 'setup' && !job.value) {
+    void loadScorePlan()
+  }
+}
+
+function onOptionsChanged() {
+  if (!allowRichContent.value) allowReplaceRichContent.value = false
+  if (phase.value === 'setup' && !job.value && props.visible) {
     void loadScorePlan()
   }
 }
 
 function onTemplateChange() {
   ensureSelectedTemplateValid()
-  if (isScoreMode.value && phase.value === 'preflight' && !job.value && plan.value && !planLoading.value) {
+  if (phase.value === 'setup' && !job.value && props.visible) {
     void loadScorePlan()
   }
 }
@@ -202,6 +211,16 @@ function selectedRichTemplateOption(): string {
   return selectedRichTemplateId.value || DEFAULT_RICH_TEMPLATE_ID
 }
 
+function planOptionsRequest(): Record<string, unknown> {
+  return {
+    allowRewriteTitle: allowRewriteTitle.value,
+    allowRewriteDescription: allowRewriteDescription.value,
+    allowRichContent: allowRichContent.value,
+    allowReplaceRichContent: Boolean(allowRichContent.value && allowReplaceRichContent.value),
+    richTemplateId: selectedRichTemplateOption(),
+  }
+}
+
 async function loadScorePlan() {
   const ids = [...new Set(props.productIds.filter(Boolean))]
   if (!ids.length) {
@@ -210,13 +229,13 @@ async function loadScorePlan() {
   }
   const seq = ++planSeq
   planLoading.value = true
-  error.value = ''
+  planError.value = ''
   notice.value = ''
   try {
     const response = await http.post<ScoreOptimizePlan>('/api/catalog/score-optimize', {
       productIds: ids,
       dryRun: true,
-      options: { richTemplateId: selectedRichTemplateOption() },
+      options: planOptionsRequest(),
     })
     if (seq !== planSeq) return
     const data = response.data
@@ -231,7 +250,8 @@ async function loadScorePlan() {
     if (!data.runnable && data.reason) notice.value = data.reason
   } catch (e) {
     if (seq !== planSeq) return
-    error.value = `计算评分缺口失败：${(e as Error).message}`
+    plan.value = null
+    planError.value = `评分预估暂不可用：${(e as Error).message}（仍可直接开始生成）`
   } finally {
     if (seq === planSeq) planLoading.value = false
   }
@@ -319,54 +339,14 @@ async function pollJob() {
   }
 }
 
-async function startScoreOptimize(ids: string[]) {
-  starting.value = true
-  error.value = ''
-  notice.value = ''
-  resetApplyState()
-  try {
-    const response = await http.post<ScoreOptimizePlan>('/api/catalog/score-optimize', {
-      productIds: ids,
-      dryRun: false,
-      options: { richTemplateId: selectedRichTemplateOption() },
-    })
-    const data = response.data
-    if (!data || typeof data !== 'object') throw new Error('后端未返回任务信息')
-    plan.value = data
-    if (!data.started || !(data.jobId || data.job?.id)) {
-      phase.value = 'preflight'
-      job.value = null
-      jobId.value = ''
-      notice.value = data.reason || '所选商品已达标或暂无可自动执行的评分缺口'
-      return
-    }
-    jobId.value = data.jobId || data.job?.id || ''
-    job.value = data.job || null
-    syncSelection(job.value)
-    phase.value = 'running'
-    await pollJob()
-  } catch (e) {
-    error.value = `创建评分优化任务失败：${(e as Error).message}`
-    phase.value = 'preflight'
-    job.value = null
-    jobId.value = ''
-  } finally {
-    starting.value = false
-  }
-}
-
 async function start() {
   if (starting.value) return
   const ids = [...new Set(props.productIds.filter(Boolean))]
   if (!ids.length) {
-    toast(isScoreMode.value ? '请先选择要优化评分的商品' : '请先选择要丰富信息的商品', 'info')
+    toast('请先选择要丰富信息的商品', 'info')
     return
   }
   stopPolling()
-  if (isScoreMode.value) {
-    await startScoreOptimize(ids)
-    return
-  }
   starting.value = true
   error.value = ''
   resetApplyState()
@@ -379,6 +359,7 @@ async function start() {
       allowRewriteTitle: allowRewriteTitle.value,
       allowRewriteDescription: allowRewriteDescription.value,
       allowRichContent: allowRichContent.value,
+      allowReplaceRichContent: Boolean(allowRichContent.value && allowReplaceRichContent.value),
     }
     if (allowRichContent.value) {
       options.richTemplateId = selectedRichTemplateOption()
@@ -431,23 +412,38 @@ function buildApplyItems() {
     productId: string
     baseHash: string
     selections: Array<{ key: string; value: unknown }>
+    allowReplaceRichContent?: boolean
   }> = []
+  const jobAllowsReplace = Boolean(job.value?.options?.allowReplaceRichContent)
   for (const item of job.value?.items || []) {
     const chosen = (item.suggestions || []).filter(s => isSelected(item.productId, s.key))
     if (!chosen.length) continue
-    items.push({
+    const entry: {
+      productId: string
+      baseHash: string
+      selections: Array<{ key: string; value: unknown }>
+      allowReplaceRichContent?: boolean
+    } = {
       productId: item.productId,
       baseHash: item.baseHash || '',
       selections: chosen.map(s => ({ key: s.key, value: s.value })),
-    })
+    }
+    // 仅当本次选中的富内容建议确为“允许替换”生成时，才在应用请求中携带替换授权。
+    const replacesRich = chosen.some(s => isRichSuggestion(s) && Boolean(s.replacement || s.richMeta?.replacement))
+    if (jobAllowsReplace && replacesRich) entry.allowReplaceRichContent = true
+    items.push(entry)
   }
   return items
 }
 
 const pendingApplyItems = computed(() => buildApplyItems())
+const pendingReplaceCount = computed(() => (
+  pendingApplyItems.value.filter(item => item.allowReplaceRichContent).length
+))
 const batchApplySummary = computed(() => ({
   productCount: pendingApplyItems.value.length,
   suggestionCount: pendingApplyItems.value.reduce((sum, item) => sum + item.selections.length, 0),
+  replaceCount: pendingReplaceCount.value,
 }))
 const resultByProductId = computed(() => {
   const map: Record<string, EnrichmentApplyResult> = {}
@@ -657,6 +653,9 @@ function suggestionAfter(s: EnrichmentSuggestion): string {
 function isRichSuggestion(s: EnrichmentSuggestion): boolean {
   return s.field === 'richContent' || s.key === 'richContent'
 }
+function isRichReplacement(s: EnrichmentSuggestion): boolean {
+  return isRichSuggestion(s) && Boolean(s.replacement || s.richMeta?.replacement)
+}
 function richBlockUrl(url: string | undefined): string {
   const trimmed = (url || '').trim()
   return /^https?:\/\//i.test(trimmed) ? trimmed : ''
@@ -725,11 +724,8 @@ function close() {
       <header class="dialog-head">
         <div class="head-text">
           <h2>{{ dialogTitle }}</h2>
-          <p v-if="isScoreMode" class="dialog-sub">
-            已选 {{ productCount }} 个采集箱商品 · 按评分缺口生成对应草稿 · 审核后才写入，不自动应用、不发布<template v-if="isBatch"> · 完成后可一键应用全部</template>
-          </p>
-          <p v-else class="dialog-sub">
-            已选 {{ productCount }} 个采集箱商品 · 默认仅补全缺失项 · 审核后才写入，不自动发布、不写线上商品<template v-if="isBatch"> · 完成后可一键应用全部</template>
+          <p class="dialog-sub">
+            已选 {{ productCount }} 个采集箱商品 · 默认仅补全缺失项 · 评分预估只读，审核后才写入，不自动发布、不写线上商品<template v-if="isBatch"> · 完成后可一键应用全部</template>
           </p>
         </div>
         <button type="button" class="icon-close" aria-label="关闭" title="关闭" @click="close">×</button>
@@ -746,119 +742,58 @@ function close() {
           >重试查询</button>
         </div>
 
-        <section v-if="phase === 'preflight' && !job" class="score-plan" aria-label="评分缺口优化预估">
-          <div class="rich-template-field score-rich-template-field">
-            <label class="rich-template-label" for="score-rich-template-select">副内容生成模板</label>
-            <div class="rich-template-control">
-              <select
-                id="score-rich-template-select"
-                v-model="selectedRichTemplateId"
-                class="rich-template-select"
-                aria-label="副内容生成模板"
-                :disabled="richTemplatesLoading"
-                @change="onTemplateChange"
-              >
-                <option v-for="tpl in richTemplates" :key="tpl.id" :value="tpl.id">
-                  {{ tpl.name }}{{ tpl.builtin ? '' : '（自定义）' }}
-                </option>
-              </select>
-              <button type="button" class="mini-btn manage-templates-btn" @click="openTemplateManager">管理模板</button>
-            </div>
-            <p v-if="selectedRichTemplateSummary" class="rich-template-desc">{{ selectedRichTemplateSummary }}</p>
-            <p v-if="selectedRichTemplateIsTextOnly" class="rich-template-hint text-only-hint">
-              纯文字模板：不选图、不调用视觉模型（vision），无图商品也可生成。
-            </p>
-            <p v-if="richTemplatesError" class="rich-template-error">
-              模板列表加载失败：{{ richTemplatesError }}（已使用内置模板兜底）
-            </p>
-          </div>
-          <div v-if="planLoading" class="plan-loading">正在计算评分缺口与预计增益…</div>
-          <template v-else-if="plan">
-            <div class="option-note">
-              {{ plan.note || '预计增益按采集箱内容评分规则本地估算（未上架预估，非 Ozon 官方评分）；生成后需人工审核应用。' }}
-            </div>
-            <div class="plan-summary">
-              <span>预计总增益 <strong class="plan-gain">+{{ formatCollectScore(plan.expectedGain) }} 分</strong></span>
-              <span>可优化 {{ plan.runnable }} / {{ plan.total }} 个商品</span>
-              <span v-if="plan.skippedCount">跳过 {{ plan.skippedCount }}</span>
-              <span v-if="plan.blockedCount">阻断/需人工 {{ plan.blockedCount }} 项</span>
-              <span class="plan-official">officialScoring: false（未上架预估）</span>
-            </div>
-            <div v-if="!plan.runnable" class="plan-empty" role="status">
-              <strong>{{ plan.reason || '所选商品已达标或暂无可自动执行的评分缺口' }}</strong>
-              <span>本次不会调用 AI、不会写库；阻断项与手工缺口见下方说明。</span>
-            </div>
-            <div v-if="notice" class="plan-notice" role="status">{{ notice }}</div>
-            <div v-if="plan.missingIds && plan.missingIds.length" class="plan-missing">
-              未找到商品：{{ plan.missingIds.join('、') }}
-            </div>
-            <article
-              v-for="item in plan.items"
-              :key="item.productId"
-              class="plan-item"
-              :data-product-id="item.productId"
-              :data-skipped="item.skipped ? 'true' : 'false'"
-            >
-              <div class="item-head">
-                <span class="status-badge" :class="item.skipped ? 'status-skipped' : 'status-success'">
-                  {{ item.skipped ? '已跳过' : '可优化' }}
-                </span>
-                <span class="item-title" :title="item.title || item.productId">{{ item.title || item.productId }}</span>
-                <span class="item-id">{{ item.productId }}</span>
-                <span class="item-score">
-                  预估分 {{ formatCollectScore(item.scoreBefore) }} → {{ formatCollectScore(item.scoreAfterEstimate) }}
-                  <em v-if="Number(item.plannedGain) > 0" class="gain">+{{ formatCollectScore(item.plannedGain) }}</em>
-                </span>
-              </div>
-              <div v-if="item.actions.length" class="plan-actions">
-                <span v-for="action in item.actions" :key="action" class="action-chip">{{ scoreOptimizeActionLabel(action) }}</span>
-              </div>
-              <div v-if="item.skipped" class="item-reason">
-                已跳过：{{ item.reason || '暂无可自动执行的评分缺口' }}
-              </div>
-              <details
-                v-if="(item.blocked && item.blocked.length) || (item.blockers && item.blockers.length)"
-                class="plan-blocked"
-                open
-              >
-                <summary>阻断 / 需人工项（{{ (item.blocked?.length || 0) + (item.blockers?.length || 0) }}）</summary>
-                <ul>
-                  <li v-for="(reason, idx) in item.blockers || []" :key="`blocker-${idx}`">{{ reason }}</li>
-                  <li v-for="gap in item.blocked || []" :key="gap.id">
-                    {{ gap.label || gap.id }}
-                    <span v-if="Number(gap.deltaPoints) > 0">（+{{ formatCollectScore(gap.deltaPoints) }} 分）</span>
-                    — {{ gap.reason }}
-                  </li>
-                </ul>
-              </details>
-            </article>
-          </template>
-        </section>
-
         <section v-if="phase === 'setup' && !job" class="enrich-options">
           <div class="option-note">
             默认只补全缺失内容：不会覆盖已有有效标题、描述和属性值；营销词标签会被清理且绝不写回。
             AI 建议会校验原文引用、本地字典值与类型，缺少证据时跳过；所有变更需你勾选后才会应用。
           </div>
           <label class="option-row">
-            <input v-model="allowRewriteTitle" type="checkbox" class="rewrite-title-toggle" />
+            <input
+              v-model="allowRewriteTitle"
+              type="checkbox"
+              class="rewrite-title-toggle"
+              @change="onOptionsChanged"
+            />
             <span>
               <strong>允许改写已有标题</strong>
               <small>默认关闭；开启后仅为已有正常标题生成改写草稿，仍需人工审核勾选。</small>
             </span>
           </label>
           <label class="option-row">
-            <input v-model="allowRewriteDescription" type="checkbox" class="rewrite-desc-toggle" />
+            <input
+              v-model="allowRewriteDescription"
+              type="checkbox"
+              class="rewrite-desc-toggle"
+              @change="onOptionsChanged"
+            />
             <span>
               <strong>允许改写已有描述</strong>
               <small>默认关闭；开启后仅为已达标的描述生成改写草稿，仍需人工审核勾选。</small>
             </span>
           </label>
           <label class="option-row">
-            <input v-model="allowRichContent" type="checkbox" class="allow-rich-toggle" />
+            <input
+              v-model="allowRichContent"
+              type="checkbox"
+              class="allow-rich-toggle"
+              @change="onOptionsChanged"
+            />
             <span>
               <strong>生成富内容（图文描述）</strong>
               <small>无富内容时用商品原图与俄语卖点生成 Ozon V03 图文；已有有效富内容不覆盖。</small>
+            </span>
+          </label>
+          <label class="option-row replace-rich-option" :class="{ disabled: !allowRichContent }">
+            <input
+              v-model="allowReplaceRichContent"
+              type="checkbox"
+              class="replace-rich-toggle"
+              :disabled="!allowRichContent"
+              @change="onOptionsChanged"
+            />
+            <span>
+              <strong>已有副内容也替换（不为空也能替换）</strong>
+              <small>默认关闭；开启后即使商品已有有效副内容，也按所选模板生成新的富内容建议（标记为替换）；需人工审核并勾选应用后才会覆盖旧副内容。</small>
             </span>
           </label>
           <div v-if="allowRichContent" class="rich-template-field manual-rich-template-field">
@@ -885,9 +820,69 @@ function close() {
               模板列表加载失败：{{ richTemplatesError }}（已使用内置模板兜底）
             </p>
           </div>
+          <section class="score-plan unified-plan" aria-label="评分缺口优化预估">
+            <div class="plan-title">评分缺口预估（只读摘要）</div>
+            <div v-if="planError" class="plan-error" role="status">{{ planError }}</div>
+            <div v-else-if="planLoading" class="plan-loading">正在计算评分缺口与预计增益…</div>
+            <template v-else-if="plan">
+              <div class="option-note">
+                {{ plan.note || '预计增益按采集箱内容评分规则本地估算（未上架预估，非 Ozon 官方评分）；生成后需人工审核应用。' }}
+              </div>
+              <div class="plan-summary">
+                <span>预计总增益 <strong class="plan-gain">+{{ formatCollectScore(plan.expectedGain) }} 分</strong></span>
+                <span>可优化 {{ plan.runnable }} / {{ plan.total }} 个商品</span>
+                <span v-if="plan.skippedCount">跳过 {{ plan.skippedCount }}</span>
+                <span v-if="plan.blockedCount">阻断/需人工 {{ plan.blockedCount }} 项</span>
+                <span class="plan-official">officialScoring: false（未上架预估）</span>
+              </div>
+              <div v-if="notice" class="plan-notice" role="status">{{ notice }}</div>
+              <div v-if="plan.missingIds && plan.missingIds.length" class="plan-missing">
+                未找到商品：{{ plan.missingIds.join('、') }}
+              </div>
+              <article
+                v-for="item in plan.items"
+                :key="item.productId"
+                class="plan-item"
+                :data-product-id="item.productId"
+                :data-skipped="item.skipped ? 'true' : 'false'"
+              >
+                <div class="item-head">
+                  <span class="status-badge" :class="item.skipped ? 'status-skipped' : 'status-success'">
+                    {{ item.skipped ? '已跳过' : '可优化' }}
+                  </span>
+                  <span class="item-title" :title="item.title || item.productId">{{ item.title || item.productId }}</span>
+                  <span class="item-id">{{ item.productId }}</span>
+                  <span class="item-score">
+                    预估分 {{ formatCollectScore(item.scoreBefore) }} → {{ formatCollectScore(item.scoreAfterEstimate) }}
+                    <em v-if="Number(item.plannedGain) > 0" class="gain">+{{ formatCollectScore(item.plannedGain) }}</em>
+                  </span>
+                </div>
+                <div v-if="item.actions.length" class="plan-actions">
+                  <span v-for="action in item.actions" :key="action" class="action-chip">{{ scoreOptimizeActionLabel(action) }}</span>
+                </div>
+                <div v-if="item.skipped" class="item-reason">
+                  已跳过：{{ item.reason || '暂无可自动执行的评分缺口' }}
+                </div>
+                <details
+                  v-if="(item.blocked && item.blocked.length) || (item.blockers && item.blockers.length)"
+                  class="plan-blocked"
+                >
+                  <summary>阻断 / 需人工项（{{ (item.blocked?.length || 0) + (item.blockers?.length || 0) }}）</summary>
+                  <ul>
+                    <li v-for="(reason, idx) in item.blockers || []" :key="`blocker-${idx}`">{{ reason }}</li>
+                    <li v-for="gap in item.blocked || []" :key="gap.id">
+                      {{ gap.label || gap.id }}
+                      <span v-if="Number(gap.deltaPoints) > 0">（+{{ formatCollectScore(gap.deltaPoints) }} 分）</span>
+                      — {{ gap.reason }}
+                    </li>
+                  </ul>
+                </details>
+              </article>
+            </template>
+          </section>
           <div class="option-tips">
             <p>属性补全：按本地类目字典与原文特征精确匹配；重量/尺寸/认证/国家/厂商/型号等受保护字段不自动补全。</p>
-            <p>描述目标：缺失或不足 101 字符时生成 101–500 字符俄语描述；富内容（richContent）按需生成 Ozon V03 图文草稿（已有有效富内容默认保留不覆盖），需人工审核后应用。</p>
+            <p>描述目标：缺失或不足 101 字符时生成 101–500 字符俄语描述；富内容（richContent）按需生成 Ozon V03 图文草稿（已有有效富内容默认保留不覆盖，勾选“已有副内容也替换”后可生成替换草稿），需人工审核后应用。</p>
             <p>图片/视频生成待接入影策，本功能不生成媒体。</p>
           </div>
         </section>
@@ -1072,6 +1067,7 @@ function close() {
                     </label>
                     <span class="source-badge" :class="`source-${s.source}`">{{ enrichmentSourceLabel(s.source) }}</span>
                     <span class="safe-badge" :class="{ safe: s.safe }">{{ s.safe ? '安全项' : '需人工复核' }}</span>
+                    <span v-if="isRichReplacement(s)" class="replace-badge">将替换已有副内容</span>
                     <span v-if="s.key.startsWith('attribute:')" class="attr-id">{{ s.key.replace('attribute:', '属性 #') }}</span>
                   </div>
                   <div class="suggestion-diff">
@@ -1090,9 +1086,13 @@ function close() {
                       <span class="rich-tag">Ozon V03 · {{ richLayoutLabel(s.preview?.layout || s.richMeta?.layout) }}</span>
                       <span>块数 {{ richBlockCount(s) }}</span>
                       <span>原图 {{ richImageCount(s) }} 张</span>
+                      <span v-if="isRichReplacement(s)" class="rich-replace-tag">替换已有副内容</span>
                       <span v-if="richModelText(s)" class="rich-model">模型 {{ richModelText(s) }}</span>
                     </div>
                     <div v-if="richDegradeText(s)" class="rich-degrade">降级原因：{{ richDegradeText(s) }}</div>
+                    <div v-if="isRichReplacement(s)" class="rich-replace-hint">
+                      应用并确认后将覆盖商品已有有效富内容<template v-if="s.richMeta?.replaced?.digest">（原摘要 {{ String(s.richMeta.replaced.digest).slice(0, 12) }}…）</template>；需人工勾选后才会应用。
+                    </div>
                     <ol v-if="s.preview?.blocks?.length" class="rich-blocks">
                       <li v-for="(block, idx) in s.preview.blocks" :key="idx" class="rich-block">
                         <div v-if="richBlockUrl(block.url)" class="rich-thumb">
@@ -1180,6 +1180,7 @@ function close() {
                 <strong>{{ result.productId }}</strong>
                 已应用 {{ (result.appliedKeys || []).length }} 项（{{ (result.appliedKeys || []).join('、') }}）；
                 预估分 {{ formatCollectScore(result.scoreBefore) }} → {{ formatCollectScore(result.scoreAfter) }}
+                <span v-if="result.replacedRichContent" class="replace-note">（已替换已有副内容）</span>
               </template>
               <template v-else>
                 <strong>{{ result.productId }}</strong>
@@ -1200,24 +1201,15 @@ function close() {
       </div>
 
       <footer class="dialog-foot">
-        <template v-if="phase === 'preflight'">
-          <span class="foot-hint">预估只读，不调用 AI、不写库；开始后生成草稿，仍需审核确认应用</span>
-          <button type="button" class="btn" @click="close">取消</button>
-          <button
-            type="button"
-            class="btn primary enrich-start"
-            :disabled="starting || planLoading || !plan || !plan.runnable"
-            @click="start"
-          >{{ starting ? '正在创建任务…' : plan && plan.runnable ? `开始生成（+${formatCollectScore(plan.expectedGain)} 分预估）` : '开始生成' }}</button>
-        </template>
-        <template v-else-if="phase === 'setup' && !job">
+        <template v-if="phase === 'setup' && !job">
+          <span class="foot-hint">评分预估只读，不调用 AI、不写库；开始后生成草稿，仍需审核确认应用</span>
           <button type="button" class="btn" @click="close">取消</button>
           <button
             type="button"
             class="btn primary enrich-start"
             :disabled="starting || !productCount"
             @click="start"
-          >{{ starting ? '正在创建任务…' : '开始生成' }}</button>
+          >{{ starting ? '正在创建任务…' : plan && Number(plan.expectedGain) > 0 ? `开始生成（预计 +${formatCollectScore(plan.expectedGain)} 分）` : '开始生成' }}</button>
         </template>
         <template v-else-if="phase === 'running'">
           <span class="foot-hint">任务在后台运行，关闭窗口不会终止任务</span>
@@ -1250,6 +1242,9 @@ function close() {
           <p>
             将应用 <strong>{{ batchApplySummary.productCount }}</strong> 个商品，共
             <strong>{{ batchApplySummary.suggestionCount }}</strong> 条建议。
+          </p>
+          <p v-if="pendingReplaceCount > 0" class="confirm-replace">
+            其中 <strong>{{ pendingReplaceCount }}</strong> 个商品将替换已有副内容：应用后将用本次审核通过的新 V03 富内容覆盖商品已有有效富内容。
           </p>
           <p class="confirm-warning">
             仅写回采集箱草稿，不自动发布、不改线上商品；每个商品按各自 baseHash 校验，冲突或失败不影响其他商品。
@@ -1298,6 +1293,13 @@ function close() {
 .option-row input{margin-top:2px;cursor:pointer}
 .option-row strong{display:block;font-size:13px;color:#1f2d3d;font-weight:600}
 .option-row small{display:block;margin-top:3px;font-size:12px;color:#8492a6;line-height:1.5}
+.option-row.disabled{background:#f5f6f8;cursor:not-allowed;opacity:.72}
+.option-row.disabled input{cursor:not-allowed}
+.replace-rich-option{border-color:#f3dfc4;background:#fffcf7}
+.replace-rich-option.disabled{background:#f5f6f8;border-color:#e4e8ee}
+.unified-plan{margin-top:4px;padding-top:10px;border-top:1px dashed #e4e8ee}
+.plan-title{font-size:13px;font-weight:700;color:#1f2d3d}
+.plan-error{padding:9px 12px;border-radius:6px;background:#fdf6ec;border:1px solid #faecd8;color:#9a5b00;font-size:12.5px;line-height:1.6}
 .option-tips{font-size:12px;color:#8492a6;line-height:1.7;padding:2px 2px 0}
 .option-tips p{margin:0}
 .rich-template-field{border:1px solid #dbe7f7;border-radius:7px;padding:9px 11px;background:#f7fbff;display:flex;flex-direction:column;gap:5px}
@@ -1342,6 +1344,7 @@ function close() {
 .source-badge.source-cleanup{background:#fdf6ec;color:#8a5a00}
 .safe-badge{padding:1px 7px;border-radius:8px;font-size:11px;background:#f4f4f5;color:#909399}
 .safe-badge.safe{background:#f0f9eb;color:#16803c}
+.replace-badge{padding:1px 7px;border-radius:8px;font-size:11px;font-weight:600;background:#fdf6ec;color:#b36b00;border:1px solid #f3dfc4}
 .attr-id{font-size:11px;color:#a3aebd}
 .suggestion-diff{display:flex;align-items:stretch;gap:8px;margin-top:7px}
 .diff-col{flex:1;min-width:0;border-radius:5px;padding:6px 8px;background:#fff;border:1px solid #ebeef5}
@@ -1354,7 +1357,10 @@ function close() {
 .rich-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:#5a6a7d}
 .rich-tag{padding:1px 7px;border-radius:8px;background:#eef4fe;color:#365a8f;font-weight:600}
 .rich-model{color:#8492a6}
+.rich-replace-tag{padding:1px 7px;border-radius:8px;background:#fdf6ec;color:#b36b00;font-weight:600;border:1px solid #f3dfc4}
 .rich-degrade{margin-top:5px;font-size:11.5px;color:#9a5b00;background:#fdf6ec;border-radius:4px;padding:4px 7px;line-height:1.5}
+.rich-replace-hint{margin-top:6px;font-size:11.5px;color:#9a5b00;background:#fff8ee;border:1px solid #f3dfc4;border-radius:4px;padding:4px 7px;line-height:1.55}
+.replace-note{color:#b36b00;font-weight:600}
 .rich-blocks{list-style:decimal;margin:8px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:7px}
 .rich-block{display:flex;gap:8px;align-items:flex-start;min-width:0}
 .rich-thumb{width:58px;height:58px;flex-shrink:0;border-radius:4px;overflow:hidden;background:#f5f7fa;border:1px solid #e4e8ee}
@@ -1451,6 +1457,8 @@ function close() {
 .apply-confirm h3{margin:0 0 8px;font-size:15px;color:#1f2d3d}
 .apply-confirm p{margin:0 0 8px;font-size:12.5px;color:#5a6a7d;line-height:1.6}
 .apply-confirm .confirm-warning{padding:8px 10px;border-radius:6px;background:#fdf6ec;border:1px solid #faecd8;color:#9a5b00}
+.apply-confirm .confirm-replace{padding:8px 10px;border-radius:6px;background:#fff4e5;border:1px solid #f3c98b;color:#9a5200;font-weight:600}
+.apply-confirm .confirm-replace strong{color:#b45300}
 .apply-confirm .confirm-muted{color:#8492a6;font-size:12px}
 .confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 </style>

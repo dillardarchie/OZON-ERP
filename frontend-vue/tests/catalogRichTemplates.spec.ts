@@ -95,7 +95,7 @@ describe('采集箱副内容模板选择与模板管理', () => {
 
     wrapper = mount(EnrichmentDialog, {
       attachTo: document.body,
-      props: { visible: false, productIds: ['p1'], mode: 'manual' },
+      props: { visible: false, productIds: ['p1'] },
     })
     await wrapper.setProps({ visible: true })
     await flushPromises()
@@ -126,6 +126,7 @@ describe('采集箱副内容模板选择与模板管理', () => {
         allowRewriteTitle: false,
         allowRewriteDescription: false,
         allowRichContent: true,
+        allowReplaceRichContent: false,
         richTemplateId: 'builtin_text_only',
       },
     })
@@ -187,7 +188,7 @@ describe('采集箱副内容模板选择与模板管理', () => {
 
     wrapper = mount(EnrichmentDialog, {
       attachTo: document.body,
-      props: { visible: false, productIds: ['p1'], mode: 'manual' },
+      props: { visible: false, productIds: ['p1'] },
     })
     await wrapper.setProps({ visible: true })
     await flushPromises()
@@ -295,7 +296,7 @@ describe('采集箱副内容模板选择与模板管理', () => {
     expect(mocks.http.post).toHaveBeenCalledWith('/api/catalog/rich-templates/reset', {})
   })
 
-  it('score 模式干跑与创建任务携带模板；ContentScoreDialog 入口与工具栏入口共享同一模板选择', async () => {
+  it('统一入口共享同一模板选择：评分详情入口与底栏批量入口走同一弹窗，dryRun 与创建 job 均携带完整选项和当前模板', async () => {
     const scoreBodies: any[] = []
     const jobBodies: any[] = []
     const rows = [
@@ -338,6 +339,13 @@ describe('采集箱副内容模板选择与模板管理', () => {
         skipped: false, reason: '', itemOptions: { allowRichContent: true },
       }],
     })
+    const optionsWith = (templateId: string) => ({
+      allowRewriteTitle: false,
+      allowRewriteDescription: false,
+      allowRichContent: true,
+      allowReplaceRichContent: false,
+      richTemplateId: templateId,
+    })
     mocks.http.get.mockImplementation(async (url: string) => {
       if (url === '/api/products') return { data: { list: rows, total: 1 } }
       if (url === '/api/products/stats') return { data: { stats: { unpublished: 1 }, total: 1 } }
@@ -345,7 +353,7 @@ describe('采集箱副内容模板选择与模板管理', () => {
         return { data: { list: builtinTemplates(), total: 4, defaultId: 'builtin_main_first' } }
       }
       if (url.startsWith('/api/catalog/enrichment/jobs/')) {
-        return { data: completedEmptyJob('enr_score', ['p1']) }
+        return { data: completedEmptyJob('enr_manual', ['p1']) }
       }
       return { data: {} }
     })
@@ -353,24 +361,9 @@ describe('采集箱副内容模板选择与模板管理', () => {
       if (url === '/api/catalog/content-scores') {
         return { data: { items: [richGapCard], missingIds: [] } }
       }
-      if (url === '/api/catalog/rich-templates/reset') {
-        return { data: { list: builtinTemplates(), total: 4, defaultId: 'builtin_main_first' } }
-      }
       if (url === '/api/catalog/score-optimize') {
         scoreBodies.push(body)
-        if (body.dryRun) {
-          return { data: dryPlan(body.options?.richTemplateId || 'builtin_main_first') }
-        }
-        return {
-          data: {
-            ...dryPlan(body.options?.richTemplateId || 'builtin_main_first'),
-            dryRun: false,
-            started: true,
-            jobId: 'enr_score',
-            job: pendingJob('enr_score', ['p1']),
-            recheck: { endpoint: '/api/catalog/enrichment/jobs/enr_score/recheck', productIds: ['p1'] },
-          },
-        }
+        return { data: dryPlan(body.options?.richTemplateId || 'builtin_main_first') }
       }
       if (url === '/api/catalog/enrichment/jobs') {
         jobBodies.push(body)
@@ -385,56 +378,72 @@ describe('采集箱副内容模板选择与模板管理', () => {
     })
     await flushPromises()
 
-    // 入口 1：ContentScoreDialog 富内容入口 → 手动 AI 丰富信息，选择自定义/其它模板
+    // 入口 1：评分详情弹窗唯一统一入口「AI 丰富信息」→ 统一弹窗，自动 dryRun 预估
     await wrapper.findAll('tbody tr')[0].find('.score-ring').trigger('click')
     await flushPromises()
-    await wrapper.find('.content-score-dialog .gap-rich-btn').trigger('click')
+    expect(wrapper.find('.content-score-dialog .gap-rich-btn').exists()).toBe(false)
+    await wrapper.find('.content-score-dialog .score-enrich-btn').trigger('click')
     await flushPromises()
     expect(wrapper.find('.content-score-dialog').exists()).toBe(false)
-    let dialog = wrapper.find('.enrichment-dialog')
+    const dialog = wrapper.find('.enrichment-dialog')
+    expect(dialog.find('h2').text()).toBe('AI 丰富信息')
     expect(dialog.text()).toContain('已选 1 个采集箱商品')
-    await dialog.find('.rich-template-select').setValue('builtin_detail_first')
-    await flushPromises()
-    // 手动提交也使用当前选择
-    await dialog.find('.enrich-start').trigger('click')
-    await flushPromises()
-    expect(jobBodies[0].options).toMatchObject({ allowRichContent: true, richTemplateId: 'builtin_detail_first' })
-    await dialog.findAll('.dialog-foot .btn').find(btn => btn.text() === '关闭')!.trigger('click')
-    await flushPromises()
-
-    // 入口 2：工具栏「一键优化评分缺口」→ score preflight 共享同一模板选择
-    await wrapper.findAll('tbody tr input[type="checkbox"]')[0].setValue(true)
-    await flushPromises()
-    await wrapper.findAll('.footer button').find(btn => btn.text() === '一键优化评分缺口')!.trigger('click')
-    await flushPromises()
-    dialog = wrapper.find('.enrichment-dialog')
-    expect(dialog.find('h2').text()).toBe('一键优化评分缺口')
-    const scoreSelect = dialog.find('.score-rich-template-field .rich-template-select')
-    expect((scoreSelect.element as HTMLSelectElement).value).toBe('builtin_detail_first')
+    expect(scoreBodies).toHaveLength(1)
     expect(scoreBodies[0]).toEqual({
       productIds: ['p1'],
       dryRun: true,
-      options: { richTemplateId: 'builtin_detail_first' },
+      options: optionsWith('builtin_main_first'),
     })
 
-    // 评分预估阶段切换模板触发重新 dryRun；纯文字提示可见
-    await scoreSelect.setValue('builtin_text_only')
+    // 切换模板触发重新 dryRun；创建 job 使用当前选择
+    await dialog.find('.rich-template-select').setValue('builtin_detail_first')
     await flushPromises()
-    expect(scoreBodies[1]).toEqual({
+    expect(scoreBodies[scoreBodies.length - 1]).toEqual({
       productIds: ['p1'],
       dryRun: true,
-      options: { richTemplateId: 'builtin_text_only' },
+      options: optionsWith('builtin_detail_first'),
     })
-    expect(dialog.find('.score-rich-template-field .text-only-hint').text()).toContain('不选图')
-    expect(dialog.find('.score-rich-template-field .text-only-hint').text()).toContain('vision')
-
-    // 开始生成：创建任务同样携带当前模板
     await dialog.find('.enrich-start').trigger('click')
     await flushPromises()
-    expect(scoreBodies[2]).toEqual({
+    expect(jobBodies[0]).toEqual({
       productIds: ['p1'],
-      dryRun: false,
-      options: { richTemplateId: 'builtin_text_only' },
+      options: optionsWith('builtin_detail_first'),
     })
+    await dialog.findAll('.dialog-foot .btn').find(btn => btn.text() === '关闭')!.trigger('click')
+    await flushPromises()
+
+    // 入口 2：底栏「批量 AI 丰富信息」→ 同一统一弹窗，保留上次模板选择
+    await wrapper.findAll('tbody tr input[type="checkbox"]')[0].setValue(true)
+    await flushPromises()
+    await wrapper.findAll('.footer button').find(btn => btn.text() === '批量 AI 丰富信息')!.trigger('click')
+    await flushPromises()
+    const batchDialog = wrapper.find('.enrichment-dialog')
+    expect(batchDialog.find('h2').text()).toBe('AI 丰富信息')
+    const scoreSelect = batchDialog.find('.rich-template-select')
+    expect((scoreSelect.element as HTMLSelectElement).value).toBe('builtin_detail_first')
+    expect(scoreBodies[scoreBodies.length - 1]).toEqual({
+      productIds: ['p1'],
+      dryRun: true,
+      options: optionsWith('builtin_detail_first'),
+    })
+
+    await scoreSelect.setValue('builtin_text_only')
+    await flushPromises()
+    expect(scoreBodies[scoreBodies.length - 1]).toEqual({
+      productIds: ['p1'],
+      dryRun: true,
+      options: optionsWith('builtin_text_only'),
+    })
+    expect(batchDialog.find('.text-only-hint').text()).toContain('不选图')
+    expect(batchDialog.find('.text-only-hint').text()).toContain('vision')
+
+    await batchDialog.find('.enrich-start').trigger('click')
+    await flushPromises()
+    expect(jobBodies[1]).toEqual({
+      productIds: ['p1'],
+      options: optionsWith('builtin_text_only'),
+    })
+    // 统一后所有预估请求都是 dryRun=true，不再走 score-optimize dryRun=false
+    expect(scoreBodies.every(body => body.dryRun === true)).toBe(true)
   })
 })
