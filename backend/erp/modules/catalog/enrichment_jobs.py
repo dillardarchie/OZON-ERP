@@ -29,6 +29,7 @@ from sqlalchemy import delete, func, select
 from ...core import database as core_database
 from . import content_score
 from . import enrichment_service
+from . import enrichment_templates
 from . import service as catalog_service
 from .models import CatalogEnrichmentJob, CatalogEnrichmentJobItem
 
@@ -72,11 +73,18 @@ def _opt_float(value: Any) -> float | None:
 
 def normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
     raw = options if isinstance(options, dict) else {}
+    snapshot = enrichment_templates.normalize_snapshot(raw.get("richTemplate"))
+    rich_template_id = str(raw.get("richTemplateId") or "").strip()
+    if snapshot is not None and not rich_template_id:
+        rich_template_id = str(snapshot.get("id") or "")
     return {
         "allowRewriteTitle": bool(raw.get("allowRewriteTitle", False)),
         "allowRewriteDescription": bool(raw.get("allowRewriteDescription", False)),
         # 富内容默认生成（已有有效富内容不覆盖）；显式 allowRichContent=false 可关闭
         "allowRichContent": bool(raw.get("allowRichContent", True)),
+        # 副内容模板：任务创建时落快照，运行期修改/删除模板不影响已创建任务
+        "richTemplateId": rich_template_id,
+        "richTemplate": snapshot,
         # allowAi 默认开启；仅用于本地/测试显式关闭 AI 调用（UI 不暴露）
         "allowAi": bool(raw.get("allowAi", True)),
         # 评分缺口优化可按项开关各类建议；手动丰富信息默认全部开启（保持既有行为）
@@ -282,6 +290,14 @@ def create_job(
     now = _now()
     with core_database.session_scope() as session:
         _prune(session, now)
+        try:
+            snapshot = enrichment_templates.snapshot_for_job(session, opts.get("richTemplateId"))
+        except enrichment_templates.RichTemplateError as exc:
+            raise enrichment_service.EnrichmentError(
+                exc.message, status_code=exc.status_code, code=exc.code
+            ) from exc
+        opts["richTemplateId"] = snapshot["id"]
+        opts["richTemplate"] = snapshot
         job = CatalogEnrichmentJob(
             id=job_id,
             status="pending",

@@ -197,6 +197,36 @@ class CatalogEnrichmentJobItem(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class CatalogRichTemplate(Base):
+    """采集箱副内容（richContent）生成模板（自定义；内置模板在代码常量中）。
+
+    模板只保存选图/布局/纯文字与风格提示配置，不保存生成结果；内置模板不可
+    编辑/删除，可复制为自定义模板；任务创建时以快照写入 job options。
+    """
+
+    __tablename__ = "catalog_rich_templates"
+    __table_args__ = (
+        Index("ix_catalog_rich_templates_builtin_sort", "is_builtin", "sort_order"),
+    )
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    # image_text / text_only
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="image_text")
+    # main / detail / all / none
+    image_source: Mapped[str] = mapped_column(String(16), nullable=False, default="main")
+    max_images: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    # auto / chess / roll / text
+    layout: Mapped[str] = mapped_column(String(16), nullable=False, default="auto")
+    prompt_hint: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class SelectionRule(Base):
     __tablename__ = "selection_rules"
 

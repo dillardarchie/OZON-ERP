@@ -12,7 +12,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ...core.database import get_session
-from . import content_score, enrichment_jobs, enrichment_service, score_optimize, service
+from . import (
+    content_score,
+    enrichment_jobs,
+    enrichment_service,
+    enrichment_templates,
+    score_optimize,
+    service,
+)
 
 router = APIRouter(tags=["catalog"])
 
@@ -379,7 +386,7 @@ def score_optimize_create(
     try:
         if body.dryRun:
             return score_optimize.plan_products(
-                session, body.productIds, modules=body.modules
+                session, body.productIds, modules=body.modules, options=body.options
             )
         result = score_optimize.create_score_optimize_job(
             session, body.productIds, modules=body.modules, options=body.options
@@ -389,6 +396,71 @@ def score_optimize_create(
     if result.get("started") and result.get("jobId"):
         enrichment_jobs.spawn_job_thread(result["jobId"])
     return result
+
+
+# ===== 采集箱副内容（richContent）生成模板（内置 + 自定义持久化） =====
+
+
+def _template_http_error(exc: enrichment_templates.RichTemplateError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@router.get("/api/catalog/rich-templates", summary="副内容生成模板列表（内置+自定义）")
+def list_rich_templates(session: Session = Depends(get_session)) -> dict[str, Any]:
+    items = enrichment_templates.list_templates(session)
+    return {
+        "list": items,
+        "total": len(items),
+        "defaultId": enrichment_templates.DEFAULT_TEMPLATE_ID,
+    }
+
+
+@router.post("/api/catalog/rich-templates", summary="新建自定义副内容模板")
+def create_rich_template(body: dict[str, Any], session: Session = Depends(get_session)) -> dict[str, Any]:
+    try:
+        template = enrichment_templates.create_template(session, body)
+    except enrichment_templates.RichTemplateError as exc:
+        raise _template_http_error(exc) from exc
+    return {"template": template}
+
+
+@router.post("/api/catalog/rich-templates/reset", summary="恢复默认副内容模板（清除自定义模板）")
+def reset_rich_templates(session: Session = Depends(get_session)) -> dict[str, Any]:
+    items = enrichment_templates.reset_templates(session)
+    return {
+        "list": items,
+        "total": len(items),
+        "defaultId": enrichment_templates.DEFAULT_TEMPLATE_ID,
+    }
+
+
+@router.get("/api/catalog/rich-templates/{template_id}", summary="副内容模板详情")
+def get_rich_template(template_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    try:
+        template = enrichment_templates.get_template(session, template_id)
+    except enrichment_templates.RichTemplateError as exc:
+        raise _template_http_error(exc) from exc
+    return {"template": template}
+
+
+@router.put("/api/catalog/rich-templates/{template_id}", summary="编辑自定义副内容模板")
+def update_rich_template(
+    template_id: str, body: dict[str, Any], session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    try:
+        template = enrichment_templates.update_template(session, template_id, body)
+    except enrichment_templates.RichTemplateError as exc:
+        raise _template_http_error(exc) from exc
+    return {"template": template}
+
+
+@router.delete("/api/catalog/rich-templates/{template_id}", summary="删除自定义副内容模板")
+def delete_rich_template(template_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    try:
+        enrichment_templates.delete_template(session, template_id)
+    except enrichment_templates.RichTemplateError as exc:
+        raise _template_http_error(exc) from exc
+    return {"ok": True, "id": template_id}
 
 
 @router.post("/api/catalog/enrichment/apply", summary="审核应用 AI 丰富信息建议到采集箱商品")

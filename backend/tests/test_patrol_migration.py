@@ -103,6 +103,7 @@ def test_patrol_migration_is_single_head():
         revisions[module.revision] = module.down_revision
     assert revisions["0043_patrol_tables"] == "0042_store_metrics_refresh_jobs"
     assert revisions["0044_catalog_enrichment_jobs"] == "0043_patrol_tables"
+    assert revisions["0045_catalog_rich_templates"] == "0044_catalog_enrichment_jobs"
     referenced = set(revisions.values()) - {None}
     heads = [rev for rev in revisions if rev not in referenced]
-    assert heads == ["0044_catalog_enrichment_jobs"]
+    assert heads == ["0045_catalog_rich_templates"]

@@ -202,7 +202,7 @@ def test_optimizer_parallel_columns_and_lock_table_upgrade_downgrade():
 
 
 def test_online_products_integration_migration_chain_is_linear_single_head():
-    """0035 → ... → 0043 → 0044，单一 head。"""
+    """0035 → ... → 0044 → 0045，单一 head。"""
     names = [
         "0035_content_optimize_drafts",
         "0036_store_balance_currency",
@@ -214,6 +214,7 @@ def test_online_products_integration_migration_chain_is_linear_single_head():
         "0042_store_metrics_refresh_jobs",
         "0043_patrol_tables",
         "0044_catalog_enrichment_jobs",
+        "0045_catalog_rich_templates",
     ]
     revisions = [_revision(name) for name in names]
     for index, module in enumerate(revisions):
@@ -235,4 +236,4 @@ def test_online_products_integration_migration_chain_is_linear_single_head():
         all_revs[module.revision] = getattr(module, "down_revision", None)
     referenced = {down for down in all_revs.values() if down}
     heads = sorted(rev for rev in all_revs if rev not in referenced)
-    assert heads == ["0044_catalog_enrichment_jobs"]
+    assert heads == ["0045_catalog_rich_templates"]

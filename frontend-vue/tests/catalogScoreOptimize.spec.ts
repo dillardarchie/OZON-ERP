@@ -232,7 +232,7 @@ describe('采集箱评分缺口一键优化', () => {
     await scoreButton().trigger('click')
     await flushPromises()
 
-    expect(scoreBodies[0]).toEqual({ productIds: ['p1', 'p2'], dryRun: true })
+    expect(scoreBodies[0]).toEqual({ productIds: ['p1', 'p2'], dryRun: true, options: { richTemplateId: 'builtin_main_first' } })
     const dialog = wrapper.find('.enrichment-dialog')
     expect(dialog.exists()).toBe(true)
     expect(dialog.find('h2').text()).toBe('一键优化评分缺口')
@@ -254,7 +254,7 @@ describe('采集箱评分缺口一键优化', () => {
     // 开始生成：创建持久化任务；首次轮询即返回 interrupted
     await dialog.find('.enrich-start').trigger('click')
     await flushPromises()
-    expect(scoreBodies[1]).toEqual({ productIds: ['p1', 'p2'], dryRun: false })
+    expect(scoreBodies[1]).toEqual({ productIds: ['p1', 'p2'], dryRun: false, options: { richTemplateId: 'builtin_main_first' } })
     expect(dialog.text()).toContain('已中断（可重试）')
     expect(dialog.text()).toContain('共 2 项：成功 0 · 跳过 1 · 失败 0 · 中断 1')
     expect(dialog.text()).toContain('任务与建议草稿已持久化到数据库')
@@ -397,7 +397,7 @@ describe('采集箱评分缺口一键优化', () => {
     const dialog = wrapper.find('.enrichment-dialog')
     expect(dialog.exists()).toBe(true)
     expect(dialog.find('h2').text()).toBe('一键优化评分缺口')
-    expect(bodies[0]).toEqual({ productIds: ['p1'], dryRun: true })
+    expect(bodies[0]).toEqual({ productIds: ['p1'], dryRun: true, options: { richTemplateId: 'builtin_main_first' } })
     expect(dialog.text()).toContain('已选 1 个采集箱商品')
   })
 })

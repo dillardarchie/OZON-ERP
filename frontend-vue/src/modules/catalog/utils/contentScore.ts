@@ -46,6 +46,10 @@ export interface RichContentMeta {
   blockCount?: number
   imageCount?: number
   layout?: string
+  templateId?: string
+  templateName?: string
+  templateKind?: string
+  imageSource?: string
   model?: {
     provider?: string
     model?: string
@@ -58,6 +62,130 @@ export interface RichContentMeta {
   }
   degradeReason?: string
 }
+
+export type RichTemplateKind = 'image_text' | 'text_only' | string
+export type RichTemplateImageSource = 'main' | 'detail' | 'all' | 'none' | string
+export type RichTemplateLayout = 'auto' | 'chess' | 'roll' | 'text' | string
+
+export interface RichTemplate {
+  id: string
+  name: string
+  kind: RichTemplateKind
+  imageSource: RichTemplateImageSource
+  maxImages: number
+  layout: RichTemplateLayout
+  promptHint?: string
+  builtin?: boolean
+  editable?: boolean
+  deletable?: boolean
+  isDefault?: boolean
+  sortOrder?: number
+  description?: string
+}
+
+export interface RichTemplateInput {
+  name: string
+  kind: RichTemplateKind
+  imageSource: RichTemplateImageSource
+  maxImages: number
+  layout: RichTemplateLayout
+  promptHint?: string
+}
+
+export interface RichTemplateListResponse {
+  list: RichTemplate[]
+  total?: number
+  defaultId?: string
+}
+
+export interface RichTemplateResponse {
+  template: RichTemplate
+}
+
+export const DEFAULT_RICH_TEMPLATE_ID = 'builtin_main_first'
+
+export const RICH_TEMPLATE_KIND_OPTIONS = [
+  { value: 'image_text', label: '图文（图片 + 文字）' },
+  { value: 'text_only', label: '纯文字（不选图 / 不调用视觉模型）' },
+]
+
+export const RICH_TEMPLATE_IMAGE_SOURCE_OPTIONS = [
+  { value: 'main', label: '主图优先（不足用细节图补齐）' },
+  { value: 'detail', label: '细节图优先（不足回退主图并提示）' },
+  { value: 'all', label: '全部图片（主图 + 细节图）' },
+  { value: 'none', label: '不取图（纯文字）' },
+]
+
+export const RICH_TEMPLATE_LAYOUT_OPTIONS = [
+  { value: 'auto', label: '自动（按已选图片自适应）' },
+  { value: 'chess', label: '棋盘图文（chess）' },
+  { value: 'roll', label: '滚动图文（roll）' },
+  { value: 'text', label: '纯文字（text）' },
+]
+
+/** 后端模板接口不可用时的兜底内置模板，确保默认项始终可选。 */
+export const FALLBACK_RICH_TEMPLATES: RichTemplate[] = [
+  {
+    id: 'builtin_main_first',
+    name: '图文·主图优先',
+    kind: 'image_text',
+    imageSource: 'main',
+    maxImages: 4,
+    layout: 'auto',
+    promptHint: '',
+    builtin: true,
+    editable: false,
+    deletable: false,
+    isDefault: true,
+    sortOrder: 10,
+    description: '默认模板：商品主图优先，图文混排/拼图（对齐现有自动选图策略）',
+  },
+  {
+    id: 'builtin_detail_first',
+    name: '图文·细节图优先',
+    kind: 'image_text',
+    imageSource: 'detail',
+    maxImages: 4,
+    layout: 'auto',
+    promptHint: '',
+    builtin: true,
+    editable: false,
+    deletable: false,
+    isDefault: false,
+    sortOrder: 20,
+    description: '优先使用细节图/详情图（detailImages），不足时回退主图并在说明中标注',
+  },
+  {
+    id: 'builtin_all_images',
+    name: '图文·全部图片',
+    kind: 'image_text',
+    imageSource: 'all',
+    maxImages: 8,
+    layout: 'auto',
+    promptHint: '',
+    builtin: true,
+    editable: false,
+    deletable: false,
+    isDefault: false,
+    sortOrder: 30,
+    description: '主图+细节图综合，最多 8 张（较费视觉额度）',
+  },
+  {
+    id: 'builtin_text_only',
+    name: '纯文字',
+    kind: 'text_only',
+    imageSource: 'none',
+    maxImages: 1,
+    layout: 'text',
+    promptHint: '',
+    builtin: true,
+    editable: false,
+    deletable: false,
+    isDefault: false,
+    sortOrder: 40,
+    description: '不取图、不调用 vision，仅用文本模型生成 raTextBlock 纯文字富内容；无图商品也可用',
+  },
+]
 
 export interface CollectScoreGroup {
   key: 'media' | 'text' | 'other_attributes' | string
@@ -171,6 +299,8 @@ export interface EnrichmentJob {
     optimizeDescription?: boolean
     optimizeHashtags?: boolean
     optimizeAttributes?: boolean
+    richTemplateId?: string
+    richTemplate?: RichTemplate
   }
   items: EnrichmentJobItem[]
   summary: {
@@ -243,6 +373,8 @@ export interface ScoreOptimizePlan {
   missingIds?: string[]
   previewVersion?: string
   recheck?: { endpoint: string; productIds: string[] } | null
+  richTemplates?: RichTemplate[]
+  selectedRichTemplate?: RichTemplate | null
 }
 
 export interface EnrichmentApplyResult {
@@ -298,6 +430,43 @@ export function enrichmentSourceLabel(source: string): string {
     cleanup: '重复清理',
     source: '原文特征',
   } as Record<string, string>)[source] || source
+}
+
+export function richTemplateKindLabel(kind: string | null | undefined): string {
+  return kind === 'text_only' ? '纯文字' : '图文'
+}
+
+export function richTemplateImageSourceLabel(source: string | null | undefined): string {
+  return ({
+    main: '主图优先',
+    detail: '细节图优先',
+    all: '全部图片',
+    none: '不取图',
+  } as Record<string, string>)[String(source || '')] || String(source || '—')
+}
+
+export function richTemplateLayoutLabel(layout: string | null | undefined): string {
+  return ({
+    auto: '自动布局',
+    chess: '棋盘（chess）',
+    roll: '滚动（roll）',
+    text: '纯文字（text）',
+  } as Record<string, string>)[String(layout || '')] || String(layout || '—')
+}
+
+export function richTemplateSummary(template: RichTemplate | null | undefined): string {
+  if (!template) return ''
+  if (template.kind === 'text_only') return '纯文字 · 不选图 / 不调用视觉模型（vision）'
+  return [
+    richTemplateKindLabel(template.kind),
+    richTemplateImageSourceLabel(template.imageSource),
+    `最多 ${template.maxImages} 张`,
+    richTemplateLayoutLabel(template.layout),
+  ].join(' · ')
+}
+
+export function richTemplateIsTextOnly(template: RichTemplate | null | undefined): boolean {
+  return template?.kind === 'text_only'
 }
 
 export function richLayoutLabel(layout: string | null | undefined): string {

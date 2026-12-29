@@ -174,7 +174,7 @@ def select_original_images(info: dict[str, Any], attrs: list[dict[str, Any]], ga
                            fetch: Any = None, max_images: int = 4,
                            max_bytes: int = 6_000_000,
                            allow_url: Callable[[str], bool] | None = None) -> dict[str, Any]:
-    """Pick 1–4 current-SKU original images with URL + 64×64 pixel dedupe.
+    """Pick 1–8 current-SKU original images with URL + 64×64 pixel dedupe.
 
     Only the current SKU main/gallery list is eligible; color swatches, video covers
     (21845), other variants and this round's AI-generated images are excluded.
@@ -201,7 +201,7 @@ def select_original_images(info: dict[str, Any], attrs: list[dict[str, Any]], ga
     for url in excluded_urls or []:
         if isinstance(url, str) and url.strip():
             excluded_reasons.setdefault(url.strip(), "excluded_source")
-    max_images = max(1, min(int(max_images), 4))
+    max_images = max(1, min(int(max_images), 8))
     url_allowed = allow_url or _valid_original_image_url
     selected: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -383,13 +383,14 @@ def _validate_rich_text_fields(row: dict[str, Any], basis: dict[str, str]) -> di
 
 
 def parse_paired_rich_blocks(raw_blocks: Any, delivered: list[dict[str, Any]], basis: dict[str, str],
-                             *, omitted: Any = None) -> dict[str, Any]:
+                             *, omitted: Any = None, max_blocks: int = 4) -> dict[str, Any]:
     """Parse paired_v1 model output against the actually delivered image list."""
     if not delivered:
         raise ValueError("当前没有实际送达的图片，拒绝 source=image 的图文块")
     by_id = {str(row.get("image_id") or row.get("id")): row for row in delivered}
-    if not isinstance(raw_blocks, list) or not 1 <= len(raw_blocks) <= 4:
-        raise ValueError("图文块必须为 1–4 块")
+    max_blocks = max(1, min(int(max_blocks or 4), 8))
+    if not isinstance(raw_blocks, list) or not 1 <= len(raw_blocks) <= max_blocks:
+        raise ValueError(f"图文块必须为 1–{max_blocks} 块")
     blocks: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
     seen_texts: set[str] = set()
@@ -441,10 +442,11 @@ def parse_paired_rich_blocks(raw_blocks: Any, delivered: list[dict[str, Any]], b
     return {"blocks": blocks, "omitted": omitted_rows}
 
 
-def parse_text_rich_blocks(raw_blocks: Any, basis: dict[str, str]) -> list[dict[str, Any]]:
+def parse_text_rich_blocks(raw_blocks: Any, basis: dict[str, str], *, max_blocks: int = 4) -> list[dict[str, Any]]:
     """Parse text-degraded output: no image ids / image URLs are accepted."""
-    if not isinstance(raw_blocks, list) or not 1 <= len(raw_blocks) <= 4:
-        raise ValueError("text 降级图文块必须为 1–4 块")
+    max_blocks = max(1, min(int(max_blocks or 4), 8))
+    if not isinstance(raw_blocks, list) or not 1 <= len(raw_blocks) <= max_blocks:
+        raise ValueError(f"text 降级图文块必须为 1–{max_blocks} 块")
     blocks: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
     seen_texts: set[str] = set()
