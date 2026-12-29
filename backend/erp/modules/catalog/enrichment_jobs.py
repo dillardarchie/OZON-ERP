@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -37,6 +38,12 @@ MAX_JOBS = 50
 MAX_JOB_ITEMS = 200
 JOB_TTL_SECONDS = 2 * 60 * 60
 MAX_ITEM_SUGGESTIONS_BYTES = 512_000
+
+# 全局任务悬浮框：任务来源标识（本版仅采集箱；后续来源可复用同一摘要形状）
+JOB_SOURCE = "catalog_enrichment"
+LIST_DEFAULT_LIMIT = 20
+LIST_MAX_LIMIT = 50
+_LIST_STATUS_FILTERS = ("pending", "running", "completed", "interrupted", "failed")
 
 ACTIVE_STATUSES = ("pending", "running")
 TERMINAL_STATUSES = ("completed", "interrupted")
@@ -221,6 +228,183 @@ def _public_job(session, job: CatalogEnrichmentJob) -> dict[str, Any]:
     return payload
 
 
+def _truncate(text: Any, max_len: int) -> str:
+    raw = str(text or "")
+    if max_len <= 0 or len(raw) <= max_len:
+        return raw
+    return raw[: max_len - 1] + "…"
+
+
+def _brief_item(item: CatalogEnrichmentJobItem) -> dict[str, Any]:
+    """列表用逐商品摘要：不返回 suggestions/richContent/notes/baseHash 等大载荷。"""
+    data: dict[str, Any] = {
+        "productId": item.product_id,
+        "status": item.status,
+        "title": _truncate(item.title, 120),
+        "reason": _truncate(item.reason, 200),
+        "error": _truncate(item.error, 200),
+        "scoreBefore": item.score_before,
+        "scoreAfterEstimate": item.score_after_estimate,
+        "estimatedGain": item.estimated_gain or 0,
+    }
+    if item.error_code:
+        data["errorCode"] = item.error_code
+    if item.actions:
+        data["actions"] = list(item.actions)
+    return data
+
+
+def _summary_from_counts(counts: dict[str, int]) -> dict[str, int]:
+    summary = {"total": sum(int(v) for v in counts.values()), **{key: 0 for key in _SUMMARY_KEYS}}
+    for status, count in counts.items():
+        key = status if status in _SUMMARY_KEYS else "pending"
+        summary[key] += int(count)
+    return summary
+
+
+def _job_summary(
+    job: CatalogEnrichmentJob,
+    summary: dict[str, int],
+    items: list[CatalogEnrichmentJobItem],
+) -> dict[str, Any]:
+    active = job.status in ACTIVE_STATUSES
+    failed = int(summary.get("failed", 0))
+    interrupted = int(summary.get("interrupted", 0))
+    skipped = int(summary.get("skipped", 0))
+    total = int(summary.get("total", 0))
+    done = max(0, total - int(summary.get("pending", 0)) - int(summary.get("running", 0)))
+    percent = round(done * 100 / total) if total else 0
+    return {
+        "id": job.id,
+        "jobId": job.id,
+        "source": JOB_SOURCE,
+        "status": job.status,
+        "mode": job.mode or "manual",
+        "createdAt": _iso(job.created_at),
+        "updatedAt": _iso(job.updated_at),
+        "startedAt": _iso(job.started_at),
+        "finishedAt": _iso(job.finished_at),
+        "summary": summary,
+        "progress": {"done": done, "total": total, "percent": percent},
+        "expectedGain": job.expected_gain or 0,
+        "note": _truncate(job.note, 160),
+        "productIds": [item.product_id for item in items],
+        "items": [_brief_item(item) for item in items],
+        "canRetry": (not active) and (failed + interrupted) > 0,
+        "canRetrySkipped": (not active) and skipped > 0,
+    }
+
+
+def _is_same_day(value: datetime | None, day) -> bool:
+    return value is not None and value.date() == day
+
+
+def list_jobs(
+    limit: int = LIST_DEFAULT_LIMIT,
+    active_only: bool = False,
+    status: str = "",
+) -> dict[str, Any]:
+    """全局任务列表摘要（只读查询；仅执行既有遗留活动任务惰性中断核对）。
+
+    不创建或修改其它数据；``suggestions`` 等大载荷仅在详情接口返回。
+    """
+    limit_value = max(1, min(int(limit or LIST_DEFAULT_LIMIT), LIST_MAX_LIMIT))
+    status_filter = str(status or "").strip()
+    if status_filter and status_filter not in _LIST_STATUS_FILTERS:
+        raise enrichment_service.EnrichmentError(
+            f"未知任务状态筛选：{status_filter}", status_code=422, code="invalid_status"
+        )
+    today = _now().date()
+    with core_database.session_scope() as session:
+        jobs = list(session.scalars(select(CatalogEnrichmentJob)))
+        for job in jobs:
+            _reconcile_stale_job(session, job)
+        # 逐 job 状态计数（MAX_JOBS × MAX_JOB_ITEMS 有界），不装载建议等大字段
+        status_counts: dict[str, dict[str, int]] = defaultdict(dict)
+        rows = session.execute(
+            select(
+                CatalogEnrichmentJobItem.job_id,
+                CatalogEnrichmentJobItem.status,
+                func.count(),
+            ).group_by(CatalogEnrichmentJobItem.job_id, CatalogEnrichmentJobItem.status)
+        ).all()
+        for job_id, item_status, count in rows:
+            status_counts[job_id][item_status or "pending"] = int(count)
+
+        summaries = {job.id: _summary_from_counts(status_counts.get(job.id, {})) for job in jobs}
+        failed_job_ids = {
+            job.id for job in jobs if int(summaries[job.id].get("failed", 0)) > 0
+        }
+        counts = {
+            "total": len(jobs),
+            "active": 0,
+            "pending": 0,
+            "running": 0,
+            "completed": 0,
+            "interrupted": 0,
+            "failed": 0,
+            "completedToday": 0,
+        }
+        for job in jobs:
+            if job.status == "pending":
+                counts["pending"] += 1
+                counts["active"] += 1
+            elif job.status == "running":
+                counts["running"] += 1
+                counts["active"] += 1
+            elif job.status == "completed":
+                counts["completed"] += 1
+                if _is_same_day(job.finished_at or job.updated_at or job.created_at, today):
+                    counts["completedToday"] += 1
+            elif job.status == "interrupted":
+                counts["interrupted"] += 1
+            if job.status == "failed" or (
+                job.status == "completed" and job.id in failed_job_ids
+            ):
+                counts["failed"] += 1
+
+        # createdAt 倒序（与 DB 方言无关；任务总数受 MAX_JOBS 上限约束）
+        jobs.sort(key=lambda job: (job.created_at or datetime.min, job.id), reverse=True)
+        matched: list[tuple[CatalogEnrichmentJob, dict[str, int]]] = []
+        for job in jobs:
+            summary = summaries[job.id]
+            if active_only and job.status not in ACTIVE_STATUSES:
+                continue
+            if status_filter == "failed":
+                if not (
+                    job.status == "failed"
+                    or (job.status == "completed" and job.id in failed_job_ids)
+                ):
+                    continue
+            elif status_filter and job.status != status_filter:
+                continue
+            matched.append((job, summary))
+        total = len(matched)
+        page = matched[:limit_value]
+        page_ids = [job.id for job, _ in page]
+        items_by_job: dict[str, list[CatalogEnrichmentJobItem]] = defaultdict(list)
+        if page_ids:
+            page_items = session.scalars(
+                select(CatalogEnrichmentJobItem)
+                .where(CatalogEnrichmentJobItem.job_id.in_(page_ids))
+                .order_by(
+                    CatalogEnrichmentJobItem.job_id,
+                    CatalogEnrichmentJobItem.position,
+                    CatalogEnrichmentJobItem.id,
+                )
+            )
+            for item in page_items:
+                items_by_job[item.job_id].append(item)
+        return {
+            "list": [
+                _job_summary(job, summary, items_by_job.get(job.id, []))
+                for job, summary in page
+            ],
+            "total": total,
+            "counts": counts,
+        }
+
+
 def _delete_jobs(session, job_ids: list[str]) -> None:
     if not job_ids:
         return
@@ -380,6 +564,19 @@ def mark_interrupted(factory) -> int:
     return changed_jobs
 
 
+def _reconcile_stale_job(session, job: CatalogEnrichmentJob) -> bool:
+    """既有惰性核对：库内仍是活动状态但本进程无执行线程 → 如实标中断。
+
+    ``get_job`` / ``retry_job`` / ``list_jobs`` 共用同一判定，不另写一套；
+    本进程正在执行的任务（``_is_active``）不会被误标。
+    """
+    if job.status in ACTIVE_STATUSES and not _is_active(job.id):
+        _mark_interrupted_row(session, job)
+        session.flush()
+        return True
+    return False
+
+
 def get_job(job_id: str) -> dict[str, Any] | None:
     key = str(job_id or "")
     if not key:
@@ -389,9 +586,7 @@ def get_job(job_id: str) -> dict[str, Any] | None:
         if not job:
             return None
         # 首次访问核对：数据库仍是活动状态但本进程没有执行线程 → 如实标记中断
-        if job.status in ACTIVE_STATUSES and not _is_active(key):
-            _mark_interrupted_row(session, job)
-            session.flush()
+        _reconcile_stale_job(session, job)
         return _public_job(session, job)
 
 
@@ -555,9 +750,7 @@ def retry_job(job_id: str, include_skipped: bool = False) -> dict[str, Any]:
                 "任务正在运行中，无法重试", status_code=409, code="job_running"
             )
         # 数据库仍标记活动但本进程已无执行线程 → 先核对为中断再允许重试
-        if job.status in ACTIVE_STATUSES and not _is_active(key):
-            _mark_interrupted_row(session, job)
-            session.flush()
+        _reconcile_stale_job(session, job)
         reset_count = 0
         for item in _load_items(session, key):
             if item.status in target_ids:

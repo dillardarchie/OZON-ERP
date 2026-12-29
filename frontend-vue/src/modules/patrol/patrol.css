@@ -2967,3 +2967,166 @@ a.pt-kick-product__name {
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+/* ---------------------- 全局任务监控：采集箱 AI 任务扩展 ---------------------- */
+
+.pt-monitor__hint-sub {
+  margin-top: 2px;
+  color: #b88230;
+}
+
+.pt-monitor-task__meta {
+  flex-wrap: wrap;
+}
+
+.pt-monitor-task__gain {
+  margin-left: 6px;
+  color: #2f9e00;
+  font-weight: 600;
+}
+
+.pt-monitor-task__fail-count {
+  margin-left: 6px;
+  color: #f56c6c;
+}
+
+.pt-monitor-task__skip-count {
+  margin-left: 6px;
+  color: #e6a23c;
+}
+
+.pt-monitor-task__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pt-monitor-task__items-toggle,
+.pt-monitor-task__collect {
+  padding: 0;
+  border: none;
+  background: none;
+  color: #4db800;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.pt-monitor-task__items-toggle:hover,
+.pt-monitor-task__collect:hover {
+  text-decoration: underline;
+}
+
+.pt-monitor-task__retry {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid #4db800;
+  border-radius: 6px;
+  background: #fff;
+  color: #3f9c00;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.pt-monitor-task__retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.pt-monitor-task__items {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 7px;
+  border-top: 1px dashed #eef0f6;
+}
+
+.pt-monitor-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pt-monitor-item__line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.pt-monitor-item__status {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  font-size: 10px;
+  font-weight: 600;
+  background: #f4f4f5;
+  color: #909399;
+}
+
+.pt-monitor-item__status.is-running {
+  background: #fff8e6;
+  color: #e6a23c;
+}
+
+.pt-monitor-item__status.is-success {
+  background: #edf8e6;
+  color: #4db800;
+}
+
+.pt-monitor-item__status.is-failed {
+  background: #fef0f0;
+  color: #f56c6c;
+}
+
+.pt-monitor-item__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #1f2a3a;
+}
+
+.pt-monitor-item__score {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #606266;
+  font-variant-numeric: tabular-nums;
+}
+
+.pt-monitor-item__score em {
+  font-style: normal;
+  color: #2f9e00;
+  font-weight: 600;
+}
+
+.pt-monitor-item__sub {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: #8a94a6;
+}
+
+.pt-monitor-item__id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
+
+.pt-monitor-item__detail {
+  color: #b88230;
+  word-break: break-word;
+}
+
+.pt-monitor-item__detail.is-error {
+  color: #f56c6c;
+}

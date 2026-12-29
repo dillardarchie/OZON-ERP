@@ -12,6 +12,7 @@ vi.mock('@/shared/toast', () => ({ toast: mocks.toast }))
 
 import PatrolView from '../src/modules/patrol/views/PatrolView.vue'
 import { buildComplaintCopyText } from '../src/modules/patrol/utils'
+import { subscribeTaskMonitorRefresh } from '../src/app/shell/taskSources'
 
 type AnyFn = (...args: any[]) => any
 
@@ -716,18 +717,23 @@ describe('巡查跟卖主页面 · 选择 / 小黑盒 / 操作', () => {
 
   it('导出全部被跟：带当前查询、下载、提示并刷新任务监控', async () => {
     const wrapper = await mountView()
-    const monitorCallsBefore = getCalls('/api/patrol/monitor/tasks').length
-    await wrapper.find('input[aria-label="商品名称"]').setValue('abc')
-    await button(wrapper, '查询').trigger('click')
-    await flushMicro()
-    await button(wrapper, '导出全部被跟').trigger('click')
-    await flushMicro()
-    const body = lastPostBody('/api/patrol/products/export')
-    expect(body.scope).toBe('all')
-    expect(body.query).toMatchObject({ page: 1, pageSize: 10, status: 'ALL', name: 'abc' })
-    expect(downloadedName).toBe('CoSelling_123.csv')
-    expect(lastToast()).toEqual(['导出任务已提交，完成后可在任务监控中下载！', 'success'])
-    expect(getCalls('/api/patrol/monitor/tasks').length).toBeGreaterThan(monitorCallsBefore)
+    const refreshSpy = vi.fn()
+    const unsubscribe = subscribeTaskMonitorRefresh(refreshSpy)
+    try {
+      await wrapper.find('input[aria-label="商品名称"]').setValue('abc')
+      await button(wrapper, '查询').trigger('click')
+      await flushMicro()
+      await button(wrapper, '导出全部被跟').trigger('click')
+      await flushMicro()
+      const body = lastPostBody('/api/patrol/products/export')
+      expect(body.scope).toBe('all')
+      expect(body.query).toMatchObject({ page: 1, pageSize: 10, status: 'ALL', name: 'abc' })
+      expect(downloadedName).toBe('CoSelling_123.csv')
+      expect(lastToast()).toEqual(['导出任务已提交，完成后可在任务监控中下载！', 'success'])
+      expect(refreshSpy).toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+    }
   })
 })
 
@@ -1123,172 +1129,10 @@ describe('巡查跟卖主页面 · 巡查详情 / 投诉文案 / 改价 / 同步
   })
 })
 
-describe('巡查跟卖主页面 · 任务监控', () => {
-  it('收起态展示运行数，展开后展示统计卡/任务行/下载链接/失败原因，支持筛选、复制、删除', async () => {
-    monitorResponse = {
-      rows: [
-        {
-          id: 1,
-          taskId: 'T1',
-          taskType: 'SYNC',
-          shopName: '店铺甲',
-          status: 0,
-          totalCount: 10,
-          completedCount: 4,
-          createTime: '2026-12-25 10:00:00',
-          updateTime: null,
-        },
-        {
-          id: 2,
-          taskId: 'T2',
-          taskType: 'EXPORT_COSELLING',
-          shopName: '店铺乙',
-          status: 1,
-          totalCount: 2,
-          completedCount: 2,
-          createTime: '2026-12-25 09:00:00',
-          updateTime: '2026-12-25 09:00:05',
-          outputs: [{ name: '导出.csv', url: 'https://x.example/1.csv', size: 2048 }],
-        },
-        {
-          id: 3,
-          taskId: 'T3',
-          taskType: 'SYNC',
-          shopName: '店铺甲',
-          status: 3,
-          errorMsg: '超时',
-          createTime: '2026-12-25 08:00:00',
-        },
-      ],
-      total: 3,
-      counts: { all: 3, running: 1, done: 1, failed: 1 },
-    }
+describe('巡查跟卖主页面 · 任务监控挂载边界', () => {
+  it('跟卖监控页不再单独渲染任务监控悬浮框（由 App 全局唯一实例提供）', async () => {
     const wrapper = await mountView()
-    const monitor = wrapper.find('.pt-monitor')
-    expect(monitor.classes()).toContain('is-collapsed')
-    expect(monitor.find('.pt-monitor__title').text()).toBe('任务监控')
-    expect(monitor.find('.pt-monitor__badge').text()).toBe('1')
-
-    await monitor.find('.pt-monitor__bar').trigger('click')
-    await flushMicro()
-    expect(monitor.classes()).toContain('is-expanded')
-    expect(monitor.text()).toContain('任务数据仅保留6小时，到期自动清空且无法恢复')
-    expect(lastGetParams('/api/patrol/monitor/tasks')).toEqual({
-      pageNum: 1,
-      pageSize: 5,
-      taskTypes: 'EXPORT_COSELLING,SYNC',
-    })
-
-    const stats = monitor.findAll('.pt-monitor-stat')
-    expect(stats.map((s) => s.text().replace(/\s+/g, ''))).toEqual([
-      '全部任务3',
-      '执行中1',
-      '执行完成1',
-      '失败1',
-    ])
-    const tasks = monitor.findAll('.pt-monitor-task')
-    expect(tasks.length).toBe(3)
-    expect(tasks[0].text()).toContain('商品同步')
-    expect(tasks[0].text()).toContain('店铺甲')
-    expect(tasks[0].text()).toContain('执行中')
-    expect(tasks[0].text()).toContain('10:00:00')
-    expect(tasks[0].text()).toContain('40%')
-    expect(tasks[0].text()).toContain('进度：4 / 10')
-    expect(tasks[0].text()).toContain('#T1')
-    expect(tasks[1].text()).toContain('导出被跟数据')
-    expect(tasks[1].text()).toContain('成功')
-    expect(tasks[1].text()).toContain('耗时 5秒')
-    expect(tasks[1].find('.pt-monitor-output').text()).toContain('导出.csv')
-    expect(tasks[1].find('.pt-monitor-output').text()).toContain('2.0 KB')
-    expect(tasks[1].find('.pt-monitor-output').attributes('href')).toBe('https://x.example/1.csv')
-    expect(tasks[2].text()).toContain('失败')
-    expect(tasks[2].text()).toContain('失败原因：超时')
-
-    // 统计卡筛选
-    await stats[2].trigger('click')
-    await flushMicro()
-    expect(lastGetParams('/api/patrol/monitor/tasks')).toEqual({
-      pageNum: 1,
-      pageSize: 5,
-      taskTypes: 'EXPORT_COSELLING,SYNC',
-      status: 1,
-    })
-    expect(stats[2].classes()).toContain('is-active')
-
-    // 复制任务ID
-    await tasks[0].find('.pt-monitor-task__id').trigger('click')
-    await flushMicro()
-    expect(clipboardWrite).toHaveBeenCalledWith('T1')
-    expect(lastToast()).toEqual(['任务ID已复制', 'success'])
-
-    // 删除确认
-    await tasks[0].find('.pt-monitor-task__delete').trigger('click')
-    const confirm = wrapper.find('.pt-confirm')
-    expect(confirm.exists()).toBe(true)
-    expect(confirm.text()).toContain('删除后将永久移除该任务记录，确认删除吗?')
-    expect(confirm.text()).toContain('删除任务')
-    await button(confirm as unknown as VueWrapper, '删除任务').trigger('click')
-    await flushMicro()
-    expect(mocks.http.delete).toHaveBeenCalledWith('/api/patrol/monitor/tasks/1')
-    expect(lastToast()).toEqual(['任务已删除', 'success'])
-  })
-
-  it('展开且有执行中任务时每 5 秒轮询', async () => {
-    vi.useFakeTimers()
-    monitorResponse = {
-      rows: [
-        {
-          id: 1,
-          taskId: 'T1',
-          taskType: 'SYNC',
-          shopName: '店铺甲',
-          status: 0,
-          totalCount: 10,
-          completedCount: 1,
-          createTime: '2026-12-25 10:00:00',
-        },
-      ],
-      total: 1,
-      counts: { all: 1, running: 1, done: 0, failed: 0 },
-    }
-    const wrapper = await mountView()
-    await wrapper.find('.pt-monitor__bar').trigger('click')
-    await flushMicro()
-    const before = getCalls('/api/patrol/monitor/tasks').length
-    await vi.advanceTimersByTimeAsync(5000)
-    await flushMicro()
-    expect(getCalls('/api/patrol/monitor/tasks').length).toBe(before + 1)
-    await vi.advanceTimersByTimeAsync(5000)
-    await flushMicro()
-    expect(getCalls('/api/patrol/monitor/tasks').length).toBe(before + 2)
-  })
-
-  it('分页：上一页/下一页', async () => {
-    monitorResponse = {
-      rows: [
-        {
-          id: 1,
-          taskId: 'T1',
-          taskType: 'SYNC',
-          shopName: '店铺甲',
-          status: 1,
-          totalCount: 1,
-          completedCount: 1,
-          createTime: '2026-12-25 10:00:00',
-          updateTime: '2026-12-25 10:00:01',
-        },
-      ],
-      total: 12,
-      counts: { all: 12, running: 0, done: 12, failed: 0 },
-    }
-    const wrapper = await mountView()
-    await wrapper.find('.pt-monitor__bar').trigger('click')
-    await flushMicro()
-    expect(wrapper.find('.pt-monitor__page-info').text()).toBe('1 / 3')
-    await button(wrapper.find('.pt-monitor') as unknown as VueWrapper, '下一页').trigger('click')
-    await flushMicro()
-    expect(lastGetParams('/api/patrol/monitor/tasks').pageNum).toBe(2)
-    expect(wrapper.find('.pt-monitor__page-info').text()).toBe('2 / 3')
+    expect(wrapper.find('.pt-monitor').exists()).toBe(false)
   })
 })
 
