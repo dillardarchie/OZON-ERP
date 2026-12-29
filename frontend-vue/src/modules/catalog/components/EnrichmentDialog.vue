@@ -833,6 +833,9 @@ function close() {
                 <span>可优化 {{ plan.runnable }} / {{ plan.total }} 个商品</span>
                 <span v-if="plan.skippedCount">跳过 {{ plan.skippedCount }}</span>
                 <span v-if="plan.blockedCount">阻断/需人工 {{ plan.blockedCount }} 项</span>
+                <span v-if="(plan.optionalAttributeCount || 0) > 0" class="plan-optional-count">
+                  可选/信息完善 {{ plan.optionalAttributeCount }} 项（非计分，不计入提分）
+                </span>
                 <span class="plan-official">officialScoring: false（未上架预估）</span>
               </div>
               <div v-if="notice" class="plan-notice" role="status">{{ notice }}</div>
@@ -863,6 +866,21 @@ function close() {
                 <div v-if="item.skipped" class="item-reason">
                   已跳过：{{ item.reason || '暂无可自动执行的评分缺口' }}
                 </div>
+                <div v-if="item.scoringSource || item.estimated !== undefined" class="plan-item-basis">
+                  <span v-if="item.officialGroupsUsed" class="basis-tag official">其他属性：官方评分缓存</span>
+                  <span v-else class="basis-tag">{{ item.estimated ? '未上架预估（校准）' : '本地估算' }}</span>
+                </div>
+                <details v-if="item.optionalAttributes && item.optionalAttributes.length" class="plan-optional">
+                  <summary>可选 / 信息完善（非计分，{{ item.optionalAttributeCount ?? item.optionalAttributes.length }} 项）</summary>
+                  <div class="optional-chips">
+                    <span
+                      v-for="attr in item.optionalAttributes"
+                      :key="`opt-${item.productId}-${attr.id}`"
+                      class="optional-chip"
+                      :title="attr.reason || `属性 ID ${attr.id}`"
+                    >{{ attr.name }}</span>
+                  </div>
+                </details>
                 <details
                   v-if="(item.blocked && item.blocked.length) || (item.blockers && item.blockers.length)"
                   class="plan-blocked"
@@ -881,7 +899,7 @@ function close() {
             </template>
           </section>
           <div class="option-tips">
-            <p>属性补全：按本地类目字典与原文特征精确匹配；重量/尺寸/认证/国家/厂商/型号等受保护字段不自动补全。</p>
+            <p>属性补全：按本地类目字典、原文特征与 1688 规格/包装证据精确匹配；配套/重量/每包数量/含包装重量需带原文引用才补填（含包装重量仅用包装毛重证据）；品牌/原产国/型号/类型仅在空值且无相反证据时使用确定性默认；HS 编码、保修及未列入白名单的受保护字段不自动补全。</p>
             <p>描述目标：缺失或不足 101 字符时生成 101–500 字符俄语描述；富内容（richContent）按需生成 Ozon V03 图文草稿（已有有效富内容默认保留不覆盖，勾选“已有副内容也替换”后可生成替换草稿），需人工审核后应用。</p>
             <p>图片/视频生成待接入影策，本功能不生成媒体。</p>
           </div>
@@ -1066,6 +1084,8 @@ function close() {
                       <span class="suggestion-label">{{ s.label }}</span>
                     </label>
                     <span class="source-badge" :class="`source-${s.source}`">{{ enrichmentSourceLabel(s.source) }}</span>
+                    <span v-if="s.default" class="default-badge">发布默认</span>
+                    <span v-if="s.optional" class="optional-badge">可选 / 信息完善</span>
                     <span class="safe-badge" :class="{ safe: s.safe }">{{ s.safe ? '安全项' : '需人工复核' }}</span>
                     <span v-if="isRichReplacement(s)" class="replace-badge">将替换已有副内容</span>
                     <span v-if="s.key.startsWith('attribute:')" class="attr-id">{{ s.key.replace('attribute:', '属性 #') }}</span>
@@ -1134,7 +1154,7 @@ function close() {
                   <div class="suggestion-reason">{{ s.reason }}</div>
                   <ul v-if="s.evidence && s.evidence.length" class="evidence-list">
                     <li v-for="(ev, idx) in s.evidence" :key="idx">
-                      <span class="evidence-source">{{ ev.source || '原文' }}</span>
+                      <span class="evidence-source">{{ ev.sourceType ? `${ev.source || '原文'} · ${ev.sourceType}` : (ev.source || '原文') }}</span>
                       <span class="evidence-quote">{{ ev.quote }}</span>
                     </li>
                   </ul>
@@ -1410,6 +1430,16 @@ function close() {
 .plan-summary{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:9px 12px;border:1px solid #e4e8ee;border-radius:6px;background:#fafbfc;font-size:12.5px;color:#5a6a7d}
 .plan-gain{color:#16803c;font-variant-numeric:tabular-nums}
 .plan-official{margin-left:auto;font-size:11px;color:#94a3b8}
+.plan-optional-count{font-size:11px;color:#6b7a8d}
+.plan-item-basis{margin:4px 0;display:flex;gap:6px;flex-wrap:wrap}
+.basis-tag{font-size:11px;padding:1px 6px;border-radius:8px;background:#f4f4f5;color:#606266}
+.basis-tag.official{background:#f0f9eb;color:#16803c}
+.plan-optional{margin-top:6px;font-size:11.5px;color:#6b7a8d}
+.plan-optional summary{cursor:pointer}
+.optional-chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.optional-chip{padding:1px 6px;border-radius:4px;background:#f4f8ff;color:#5a6a7d;font-size:11px}
+.default-badge{padding:1px 7px;border-radius:8px;font-size:11px;background:#f0f9eb;color:#16803c}
+.optional-badge{padding:1px 7px;border-radius:8px;font-size:11px;background:#f4f8ff;color:#365a8f}
 .plan-empty{padding:12px;border-radius:6px;background:#fdf6ec;border:1px solid #faecd8;color:#9a5b00;font-size:12.5px;line-height:1.6;display:flex;flex-direction:column;gap:4px}
 .plan-notice{padding:9px 12px;border-radius:6px;background:#f4f8ff;border:1px solid #e1ecff;color:#365a8f;font-size:12.5px;line-height:1.6}
 .plan-missing{font-size:12px;color:#8492a6}

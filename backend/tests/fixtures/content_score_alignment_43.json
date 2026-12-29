@@ -1,0 +1,1206 @@
+{
+  "description": "脱敏自 content_optimize_records 的 43 组优化前状态/已执行动作/预计分 vs 官方回读分；用于验证媒体加和公式与官方口径对齐。",
+  "source_note": "2026-12 官方回读采样（43 对；2 例为 1–2 图+视频：case-161/case-162；不含采样后新增记录）",
+  "cases": [
+    {
+      "case_id": "case-128",
+      "sanitized_sku": "sku-1b5361e2",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 83.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-129",
+      "sanitized_sku": "sku-bed3876a",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 5,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 83.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-130",
+      "sanitized_sku": "sku-0fede3f7",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 5,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 83.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-131",
+      "sanitized_sku": "sku-4985abed",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 6,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 83.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-132",
+      "sanitized_sku": "sku-55c0608e",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 6,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 65.0,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 87.5,
+      "official_rating_after": 87.5,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-134",
+      "sanitized_sku": "sku-a1ac8473",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 13,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 13,
+        "has_video": true,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 87.5,
+      "official_rating_after": 87.5,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-135",
+      "sanitized_sku": "sku-3abf7382",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 10,
+        "has_video": false,
+        "description_len": 535,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 82.0,
+      "target_state": {
+        "image_count": 10,
+        "has_video": true,
+        "description_len": 535,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-136",
+      "sanitized_sku": "sku-0aa06d9e",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 5,
+        "has_video": false,
+        "description_len": 534,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "before_official_total": 62.5,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 534,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 85.0,
+      "official_rating_after": 85.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-137",
+      "sanitized_sku": "sku-27a72fe8",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 10,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 87.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-138",
+      "sanitized_sku": "sku-ccf25820",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 4,
+        "has_video": false,
+        "description_len": 1515,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 86.5,
+      "target_state": null,
+      "fallback_gain": 13.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-139",
+      "sanitized_sku": "sku-1ed61b83",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 5,
+        "has_video": false,
+        "description_len": 313,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 77.5,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 313,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-140",
+      "sanitized_sku": "sku-0696c913",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 16,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 87.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-141",
+      "sanitized_sku": "sku-108fd37e",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 5,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 65.0,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-142",
+      "sanitized_sku": "sku-fcaffde7",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 9,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 9,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-143",
+      "sanitized_sku": "sku-bd0d760f",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 83.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-144",
+      "sanitized_sku": "sku-ef7da9c3",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 9,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 87.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-145",
+      "sanitized_sku": "sku-f1fd4bcd",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 9,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 9,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-146",
+      "sanitized_sku": "sku-d47ca97c",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 9,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 87.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-147",
+      "sanitized_sku": "sku-c787112f",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 11,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 87.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-148",
+      "sanitized_sku": "sku-293093fd",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 1045,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 77.5,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 1045,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-149",
+      "sanitized_sku": "sku-62aa16fa",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 1303,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 95.5,
+      "target_state": null,
+      "fallback_gain": 4.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-150",
+      "sanitized_sku": "sku-559a846e",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 8,
+        "has_video": false,
+        "description_len": 1404,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 82.0,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 1404,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-151",
+      "sanitized_sku": "sku-329ab3a5",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 13,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 87.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-152",
+      "sanitized_sku": "sku-0d5b30c0",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 278,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 77.5,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 278,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-153",
+      "sanitized_sku": "sku-cc4c18af",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 19,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "before_official_total": 72.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 85.0,
+      "official_rating_after": 85.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-154",
+      "sanitized_sku": "sku-bd17d8fc",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 15,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 15,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-156",
+      "sanitized_sku": "sku-3bcf6910",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 8,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 87.5,
+      "official_rating_after": 87.5,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-157",
+      "sanitized_sku": "sku-90748d64",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 25,
+        "attributes_total": 100
+      },
+      "before_official_total": 42.5,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 25,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 77.5,
+      "official_rating_after": 77.5,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-159",
+      "sanitized_sku": "sku-31c14e31",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 5,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 83.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-161",
+      "sanitized_sku": "sku-deac5785",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 1,
+        "has_video": false,
+        "description_len": 486,
+        "has_rich_content": true,
+        "attributes_filled": 25,
+        "attributes_total": 100
+      },
+      "before_official_total": 37.0,
+      "target_state": {
+        "image_count": 1,
+        "has_video": true,
+        "description_len": 486,
+        "has_rich_content": true,
+        "attributes_filled": 25,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 50.5,
+      "official_rating_after": 55.0,
+      "actions": {
+        "images": "skipped",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-162",
+      "sanitized_sku": "sku-b262cd2a",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 1,
+        "has_video": false,
+        "description_len": 1211,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 59.5,
+      "target_state": {
+        "image_count": 1,
+        "has_video": true,
+        "description_len": 1211,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 73.0,
+      "official_rating_after": 77.5,
+      "actions": {
+        "images": "skipped",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-164",
+      "sanitized_sku": "sku-004f4671",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 6,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 65.0,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-165",
+      "sanitized_sku": "sku-646b9662",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 6,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "before_official_total": 68.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 85.0,
+      "official_rating_after": 85.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-166",
+      "sanitized_sku": "sku-9b3464e2",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 447,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "before_official_total": 62.5,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 447,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 85.0,
+      "official_rating_after": 85.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-167",
+      "sanitized_sku": "sku-90437423",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 10,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 87.5,
+      "target_state": null,
+      "fallback_gain": 12.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-168",
+      "sanitized_sku": "sku-e321f762",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 83.0,
+      "target_state": null,
+      "fallback_gain": 17.0,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-169",
+      "sanitized_sku": "sku-7006278a",
+      "formula_path": false,
+      "before_state": {
+        "image_count": 4,
+        "has_video": false,
+        "description_len": 868,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 86.5,
+      "target_state": null,
+      "fallback_gain": 13.5,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": null,
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-172",
+      "sanitized_sku": "sku-3a16cd6c",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 11,
+        "has_video": false,
+        "description_len": 736,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "before_official_total": 67.0,
+      "target_state": {
+        "image_count": 11,
+        "has_video": true,
+        "description_len": 736,
+        "has_rich_content": true,
+        "attributes_filled": 50,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 85.0,
+      "official_rating_after": 85.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-173",
+      "sanitized_sku": "sku-50c67496",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 7,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 65.0,
+      "target_state": {
+        "image_count": 8,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": "verified",
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-174",
+      "sanitized_sku": "sku-c21ca5a4",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 18,
+        "has_video": false,
+        "description_len": 1624,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 82.0,
+      "target_state": {
+        "image_count": 18,
+        "has_video": true,
+        "description_len": 1624,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": false
+      }
+    },
+    {
+      "case_id": "case-175",
+      "sanitized_sku": "sku-d496d9f3",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 12,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 12,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-176",
+      "sanitized_sku": "sku-a2aa2ab1",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 11,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 11,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    },
+    {
+      "case_id": "case-178",
+      "sanitized_sku": "sku-3d876cbd",
+      "formula_path": true,
+      "before_state": {
+        "image_count": 9,
+        "has_video": false,
+        "description_len": 59,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "before_official_total": 69.5,
+      "target_state": {
+        "image_count": 9,
+        "has_video": true,
+        "description_len": 101,
+        "has_rich_content": true,
+        "attributes_filled": 100,
+        "attributes_total": 100
+      },
+      "fallback_gain": null,
+      "old_expected": 100.0,
+      "official_rating_after": 100.0,
+      "actions": {
+        "images": null,
+        "video": "verified",
+        "rich_content": "skipped",
+        "description_changed": true
+      }
+    }
+  ]
+}

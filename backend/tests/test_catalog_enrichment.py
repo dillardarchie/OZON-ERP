@@ -134,9 +134,14 @@ def test_deterministic_fill_validates_dictionary_and_cleans_marketing_hashtags(d
     assert material["evidence"] and material["evidence"][0]["quote"].startswith("Материал")
     assert material["before"] == "" and "Металл" in material["after"]
 
-    # 国家字段受保护：即使原文有值也不自动补全，只留提示
-    assert _find_suggestion(result, "attribute:4389") is None
-    assert any(
+    # P0-5：原产国为空/原文证据为中国 → 确定性预填 90296（Китай），带来源引用，不是受保护跳过
+    country = _find_suggestion(result, "attribute:4389")
+    assert country is not None and country.get("default") is True
+    assert country["value"] == [{"dictionary_value_id": 90296, "value": "Китай"}]
+    assert country["source"] == "rule"
+    assert country["evidence"] and country["evidence"][0]["source"] == "characteristics"
+    assert "Китай" in country["evidence"][0]["quote"]
+    assert not any(
         note["scope"] == "attribute:4389" and "受保护" in note["reason"]
         for note in result["notes"]
     )
@@ -158,8 +163,9 @@ def test_deterministic_fill_validates_dictionary_and_cleans_marketing_hashtags(d
     assert _find_suggestion(result, "attribute:9048") is None
     assert result["baseHash"]
     assert result["scoreBefore"] == 29.5  # 2 图 4.5 + 描述 25 + 属性 1/9=11.1% -> 0
-    assert result["scoreAfterEstimate"] == 37.0  # 属性 2/9=22.2% -> 7.5
-    assert result["estimatedGain"] == 7.5
+    # P0-5 默认值（85/8229/4389）+ 材料：属性 5/9=55.6% -> 15；4.5+25+15=44.5
+    assert result["scoreAfterEstimate"] == 44.5
+    assert result["estimatedGain"] == 15.0
     assert "audit" not in result
 
     # 应用 material 建议 → 写回 products.attributes 与 4191 等不受影响
@@ -373,8 +379,14 @@ def test_ai_enrichment_verifies_evidence_dictionary_and_builds_safe_suggestions(
     assert _find_suggestion(result, "attribute:999002") is None
     assert _find_suggestion(result, "attribute:22576") is None
     assert _find_suggestion(result, "attribute:7188") is None
-    assert _find_suggestion(result, "attribute:4389") is None
-    assert _find_suggestion(result, "attribute:85") is None
+    # P0-5：85/4389 由确定性默认生成（非 AI 伪造结果），AI 返回的伪造值不会被采纳
+    country = _find_suggestion(result, "attribute:4389")
+    assert country is not None and country.get("default") is True and country["source"] != "ai"
+    assert country["value"] == [{"dictionary_value_id": 90296, "value": "Китай"}]
+    brand = _find_suggestion(result, "attribute:85")
+    assert brand is not None and brand.get("default") is True and brand["source"] != "ai"
+    assert brand["value"][0]["dictionary_value_id"] == 126745801
+    assert brand["value"][0]["value"] in {"NoName", "Нет бренда"}
     assert any("未在对应原文中出现" in note["reason"] for note in result["notes"])
     assert any("未通过校验" in note["reason"] or "字典" in note["reason"] for note in result["notes"])
 
@@ -627,7 +639,7 @@ def test_enrichment_job_api_review_apply_and_refresh_score(db_session, api_clien
     assert material["safe"] is True
     p1_base = by_pid["p_job_ok"]["baseHash"]
     assert by_pid["p_job_ok"]["scoreBefore"] == 29.5
-    assert by_pid["p_job_ok"]["scoreAfterEstimate"] == 37.0
+    assert by_pid["p_job_ok"]["scoreAfterEstimate"] == 44.5
 
     # 离开页面后仍可按 jobId 查询；重试 failed/skipped
     retried = api_client.post(

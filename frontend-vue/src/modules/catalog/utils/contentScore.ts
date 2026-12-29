@@ -206,6 +206,9 @@ export interface CollectAttributeName {
   name: string
   required?: boolean
   dictionary?: boolean
+  reason?: string
+  baseline?: boolean
+  group?: string
 }
 
 export interface CollectScoreAttributes {
@@ -214,7 +217,16 @@ export interface CollectScoreAttributes {
   ratio: number
   missingRequired: CollectAttributeName[]
   missingScored: CollectAttributeName[]
+  missingBaseline?: CollectAttributeName[]
+  optionalMissing?: CollectAttributeName[]
   estimated?: boolean
+  scoringSource?: string
+  basisNote?: string
+  officialRating?: number
+  officialWeight?: number
+  officialPoints?: number
+  officialImproveIds?: number[]
+  officialImproveAttributes?: CollectAttributeName[]
 }
 
 export interface CollectScoreCard {
@@ -246,6 +258,11 @@ export interface CollectScoreCard {
   attributeStatusLabel?: string
   attributeStatusReasons?: string[]
   officialScoring?: boolean
+  scoringSource?: string
+  officialGroupsUsed?: boolean
+  scoringBasis?: Record<string, unknown>
+  optionalAttributeCount?: number
+  optionalAttributes?: CollectAttributeName[]
   note?: string
   error?: string
 }
@@ -259,9 +276,12 @@ export interface EnrichmentSuggestion {
   value: unknown
   source: 'dictionary' | 'rule' | 'ai' | 'cleanup' | 'source' | 'rules' | string
   reason: string
-  evidence?: Array<{ source?: string; quote?: string }>
+  evidence?: Array<{ source?: string; sourceKey?: string; sourceType?: string; quote?: string }>
+  evidenceSource?: { key?: string; type?: string }
   safe: boolean
   attributeId?: number
+  default?: boolean
+  optional?: boolean
   preview?: RichContentPreview | null
   richMeta?: RichContentMeta | null
   replacement?: boolean
@@ -289,6 +309,12 @@ export interface EnrichmentJobItem {
   schemaNote?: string
   actions?: string[]
   itemOptions?: Record<string, boolean> | null
+  scoringSource?: string
+  officialGroupsUsed?: boolean
+  estimated?: boolean
+  scoringBasis?: Record<string, unknown>
+  optionalAttributes?: CollectAttributeName[]
+  optionalAttributeCount?: number
 }
 
 export interface EnrichmentJob {
@@ -333,6 +359,8 @@ export interface ScoreOptimizeActionDetail {
   action?: string
   label?: string
   deltaPoints?: number
+  official?: boolean
+  attributes?: string[]
 }
 
 export interface ScoreOptimizeBlockedGap {
@@ -361,6 +389,12 @@ export interface ScoreOptimizePlanItem {
   reason?: string
   itemOptions?: Record<string, boolean> | null
   grade?: { level?: string; label?: string; color?: string } | null
+  scoringSource?: string
+  officialGroupsUsed?: boolean
+  estimated?: boolean
+  scoringBasis?: Record<string, unknown>
+  optionalAttributeCount?: number
+  optionalAttributes?: CollectAttributeName[]
 }
 
 export interface ScoreOptimizePlan {
@@ -375,6 +409,8 @@ export interface ScoreOptimizePlan {
   blockedCount?: number
   expectedGain: number
   officialScoring?: boolean
+  scoringSource?: string
+  optionalAttributeCount?: number
   note?: string
   modules?: string[]
   items: ScoreOptimizePlanItem[]

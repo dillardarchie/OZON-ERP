@@ -1,7 +1,7 @@
 """内容评分内核（scoring）单测：公式档位、评分卡归一化、补分计划、适配器与路由。
 
 覆盖 08-云端AI模块.md §7 的口径：
-* 媒体 45 / 27 / 22.5 / 13.5 / 4.5 / 0，且「有视频但图不足 8 张」保底 18；
+* 媒体官方加和口径 min(100,(video?40:0)+imageTier(0/10/30/50/60))×0.45，共 10 种组合；
 * 文本 101–500 字 25 分、≥501 字或带富文本 12.5 分、100 字以内无富文本 0 分；
 * 属性填充率 >70% 30 分、50%–70% 15 分、15%–50% 7.5 分、≤15% 0 分。
 """
@@ -26,11 +26,23 @@ def test_media_tiers():
     assert engine.media_points(0, False) == 0.0
 
 
-def test_media_video_floor():
-    # 有视频但图不足 8 张：按 18 分保底，不按 0 张计 0 分
+def test_media_all_ten_combinations_additive():
+    # 官方加和口径：min(100, (hasVideo ? 40 : 0) + imageTier) * 0.45
+    # 有视频：8+ 45 / 5-7 40.5 / 3-4 31.5 / 1-2 22.5 / 0图 仅视频 18
+    assert engine.media_points(8, True) == 45.0
+    assert engine.media_points(5, True) == 40.5
+    assert engine.media_points(7, True) == 40.5
+    assert engine.media_points(3, True) == 31.5
+    assert engine.media_points(4, True) == 31.5
+    assert engine.media_points(1, True) == 22.5
+    assert engine.media_points(2, True) == 22.5
     assert engine.media_points(0, True) == 18.0
-    assert engine.media_points(2, True) == 18.0
-    assert engine.media_points(5, True) == 22.5
+    # 无视频：8+ 27 / 5-7 22.5 / 3-4 13.5 / 1-2 4.5 / 无媒体 0
+    assert engine.media_points(8, False) == 27.0
+    assert engine.media_points(5, False) == 22.5
+    assert engine.media_points(3, False) == 13.5
+    assert engine.media_points(1, False) == 4.5
+    assert engine.media_points(0, False) == 0.0
 
 
 def test_text_tiers():
@@ -584,3 +596,73 @@ def test_flags_for_respects_module_filter():
          "action": {"type": "ai_write_description"}},
     )
     assert svc.flags_for([card], ["text"]) == {"optimizeDescription": True}
+
+
+# ---------------------------------------------------------------- P0-1 真实样本对齐
+
+def test_media_formula_alignment_with_43_official_pairs():
+    """43 对官方 content_groups 样本（脱敏 fixture）对齐官方媒体加和口径。
+
+    旧实现把视频当 18 分保底：41 对原本一致，2 对（case-161/case-162）为
+    1–2 图+视频，旧值分别低 4.5 分；新口径 min(100,40+imageTier)×0.45 后 43/43 一致。
+    """
+    import json
+    from pathlib import Path
+
+    fixture = Path(__file__).parent / "fixtures" / "content_score_alignment_43.json"
+    cases = json.loads(fixture.read_text(encoding="utf-8"))["cases"]
+    assert len(cases) == 43
+    assert sum(1 for c in cases if c["formula_path"]) == 24
+    assert sum(1 for c in cases if not c["formula_path"]) == 19
+
+    def old_media(image_count, has_video):
+        count = max(0, int(image_count or 0))
+        if count >= 8:
+            base = 45.0 if has_video else 27.0
+        elif count >= 5:
+            base = 22.5
+        elif count >= 3:
+            base = 13.5
+        elif count >= 1:
+            base = 4.5
+        else:
+            base = 0.0
+        return max(base, 18.0 if has_video else 0.0)
+
+    def old_total(state):
+        return engine.round_half_up(
+            old_media(state["image_count"], state["has_video"])
+            + engine.text_points(state["description_len"], state["has_rich_content"])
+            + engine.attribute_points(state["attributes_filled"], state["attributes_total"]),
+            1,
+        )
+
+    mismatches = []
+    for case in cases:
+        assert case["sanitized_sku"].startswith("sku-")
+        if case["formula_path"]:
+            before = engine.total_points(case["before_state"])
+            assert abs(before - case["before_official_total"]) <= 0.5, case["case_id"]
+            new_total = engine.total_points(case["target_state"])
+            old_projection = old_total(case["target_state"])
+        else:
+            new_total = engine.round_half_up(
+                case["before_official_total"] + case["fallback_gain"], 1
+            )
+            old_projection = new_total
+        assert new_total == case["official_rating_after"], case["case_id"]
+        assert old_projection == case["old_expected"], case["case_id"]
+        if old_projection != case["official_rating_after"]:
+            mismatches.append((case["case_id"], old_projection, case["official_rating_after"]))
+
+    assert mismatches == [
+        ("case-161", 50.5, 55.0),
+        ("case-162", 73.0, 77.5),
+    ]
+    # 旧实现差异均来自 1–2 图 + 视频（18 vs 22.5）
+    for case in cases:
+        if case["case_id"] in {"case-161", "case-162"}:
+            state = case["target_state"]
+            assert state["image_count"] in (1, 2) and state["has_video"] is True
+            assert engine.media_points(state["image_count"], True) == 22.5
+            assert old_media(state["image_count"], True) == 18.0

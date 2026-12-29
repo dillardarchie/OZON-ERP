@@ -35,6 +35,17 @@ const gaps = computed(() => props.card?.gaps || [])
 const blockers = computed(() => props.card?.blockers || [])
 const attributes = computed(() => props.card?.attributes)
 const media = computed(() => props.card?.media)
+const officialUsed = computed(() => Boolean(props.card?.officialGroupsUsed || attributes.value?.scoringSource === 'official_groups'))
+const calibrated = computed(() => (
+  !officialUsed.value
+  && (
+    Boolean(attributes.value?.estimated)
+    || props.card?.scoringSource === 'calibrated_estimate'
+    || Boolean(props.card?.schemaStatus === 'ready' && attributes.value)
+  )
+))
+const optionalAttributes = computed(() => props.card?.optionalAttributes || [])
+const missingBaseline = computed(() => attributes.value?.missingBaseline || [])
 const schemaPending = computed(() => Boolean(props.card && props.card.schemaStatus && props.card.schemaStatus !== 'ready'))
 const descriptionLength = computed(() => Number(props.card?.text?.descriptionLength ?? 0))
 const hasRichContent = computed(() => Boolean(props.card?.text?.hasRichContent))
@@ -110,6 +121,12 @@ function gapClass(gap: CollectScoreGap): string[] {
           <div class="score-note" role="note">
             未上架预估，仅按 Ozon 内容评分规则估算（媒体 45 + 文本 25 + 其他属性 30），
             非 Ozon 官方评分；上架后以平台官方评分为准。
+            <template v-if="officialUsed">
+              其他属性采用本店已同步的 Ozon 官方评分缓存（other_attributes），媒体/文本仍按本地公式估算。
+            </template>
+            <template v-else-if="calibrated">
+              属性计分口径：未上架预估（校准）——按类目属性定义排除系统/媒体/文档/服务/合规等非计分字段，非 Ozon 完整官方评分。
+            </template>
           </div>
           <div v-if="schemaPending" class="schema-warning" role="status">
             {{ card.schemaNote || '待补类目：本地缺少类目属性定义' }}
@@ -163,9 +180,11 @@ function gapClass(gap: CollectScoreGap): string[] {
             <h3>属性填充明细</h3>
             <div class="attr-summary">
               已填 <strong>{{ attributes?.filled ?? 0 }}</strong> / {{ attributes?.total ?? 0 }}
-              <span v-if="attributes?.estimated" class="dim">（估算）</span>
+              <span v-if="officialUsed" class="dim">（官方评分缓存 other_attributes）</span>
+              <span v-else-if="calibrated" class="dim">（未上架预估（校准），非官方口径）</span>
               <span v-if="schemaPending" class="dim">（待补类目，分母未知）</span>
             </div>
+            <div v-if="attributes?.basisNote" class="attr-basis dim">{{ attributes.basisNote }}</div>
             <div v-if="(attributes?.missingRequired?.length || 0) > 0" class="attr-missing">
               <span class="missing-title">缺失必填属性：</span>
               <span
@@ -187,8 +206,27 @@ function gapClass(gap: CollectScoreGap): string[] {
                 等共 {{ attributes?.missingScored?.length }} 项
               </span>
             </div>
+            <div v-if="missingBaseline.length > 0" class="attr-missing">
+              <span class="missing-title">发布默认 / 系统字段（不计入提分）：</span>
+              <span
+                v-for="attr in missingBaseline"
+                :key="`baseline-${attr.id}`"
+                class="missing-chip"
+                :title="attr.reason || `属性 ID ${attr.id}`"
+              >{{ attr.name }}</span>
+            </div>
             <div v-if="!(attributes?.missingRequired?.length) && !(attributes?.missingScored?.length)" class="dim">
               所有计分属性均已填写
+            </div>
+            <div v-if="optionalAttributes.length > 0" class="attr-optional">
+              <span class="missing-title">可选 / 信息完善（非计分，{{ card.optionalAttributeCount ?? optionalAttributes.length }} 项）：</span>
+              <span
+                v-for="attr in optionalAttributes.slice(0, 12)"
+                :key="`optional-${attr.id}`"
+                class="missing-chip optional"
+                :title="attr.reason || `属性 ID ${attr.id}`"
+              >{{ attr.name }}</span>
+              <span v-if="optionalAttributes.length > 12" class="dim">等共 {{ optionalAttributes.length }} 项</span>
             </div>
           </section>
 
@@ -286,6 +324,9 @@ function gapClass(gap: CollectScoreGap): string[] {
 .missing-title{color:#8492a6}
 .missing-chip{display:inline-flex;align-items:center;padding:2px 7px;border-radius:4px;background:#f4f4f5;color:#606266;font-size:11.5px}
 .missing-chip.required{background:#fef0f0;color:#c73535}
+.missing-chip.optional{background:#f4f8ff;color:#5a6a7d}
+.attr-basis{margin:-2px 0 8px;line-height:1.5}
+.attr-optional{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px;font-size:12px}
 .blocker-list{margin:0;padding-left:18px;color:#c73535;font-size:12.5px;line-height:1.7}
 .dim{color:#94a3b8;font-size:12px}
 .media-facts{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:#5a6a7d;margin-bottom:6px}

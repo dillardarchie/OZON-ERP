@@ -313,6 +313,80 @@ describe('CollectView 属性评分环与评分详情', () => {
     dialog.unmount()
   })
 
+  it('校准分母与官方缓存/可选属性分开展示，不把非计分字段混入计分缺口', async () => {
+    const calibratedCard = baseCard('p-cal', 77.5, {
+      score: 77.5,
+      scoringSource: 'calibrated_estimate',
+      officialGroupsUsed: false,
+      attributes: {
+        filled: 9,
+        total: 12,
+        ratio: 0.75,
+        estimated: true,
+        scoringSource: 'calibrated_estimate',
+        basisNote: '未上架预估（校准）：按类目属性定义排除系统/媒体/文档/服务/合规等非计分字段',
+        missingRequired: [],
+        missingScored: [{ id: 4384, name: '配套' }],
+        missingBaseline: [{ id: 8229, name: '类型', baseline: true, reason: '发布默认/系统字段（不计作提分属性）' }],
+        optionalMissing: [{ id: 22232, name: 'HS 编码' }],
+      },
+      optionalAttributeCount: 16,
+      optionalAttributes: [
+        { id: 22232, name: 'HS 编码', reason: '合规字段，禁止 AI/自动填充' },
+        { id: 12748, name: '电池片数量', reason: '非计分属性，仅作信息完善' },
+      ],
+    })
+    const calibrated = mount(ContentScoreDialog, {
+      attachTo: document.body,
+      props: { visible: true, product: { id: 'p-cal', title: '校准商品' }, card: calibratedCard },
+    })
+    await flushPromises()
+    const calText = calibrated.text()
+    expect(calText).toContain('未上架预估（校准）')
+    expect(calText).toContain('非 Ozon 官方评分')
+    expect(calText).toContain('（未上架预估（校准），非官方口径）')
+    expect(calText).toContain('未填计分属性：')
+    expect(calText).toContain('配套')
+    expect(calText).toContain('发布默认 / 系统字段（不计入提分）：')
+    expect(calText).toContain('可选 / 信息完善（非计分，16 项）')
+    expect(calText).toContain('HS 编码')
+    expect(calibrated.find('.missing-chip.optional').exists()).toBe(true)
+    calibrated.unmount()
+
+    const officialCard = baseCard('p-off', 62.5, {
+      score: 62.5,
+      scoringSource: 'official_groups',
+      officialGroupsUsed: true,
+      attributes: {
+        filled: 9,
+        total: 12,
+        ratio: 0.75,
+        estimated: false,
+        scoringSource: 'official_groups',
+        officialRating: 50,
+        officialWeight: 30,
+        officialPoints: 15,
+        missingRequired: [],
+        missingScored: [{ id: 4384, name: '配套' }],
+        missingBaseline: [],
+        optionalMissing: [{ id: 8789, name: 'PDF文件名称' }],
+      },
+      optionalAttributeCount: 1,
+      optionalAttributes: [{ id: 8789, name: 'PDF文件名称', reason: '非计分/信息完善字段' }],
+    })
+    const official = mount(ContentScoreDialog, {
+      attachTo: document.body,
+      props: { visible: true, product: { id: 'p-off', title: '官方缓存商品' }, card: officialCard },
+    })
+    await flushPromises()
+    const offText = official.text()
+    expect(offText).toContain('本店已同步的 Ozon 官方评分缓存（other_attributes）')
+    expect(offText).toContain('（官方评分缓存 other_attributes）')
+    expect(offText).not.toContain('（未上架预估（校准），非官方口径）')
+    expect(offText).toContain('PDF文件名称')
+    official.unmount()
+  })
+
   it('richContent 展示摘要而非裸 JSON，布局可读', () => {
     const paired = JSON.stringify({
       version: 0.3,
