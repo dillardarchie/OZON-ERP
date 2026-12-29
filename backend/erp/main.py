@@ -159,6 +159,22 @@ def _reconcile_patrol_jobs() -> None:
 
 
 @app.on_event("startup")
+def _reconcile_catalog_enrichment_jobs() -> None:
+    """Mark durable collect-box enrichment jobs left active by a restart as interrupted."""
+    try:
+        from sqlalchemy.orm import sessionmaker
+        from .core.database import engine
+        from .modules.catalog import enrichment_jobs
+
+        factory = sessionmaker(bind=engine(), expire_on_commit=False)
+        count = enrichment_jobs.mark_interrupted(factory)
+        if count:
+            print(f"[采集箱丰富信息] ERP 重启核对：{count} 个任务标记为中断，可重试继续")
+    except Exception as exc:  # noqa: BLE001 - old DBs may not have migration yet
+        print(f"[采集箱丰富信息] 启动核对跳过: {exc}")
+
+
+@app.on_event("startup")
 def _start_publish_poller() -> None:
     """后台定时轮询处理中的发布任务。
 

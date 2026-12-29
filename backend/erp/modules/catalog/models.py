@@ -9,7 +9,18 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -118,6 +129,72 @@ class ProductFavorite(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+
+class CatalogEnrichmentJob(Base):
+    """采集箱 AI 丰富信息 / 评分缺口优化后台任务（持久化）。
+
+    只保存待审核草稿与逐商品结果摘要，不写线上商品；真正写回必须经
+    ``POST /api/catalog/enrichment/apply`` 校验并落入 ``products`` 表与审计。
+    """
+
+    __tablename__ = "catalog_enrichment_jobs"
+    __table_args__ = (
+        Index("ix_catalog_enrichment_jobs_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    # pending/running/completed/interrupted
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    # manual（AI 丰富信息） / score_optimize（评分缺口一键优化）
+    mode: Mapped[str] = mapped_column(String(24), nullable=False, default="manual")
+    options: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    enrich_version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    preview_version: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    expected_gain: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class CatalogEnrichmentJobItem(Base):
+    """采集箱丰富信息任务逐商品状态与审核草稿摘要。"""
+
+    __tablename__ = "catalog_enrichment_job_items"
+    __table_args__ = (
+        UniqueConstraint("job_id", "position", name="uq_catalog_enrichment_job_item_position"),
+        Index("ix_catalog_enrichment_job_items_job", "job_id", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("catalog_enrichment_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    product_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # pending/running/success/failed/skipped/interrupted
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    error_code: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    title: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    base_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    score_before: Mapped[float | None] = mapped_column(Float, nullable=True)
+    score_after_estimate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    estimated_gain: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    schema_status: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    schema_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    enrich_version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    actions: Mapped[list[Any]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    item_options: Mapped[dict[str, Any] | None] = mapped_column(JSON_TYPE, nullable=True)
+    suggestions: Mapped[list[Any]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    notes: Mapped[list[Any]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class SelectionRule(Base):

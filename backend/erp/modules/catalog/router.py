@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ...core.database import get_session
-from . import content_score, enrichment_jobs, enrichment_service, service
+from . import content_score, enrichment_jobs, enrichment_service, score_optimize, service
 
 router = APIRouter(tags=["catalog"])
 
@@ -57,6 +57,17 @@ class ContentScoresRequest(BaseModel):
 class EnrichmentJobCreate(BaseModel):
     productIds: list[str] = Field(default_factory=list)
     options: dict[str, Any] = Field(default_factory=dict)
+
+
+class ScoreOptimizeRequest(BaseModel):
+    productIds: list[str] = Field(default_factory=list)
+    modules: list[str] = Field(default_factory=list)
+    dryRun: bool = True
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class EnrichmentRecheckRequest(BaseModel):
+    before: Any = None
 
 
 class EnrichmentRetryRequest(BaseModel):
@@ -347,6 +358,37 @@ def retry_enrichment_job(job_id: str, body: EnrichmentRetryRequest | None = None
     except enrichment_service.EnrichmentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     return {"jobId": job_id, "job": job}
+
+
+@router.post("/api/catalog/enrichment/jobs/{job_id}/recheck", summary="复核评分缺口优化任务评分")
+def recheck_enrichment_job(
+    job_id: str,
+    body: EnrichmentRecheckRequest | None = None,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        return score_optimize.recheck_job(session, job_id, before=body.before if body else None)
+    except enrichment_service.EnrichmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.post("/api/catalog/score-optimize", summary="评分缺口一键优化（dryRun 计划或创建持久化任务）")
+def score_optimize_create(
+    body: ScoreOptimizeRequest, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    try:
+        if body.dryRun:
+            return score_optimize.plan_products(
+                session, body.productIds, modules=body.modules
+            )
+        result = score_optimize.create_score_optimize_job(
+            session, body.productIds, modules=body.modules, options=body.options
+        )
+    except enrichment_service.EnrichmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    if result.get("started") and result.get("jobId"):
+        enrichment_jobs.spawn_job_thread(result["jobId"])
+    return result
 
 
 @router.post("/api/catalog/enrichment/apply", summary="审核应用 AI 丰富信息建议到采集箱商品")
