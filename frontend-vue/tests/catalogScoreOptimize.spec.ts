@@ -277,9 +277,13 @@ describe('采集箱评分缺口一键优化', () => {
     expect(doneItem.text()).toContain('补全属性（fill_attributes）')
     expect(doneItem.text()).toContain('预估分 29.5 → 37')
     expect(doneItem.text()).toContain('本地字典')
-    expect(dialog.find('.enrich-apply').text()).toBe('应用选中项（1 项）')
+    expect(dialog.find('.enrich-apply').text()).toBe('一键应用全部（1 个商品）')
 
     await dialog.find('.enrich-apply').trigger('click')
+    await flushPromises()
+    expect(applyBody).toBeNull()
+    expect(dialog.find('.apply-confirm').exists()).toBe(true)
+    await dialog.find('.enrich-apply-confirm').trigger('click')
     await flushPromises()
     expect(applyBody).toEqual({
       items: [{
