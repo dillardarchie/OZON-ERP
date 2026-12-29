@@ -1211,11 +1211,19 @@ def _generate_rich_suggestion(
     desc_len: int,
     has_rich: bool,
     notes: list[dict[str, Any]],
+    template: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Run the shared Ozon V03 rich generator for one collector product (draft only)."""
-    from . import enrichment_rich
+    from . import enrichment_rich, enrichment_templates
     from ..content_optimizer import rich_generation
 
+    template = template or enrichment_templates.default_snapshot()
+    image_source = str(template.get("imageSource") or "main")
+    max_images = int(template.get("maxImages") or 4)
+    text_only = str(template.get("kind") or "image_text") == "text_only"
+    raw_layout = str(template.get("layout") or "auto")
+    layout = None if raw_layout in ("", "auto", "text") else raw_layout
+    prompt_hint = str(template.get("promptHint") or "")
     data, gallery = enrichment_rich.build_collector_product_data(product)
     state_status = str(rich_state.get("status") or "invalid")
     state_reason = str(rich_state.get("reason") or "")
@@ -1227,9 +1235,13 @@ def _generate_rich_suggestion(
             source={},
             model_status=_rich_model_status(),
             flags={"optimizeRichContent": True},
+            layout=layout,
             allow_text_only=True,
+            text_only=text_only,
+            max_images=max_images,
+            prompt_hint=prompt_hint,
             select_images=lambda info, attrs, gallery_arg, *, max_images=4: enrichment_rich.select_collector_images(
-                product, max_images=max_images
+                product, max_images=max_images, image_source=image_source
             ),
             call_ai=None,
             url_validator=enrichment_rich.collector_delivery_url_allowed,
@@ -1255,8 +1267,15 @@ def _generate_rich_suggestion(
         })
         return None
 
+    fallback_note = str(((generated.get("selection") or {}).get("fallbackNote")) or "")
+    if fallback_note:
+        notes.append({"scope": "richContent", "reason": f"富内容选图提示：{fallback_note}"})
     preview = enrichment_rich.build_rich_preview(generated)
     rich_meta = enrichment_rich.build_rich_meta(generated)
+    rich_meta["templateId"] = str(template.get("id") or "")
+    rich_meta["templateName"] = str(template.get("name") or "")
+    rich_meta["templateKind"] = str(template.get("kind") or "image_text")
+    rich_meta["imageSource"] = str(template.get("imageSource") or "main")
     block_count = len(generated.get("blocks") or [])
     after_summary = enrichment_rich.summarize_rich_content(
         layout=generated.get("layout") or "text",
@@ -1695,12 +1714,18 @@ def generate_suggestions(
                 if rich_state.get("valid"):
                     notes.append({"scope": "richContent", "reason": "已有有效富内容，默认保留不覆盖"})
                 else:
+                    from . import enrichment_templates
+
+                    template, template_note = enrichment_templates.resolve_for_options(session, opts)
+                    if template_note:
+                        notes.append({"scope": "richContent", "reason": template_note})
                     rich_suggestion = _generate_rich_suggestion(
                         product,
                         rich_state=rich_state,
                         desc_len=desc_len,
                         has_rich=has_rich,
                         notes=notes,
+                        template=template,
                     )
                     if rich_suggestion is not None:
                         suggestions.append(rich_suggestion)
@@ -1753,6 +1778,7 @@ def generate_suggestions(
             "optimizeDescription": optimize_description,
             "optimizeHashtags": optimize_hashtags,
             "optimizeAttributes": optimize_attributes,
+            "richTemplateId": str(opts.get("richTemplateId") or ""),
         },
     }
 

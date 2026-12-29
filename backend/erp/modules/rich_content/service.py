@@ -236,11 +236,11 @@ def _plain_image(entry: Any, index: int) -> dict[str, Any]:
     return {"image_id": image_id, "index": index + 1, "url": url}
 
 
-def _clean_paired_blocks(blocks: Any) -> list[dict[str, Any]]:
+def _clean_paired_blocks(blocks: Any, max_blocks: int = PAIRED_MAX_BLOCKS) -> list[dict[str, Any]]:
     if not isinstance(blocks, list) or not blocks:
         raise RichContentError("没有可用的图文块")
-    if len(blocks) > PAIRED_MAX_BLOCKS:
-        raise RichContentError("图文块最多 4 块")
+    if len(blocks) > max_blocks:
+        raise RichContentError(f"图文块最多 {max_blocks} 块")
     cleaned: list[dict[str, Any]] = []
     for row in blocks:
         if not isinstance(row, dict):
@@ -276,7 +276,7 @@ def _walk_widget_names(node: Any) -> list[str]:
 
 
 def _validate_built_document(document: dict[str, Any], layout: str, expected_urls: list[str],
-                             block_count: int) -> None:
+                             block_count: int, max_blocks: int = PAIRED_MAX_BLOCKS) -> None:
     if document.get("version") != 0.3 or isinstance(document.get("version"), bool):
         raise RichContentError("富内容 version 必须为数字 0.3")
     if "raImageList" in _walk_widget_names(document):
@@ -288,8 +288,8 @@ def _validate_built_document(document: dict[str, Any], layout: str, expected_url
         if len(content) != 1 or content[0].get("widgetName") != "raShowcase" or content[0].get("type") != "chess":
             raise RichContentError("chess 布局必须为单个 raShowcase/chess 组件")
         blocks = content[0].get("blocks")
-        if not isinstance(blocks, list) or not 1 <= len(blocks) <= PAIRED_MAX_BLOCKS:
-            raise RichContentError("chess 图文块数量需在 1–4 之间")
+        if not isinstance(blocks, list) or not 1 <= len(blocks) <= max_blocks:
+            raise RichContentError(f"chess 图文块数量需在 1–{max_blocks} 之间")
         if len(blocks) != block_count:
             raise RichContentError("chess 图文块数量与有效图片不一致")
         urls = []
@@ -342,9 +342,14 @@ def build_paired_rich_content(blocks: list[dict[str, Any]], images: list[Any],
         layout = "chess"
     if layout not in PAIRED_LAYOUTS:
         raise RichContentError(f"不支持的富内容布局：{layout}")
-    prepared = _clean_paired_blocks(blocks)
-    if isinstance(images, list) and len(images) > PAIRED_MAX_BLOCKS:
-        raise RichContentError("图片最多 4 张")
+    try:
+        max_blocks = int(meta.get("maxBlocks") or PAIRED_MAX_BLOCKS)
+    except (TypeError, ValueError):
+        max_blocks = PAIRED_MAX_BLOCKS
+    max_blocks = max(1, min(max_blocks, 8))
+    prepared = _clean_paired_blocks(blocks, max_blocks)
+    if isinstance(images, list) and len(images) > max_blocks:
+        raise RichContentError(f"图片最多 {max_blocks} 张")
     image_entries = [_plain_image(entry, index) for index, entry in enumerate(images or [])]
     if layout != "text" and not image_entries:
         raise RichContentError("没有可用的商品原图，无法生成图文布局")
@@ -409,7 +414,7 @@ def build_paired_rich_content(blocks: list[dict[str, Any]], images: list[Any],
     validate_rich_schema(cleaned)
     roundtrip = json.loads(json.dumps(cleaned, ensure_ascii=False))
     validate_rich_schema(roundtrip)
-    _validate_built_document(roundtrip, layout, expected_urls, block_count)
+    _validate_built_document(roundtrip, layout, expected_urls, block_count, max_blocks)
     return roundtrip
 
 

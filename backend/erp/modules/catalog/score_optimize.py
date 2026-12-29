@@ -21,7 +21,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import content_score, enrichment_jobs, enrichment_rich, enrichment_service
+from . import (
+    content_score,
+    enrichment_jobs,
+    enrichment_rich,
+    enrichment_service,
+    enrichment_templates,
+)
 from . import service as catalog_service
 from .models import CatalogEnrichmentJob, Product
 
@@ -257,8 +263,19 @@ def plan_products(
     modules: list[str] | None = None,
     allow_ai: bool = True,
     include_status: bool = True,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure read-only planning: map score gaps to optimization actions and gains."""
+    opts = options if isinstance(options, dict) else {}
+    try:
+        rich_templates = enrichment_templates.list_templates(session)
+        selected_template = enrichment_templates.snapshot_for_job(
+            session, opts.get("richTemplateId")
+        )
+    except enrichment_templates.RichTemplateError as exc:
+        raise enrichment_service.EnrichmentError(
+            exc.message, status_code=exc.status_code, code=exc.code
+        ) from exc
     ids = _normalize_ids(product_ids)
     if not ids:
         raise enrichment_service.EnrichmentError(
@@ -315,6 +332,8 @@ def plan_products(
         "items": items,
         "missingIds": missing,
         "previewVersion": preview.get("previewVersion") or content_score.PREVIEW_VERSION,
+        "richTemplates": rich_templates,
+        "selectedRichTemplate": selected_template,
         "recheck": None,
     }
 
@@ -330,7 +349,7 @@ def create_score_optimize_job(
     opts = options if isinstance(options, dict) else {}
     allow_ai = bool(opts.get("allowAi", True))
     plan = plan_products(
-        session, product_ids, modules=modules, allow_ai=allow_ai, include_status=True
+        session, product_ids, modules=modules, allow_ai=allow_ai, include_status=True, options=opts
     )
     if plan["runnable"] == 0:
         return {
@@ -340,10 +359,13 @@ def create_score_optimize_job(
             "reason": plan["reason"] or _empty_reason(plan["items"], plan["missingIds"]),
         }
     valid_ids = [item["productId"] for item in plan["items"] if item["productId"]]
+    selected_template = plan.get("selectedRichTemplate") or enrichment_templates.default_snapshot()
     base_options = {
         "allowRewriteTitle": False,
         "allowRewriteDescription": False,
         "allowRichContent": False,
+        "richTemplateId": selected_template.get("id") or enrichment_templates.DEFAULT_TEMPLATE_ID,
+        "richTemplate": selected_template,
         "allowAi": allow_ai,
         "optimizeTitle": False,
         "optimizeDescription": False,

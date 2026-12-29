@@ -70,13 +70,21 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
                            select_images: Callable[..., dict[str, Any]] | None = None,
                            call_ai: Callable[..., str] | None = None,
                            url_validator: Callable[[str], bool] | None = None,
-                           extra_warnings: list[str] | None = None) -> dict[str, Any]:
+                           extra_warnings: list[str] | None = None,
+                           text_only: bool = False,
+                           max_images: int = 4,
+                           prompt_hint: str = "") -> dict[str, Any]:
     """Select images → deliver → call AI → parse/validate → build V03 document.
 
     ``allow_text_only`` lets a caller degrade to a text-only document when no
     usable original image exists (the online draft flow keeps the strict
     behaviour and raises instead).  ``url_validator`` is forwarded to image
     delivery so collector callers can enforce their own public-URL policy.
+
+    ``text_only=True`` skips image selection/delivery entirely and never calls
+    the vision model (used by the pure-text template); ``max_images`` (1–8) caps
+    selected/delivered images and paired blocks; ``prompt_hint`` is injected as
+    a subordinate style hint that cannot override V03/Russian/safety rules.
     """
     from ...shared import ai_service
     from ..rich_content.service import RichContentError
@@ -87,10 +95,21 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
         gallery = media_plan.gallery_urls(snapshot, info)
     all_attrs = list(data.get("attrs") or []) + media_plan.complex_fields(snapshot)
     model_status = model_status or {}
-    selector = select_images or product_context.select_original_images
-    selection = selector(info, all_attrs, list(gallery or []), max_images=4)
-    selected = list(selection["selected"])
-    if image_filters:
+    max_images = max(1, min(int(max_images or 4), 8))
+    max_blocks = 4 if text_only else max_images
+    style_hint = " ".join(str(prompt_hint or "").split())[:300]
+    if text_only:
+        selection: dict[str, Any] = {
+            "selected": [], "skipped": [], "targetCount": 0, "validCount": 0,
+            "manualReview": False, "needsManualReview": False, "notes": [],
+            "imageSource": "none", "fallbackNote": "",
+        }
+        selected: list[dict[str, Any]] = []
+    else:
+        selector = select_images or product_context.select_original_images
+        selection = selector(info, all_attrs, list(gallery or []), max_images=max_images)
+        selected = list(selection["selected"])
+    if image_filters and not text_only:
         wanted = [str(value).strip() for value in image_filters if str(value).strip()]
         if wanted:
             by_key: dict[str, dict[str, Any]] = {}
@@ -119,9 +138,12 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
     parts: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
     degrade_reason = ""
-    if selected and product_context.configured(model_status.get("vision")):
+    if text_only:
+        pass
+    elif selected and product_context.configured(model_status.get("vision")):
         delivery_kwargs: dict[str, Any] = {
-            "limit": 4, "allow_remote_fallback": False, "use_thumbnails": True,
+            "limit": max_images, "max_limit": max_images,
+            "allow_remote_fallback": False, "use_thumbnails": True,
         }
         if url_validator is not None:
             delivery_kwargs["url_validator"] = url_validator
@@ -141,7 +163,7 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
     source = source or {}
     basis = product_context.fact_basis(data, source)
     active_flags = normalized_rich_flags(flags)
-    outputs = {"rich_blocks": {"minBlocks": 1, "maxBlocks": 4}}
+    outputs = {"rich_blocks": {"minBlocks": 1, "maxBlocks": max_blocks}}
 
     def build_request(active_delivered: list[dict[str, Any]]) -> dict[str, Any]:
         request_outputs = {
@@ -153,6 +175,8 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
         request = product_context.request(data, source, {}, active_flags, request_outputs, list(gallery or []))
         request["outputs"] = request_outputs
         request["fact_basis"] = basis
+        if style_hint:
+            request["style_hint"] = style_hint
         request["product_info"]["vision_image_count"] = len(active_delivered)
         request["product_info"]["attached_images"] = [
             {"image_id": row.get("image_id"), "index": row.get("index")} for row in active_delivered
@@ -215,14 +239,18 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
     try:
         if delivered:
             parsed = product_context.parse_paired_rich_blocks(
-                reply.get("rich_blocks"), delivered, basis, omitted=reply.get("omitted"))
+                reply.get("rich_blocks"), delivered, basis, omitted=reply.get("omitted"),
+                max_blocks=max_blocks)
             blocks, omitted = parsed["blocks"], parsed["omitted"]
-            layout_use = layout or "chess"
+            requested_layout = str(layout or "").strip().lower()
+            layout_use = requested_layout if requested_layout in ("chess", "roll") else "chess"
         else:
-            blocks = product_context.parse_text_rich_blocks(reply.get("rich_blocks"), basis)
+            blocks = product_context.parse_text_rich_blocks(
+                reply.get("rich_blocks"), basis, max_blocks=max_blocks)
             omitted = []
             layout_use = "text"
-        document = rich_content_ai.build_paired_rich_content(blocks, delivered, meta={"layout": layout_use})
+        document = rich_content_ai.build_paired_rich_content(
+            blocks, delivered, meta={"layout": layout_use, "maxBlocks": max_blocks})
     except (ValueError, RichContentError) as exc:
         raise RichGenerationError(f"富内容校验未通过：{exc}", 422) from exc
     meta_final = model_meta(used_meta, model_status, purpose, delivered, degrade_reason, fallback_calls)
@@ -239,4 +267,5 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
         "layout": layout_use, "model": meta_final, "warnings": validation_warnings,
         "degradeReason": degrade_reason, "fallbackCalls": fallback_calls,
         "purpose": purpose, "gallery": list(gallery or []), "basis": basis,
+        "templateMode": "text_only" if text_only else "image_text",
     }

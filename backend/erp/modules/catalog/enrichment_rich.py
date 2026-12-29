@@ -149,18 +149,43 @@ def _safe_fetch_image_bytes(url: str) -> bytes:
     return data
 
 
+def _dedupe_base_urls(urls: list[str]) -> list[str]:
+    rows: list[str] = []
+    seen: set[str] = set()
+    for url in urls:
+        base = url.split("?", 1)[0].split("#", 1)[0]
+        if base in seen:
+            continue
+        seen.add(base)
+        rows.append(url)
+    return rows
+
+
 def collector_gallery(product: dict[str, Any]) -> list[str]:
     """Product's own images + detailImages, de-duplicated by URL (query kept)."""
-    urls: list[str] = []
-    seen: set[str] = set()
-    for key in ("images", "detailImages"):
-        for url in _raw_url_list(product.get(key)):
-            base = url.split("?", 1)[0].split("#", 1)[0]
-            if base in seen:
-                continue
-            seen.add(base)
-            urls.append(url)
-    return urls
+    return _dedupe_base_urls(
+        _raw_url_list(product.get("images")) + _raw_url_list(product.get("detailImages"))
+    )
+
+
+def collector_source_images(product: dict[str, Any], image_source: str = "all") -> list[str]:
+    """Candidate image URLs by template imageSource.
+
+    * ``main``: 主图优先——商品主图在前，主图不足时用细节图补齐（与既有自动选图
+      顺序一致；主图可用时不会先选细节图）。
+    * ``detail``: 细节图优先——detailImages 在前，不足时回退主图（调用方会写说明）。
+    * ``all``: 主图 + 细节图综合（主图在前、细节图补充）。
+    """
+    source = str(image_source or "all").strip().lower()
+    main_urls = _dedupe_base_urls(_raw_url_list(product.get("images")))
+    detail_urls = _dedupe_base_urls(_raw_url_list(product.get("detailImages")))
+    if source == "main":
+        return _dedupe_base_urls(main_urls + detail_urls)
+    if source == "detail":
+        return _dedupe_base_urls(detail_urls + main_urls)
+    if source == "all":
+        return _dedupe_base_urls(main_urls + detail_urls)
+    return []
 
 
 def _collector_excluded_urls(product: dict[str, Any]) -> set[str]:
@@ -326,19 +351,48 @@ def collector_content_locked(product: dict[str, Any]) -> str:
 
 
 def select_collector_images(product: dict[str, Any], *, max_images: int = 4,
-                            fetch: Any = None) -> dict[str, Any]:
-    """Safe collector original-image selection (own images only, public HTTPS)."""
-    data, gallery = build_collector_product_data(product)
+                            fetch: Any = None, image_source: str = "all") -> dict[str, Any]:
+    """Safe collector original-image selection (own images only, public HTTPS).
+
+    ``image_source`` selects the candidate order: ``main`` (主图优先，细节图补齐),
+    ``detail`` (细节图优先，不足回退主图并附 ``fallbackNote``), ``all`` (主图+细节图).
+    """
+    source = str(image_source or "all").strip().lower()
+    if source not in {"main", "detail", "all"}:
+        source = "all"
+    data, _gallery = build_collector_product_data(product)
     info = data["info"]
     attrs = data["attrs"]
     excluded = _collector_excluded_urls(product)
-    return product_context.select_original_images(
-        info, attrs, gallery,
+    candidates = collector_source_images(product, source)
+    detail_bases = {
+        url.split("?", 1)[0].split("#", 1)[0]
+        for url in _raw_url_list(product.get("detailImages"))
+    }
+    selection = product_context.select_original_images(
+        info, attrs, candidates,
         excluded_urls=sorted(excluded),
         fetch=fetch or _safe_fetch_image_bytes,
         max_images=max_images,
         allow_url=collector_url_allowed,
     )
+    fallback_note = ""
+    if source == "detail":
+        selected = list(selection.get("selected") or [])
+        detail_count = sum(
+            1 for row in selected
+            if str(row.get("url") or "").split("?", 1)[0].split("#", 1)[0] in detail_bases
+        )
+        main_used = len(selected) - detail_count
+        if main_used > 0:
+            fallback_note = (
+                f"细节图不足（detailImages 可用 {detail_count} 张），"
+                f"已按模板回退使用 {main_used} 张商品主图"
+            )
+            selection["notes"] = list(selection.get("notes") or []) + [fallback_note]
+    selection["imageSource"] = source
+    selection["fallbackNote"] = fallback_note
+    return selection
 
 
 def summarize_rich_content(*, layout: str, block_count: int, image_count: int) -> str:
