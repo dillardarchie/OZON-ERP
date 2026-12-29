@@ -89,6 +89,9 @@ def normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
         "allowRewriteDescription": bool(raw.get("allowRewriteDescription", False)),
         # 富内容默认生成（已有有效富内容不覆盖）；显式 allowRichContent=false 可关闭
         "allowRichContent": bool(raw.get("allowRichContent", True)),
+        # 「已有副内容也替换」：仅当生成富内容开启时才生效；默认关闭（沿用默认保留不覆盖）
+        "allowReplaceRichContent": bool(raw.get("allowReplaceRichContent", False))
+        and bool(raw.get("allowRichContent", True)),
         # 副内容模板：任务创建时落快照，运行期修改/删除模板不影响已创建任务
         "richTemplateId": rich_template_id,
         "richTemplate": snapshot,

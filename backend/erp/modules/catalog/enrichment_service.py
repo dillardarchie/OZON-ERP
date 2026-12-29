@@ -1212,6 +1212,7 @@ def _generate_rich_suggestion(
     has_rich: bool,
     notes: list[dict[str, Any]],
     template: dict[str, Any] | None = None,
+    replace_existing: bool = False,
 ) -> dict[str, Any] | None:
     """Run the shared Ozon V03 rich generator for one collector product (draft only)."""
     from . import enrichment_rich, enrichment_templates
@@ -1283,7 +1284,24 @@ def _generate_rich_suggestion(
         image_count=preview["imageCount"],
     )
     invalid_existing = bool(rich_state.get("exists")) and not bool(rich_state.get("valid"))
-    if invalid_existing:
+    replacing_valid = bool(replace_existing) and bool(rich_state.get("valid"))
+    if replacing_valid:
+        existing_digest = str(rich_state.get("digest") or "")
+        existing_document = rich_state.get("document")
+        existing_blocks = enrichment_rich.rich_document_block_count(existing_document)
+        digest_label = existing_digest[:12] or "无摘要"
+        before = f"将替换已有有效富内容（{existing_blocks} 块，原摘要 {digest_label}）"
+        prefix = "将替换已有有效富内容；"
+        rich_meta["replacement"] = True
+        rich_meta["replaced"] = {
+            "status": "valid",
+            "digest": existing_digest,
+            "blockCount": existing_blocks,
+        }
+        warnings = list(preview.get("warnings") or [])
+        warnings.append("将替换商品已有有效富内容，应用并确认后旧副内容会被覆盖")
+        preview["warnings"] = warnings
+    elif invalid_existing:
         before = f"已有无效富内容（{rich_state.get('status') or 'invalid'}）"
         prefix = f"原富内容无效（{rich_state.get('status') or 'invalid'}），应用时替换 11254；"
     else:
@@ -1312,7 +1330,14 @@ def _generate_rich_suggestion(
     )
     suggestion["preview"] = preview
     suggestion["richMeta"] = rich_meta
-    notes.append({"scope": "richContent", "reason": f"已生成富内容草稿：{after_summary}，需审核后应用"})
+    if replacing_valid:
+        suggestion["replacement"] = True
+    note_reason = (
+        f"将替换已有有效富内容并生成新草稿：{after_summary}，需审核后勾选应用"
+        if replacing_valid
+        else f"已生成富内容草稿：{after_summary}，需审核后应用"
+    )
+    notes.append({"scope": "richContent", "reason": note_reason})
     return suggestion
 
 
@@ -1329,6 +1354,7 @@ def generate_suggestions(
     rewrite_title = bool(opts.get("allowRewriteTitle"))
     rewrite_description = bool(opts.get("allowRewriteDescription"))
     allow_rich = bool(opts.get("allowRichContent", True))
+    allow_replace_rich = bool(opts.get("allowReplaceRichContent", False)) and allow_rich
     allow_ai = bool(opts.get("allowAi", allow_ai))
     # 评分缺口优化可按模块开关；手动丰富信息默认全部开启，保持既有行为
     optimize_title = bool(opts.get("optimizeTitle", True))
@@ -1711,7 +1737,8 @@ def generate_suggestions(
                 notes.append({"scope": "richContent", "reason": f"{locked_reason}，已跳过富内容生成"})
             else:
                 rich_state = enrichment_rich.collector_rich_state(product)
-                if rich_state.get("valid"):
+                valid_existing = bool(rich_state.get("valid"))
+                if valid_existing and not allow_replace_rich:
                     notes.append({"scope": "richContent", "reason": "已有有效富内容，默认保留不覆盖"})
                 else:
                     from . import enrichment_templates
@@ -1726,6 +1753,7 @@ def generate_suggestions(
                         has_rich=has_rich,
                         notes=notes,
                         template=template,
+                        replace_existing=valid_existing and allow_replace_rich,
                     )
                     if rich_suggestion is not None:
                         suggestions.append(rich_suggestion)
@@ -1774,6 +1802,7 @@ def generate_suggestions(
             "allowRewriteTitle": rewrite_title,
             "allowRewriteDescription": rewrite_description,
             "allowRichContent": allow_rich,
+            "allowReplaceRichContent": allow_replace_rich,
             "optimizeTitle": optimize_title,
             "optimizeDescription": optimize_description,
             "optimizeHashtags": optimize_hashtags,
@@ -1796,6 +1825,7 @@ def _prepare_product_updates(
     schema_status: str,
     schema_attrs: list[dict[str, Any]],
     dict_cache: dict[tuple[int, int, int], list[dict[str, Any]]],
+    allow_replace_rich_content: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str, str]:
     """校验全部选中项 → (updates, applied_details, before_hash, after_preview_hash)。"""
     if not isinstance(selections, list) or not selections:
@@ -1846,7 +1876,8 @@ def _prepare_product_updates(
             if locked_reason:
                 raise EnrichmentError(locked_reason, code="plain_description_locked")
             rich_state = enrichment_rich.collector_rich_state(product)
-            if rich_state.get("valid"):
+            replacing_valid = bool(rich_state.get("valid"))
+            if replacing_valid and not allow_replace_rich_content:
                 raise EnrichmentError(
                     "已有有效富内容，默认不允许覆盖（richContent 锁定）",
                     status_code=409,
@@ -1876,12 +1907,15 @@ def _prepare_product_updates(
                 "blocks": enrichment_rich.rich_document_block_count(document),
                 "bytes": len(rich_json.encode("utf-8")),
             }
-            details.append({
+            detail_row: dict[str, Any] = {
                 "key": key,
                 "label": "富内容（图文描述）",
                 "before": before_summary,
                 "after": after_summary,
-            })
+            }
+            if replacing_valid:
+                detail_row["replacedExisting"] = True
+            details.append(detail_row)
         elif key.startswith("attribute:"):
             attr_id = content_score.normalize_attribute_id(key.split(":", 1)[1])
             if not attr_id:
@@ -1956,6 +1990,7 @@ def apply_product_selections(
     base_hash: str,
     selections: list[dict[str, Any]],
     schema_cache: dict[tuple[int, int], list[dict[str, Any]]] | None = None,
+    allow_replace_rich_content: bool = False,
 ) -> dict[str, Any]:
     """把用户勾选的建议写回采集箱商品：baseHash 冲突检查 + 重新校验 + 审计。"""
     product = catalog_service.find_by_id(session, product_id)
@@ -1987,8 +2022,10 @@ def apply_product_selections(
         schema_status=schema_status,
         schema_attrs=schema_attrs,
         dict_cache=dict_cache,
+        allow_replace_rich_content=allow_replace_rich_content,
     )
     applied_keys = [row["key"] for row in details]
+    replaced_rich = any(row.get("replacedExisting") for row in details)
     updated = catalog_service.update_product(session, product_id, updates, restrict=False)
     if not updated:
         raise EnrichmentError("采集箱商品不存在", status_code=404, code="not_found")
@@ -2013,6 +2050,7 @@ def apply_product_selections(
                 "label": row.get("label"),
                 "before": row.get("before"),
                 "after": row.get("after"),
+                **({"replacedExisting": True} if row.get("replacedExisting") else {}),
             }
             for row in details
         ],
@@ -2021,10 +2059,12 @@ def apply_product_selections(
         "schemaStatus": schema_status,
         "schemaNote": schema_note,
     }
+    if replaced_rich:
+        audit_entry["replacedRichContent"] = True
     _append_audit(session, product_id, audit_entry)
     session.flush()
     refreshed = catalog_service.find_by_id(session, product_id) or updated
-    return {
+    result: dict[str, Any] = {
         "productId": product_id,
         "ok": True,
         "appliedKeys": applied_keys,
@@ -2037,6 +2077,9 @@ def apply_product_selections(
         "audit": audit_entry,
         "updatedAt": refreshed.get("updatedAt"),
     }
+    if replaced_rich:
+        result["replacedRichContent"] = True
+    return result
 
 
 def apply_batch(session: Session, items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2064,6 +2107,7 @@ def apply_batch(session: Session, items: list[dict[str, Any]]) -> dict[str, Any]
                     base_hash=str((item or {}).get("baseHash") or ""),
                     selections=(item or {}).get("selections") or [],
                     schema_cache=schema_cache,
+                    allow_replace_rich_content=bool((item or {}).get("allowReplaceRichContent", False)),
                 )
             applied += 1
             results.append(result)

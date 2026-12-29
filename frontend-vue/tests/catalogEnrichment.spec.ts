@@ -219,8 +219,12 @@ describe('采集箱 AI 丰富信息流程', () => {
     const richToggle = dialog.find('.allow-rich-toggle')
     expect(richToggle.exists()).toBe(true)
     expect((richToggle.element as HTMLInputElement).checked).toBe(true)
+    const replaceToggle = dialog.find('.replace-rich-toggle')
+    expect(replaceToggle.exists()).toBe(true)
+    expect((replaceToggle.element as HTMLInputElement).checked).toBe(false)
     expect(dialog.text()).toContain('生成富内容（图文描述）')
     expect(dialog.text()).toContain('无富内容时用商品原图与俄语卖点生成 Ozon V03 图文；已有有效富内容不覆盖。')
+    expect(dialog.text()).toContain('已有副内容也替换')
     expect(dialog.text()).not.toContain('富内容（richContent）本期不自动生成')
 
     await dialog.find('.enrich-start').trigger('click')
@@ -228,7 +232,13 @@ describe('采集箱 AI 丰富信息流程', () => {
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1'],
-      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true, richTemplateId: 'builtin_main_first' },
+      options: {
+        allowRewriteTitle: false,
+        allowRewriteDescription: false,
+        allowRichContent: true,
+        allowReplaceRichContent: false,
+        richTemplateId: 'builtin_main_first',
+      },
     })
     expect(mocks.http.get).toHaveBeenCalledWith('/api/catalog/enrichment/jobs/enr_1')
 
@@ -431,7 +441,13 @@ describe('采集箱 AI 丰富信息流程', () => {
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1', 'p2'],
-      options: { allowRewriteTitle: true, allowRewriteDescription: true, allowRichContent: true, richTemplateId: 'builtin_main_first' },
+      options: {
+        allowRewriteTitle: true,
+        allowRewriteDescription: true,
+        allowRichContent: true,
+        allowReplaceRichContent: false,
+        richTemplateId: 'builtin_main_first',
+      },
     })
 
     // 存在失败项时展示失败原因与重试入口
@@ -607,7 +623,13 @@ describe('采集箱 AI 丰富信息流程', () => {
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1'],
-      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true, richTemplateId: 'builtin_main_first' },
+      options: {
+        allowRewriteTitle: false,
+        allowRewriteDescription: false,
+        allowRichContent: true,
+        allowReplaceRichContent: false,
+        richTemplateId: 'builtin_main_first',
+      },
     })
 
     const card = dialog.find('.suggestion-item[data-key="richContent"]')
@@ -695,15 +717,320 @@ describe('采集箱 AI 丰富信息流程', () => {
       .find(btn => btn.text() === 'AI丰富信息')!.trigger('click')
     await flushPromises()
     const dialog = wrapper.find('.enrichment-dialog')
+    expect((dialog.find('.replace-rich-toggle').element as HTMLInputElement).disabled).toBe(false)
     await dialog.find('.allow-rich-toggle').setValue(false)
+    await flushPromises()
+    expect((dialog.find('.replace-rich-toggle').element as HTMLInputElement).disabled).toBe(true)
     await dialog.find('.enrich-start').trigger('click')
     await flushPromises()
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1'],
-      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: false },
+      options: {
+        allowRewriteTitle: false,
+        allowRewriteDescription: false,
+        allowRichContent: false,
+        allowReplaceRichContent: false,
+      },
     })
     expect(dialog.text()).toContain('allowRichContent=false')
+  })
+
+  it('单商品替换已有副内容：选项默认关闭、勾选后生成带替换标记建议，应用携带授权并显示替换结果', async () => {
+    const richValue = JSON.stringify({ version: 0.3, content: [{ widgetName: 'raTextBlock', title: 'A', text: 'B' }] })
+    const replacementSuggestion = {
+      key: 'richContent',
+      field: 'richContent',
+      label: '富内容（图文描述）',
+      before: '将替换已有有效富内容（2 块，原摘要 abcdef012345）',
+      after: 'V03 富内容：1 块纯文本',
+      value: richValue,
+      source: 'ai',
+      reason: '将替换已有有效富内容并生成新草稿：按模板生成',
+      evidence: [{ source: 'rich_generation', quote: '基于商品标题/描述/属性与可用原图生成' }],
+      safe: false,
+      replacement: true,
+      preview: {
+        blocks: [{ title: 'A', text: 'B' }],
+        layout: 'text',
+        imageCount: 0,
+        warnings: ['将替换商品已有有效富内容，应用并确认后旧副内容会被覆盖'],
+        documentDigest: 'newdigest0123456789',
+      },
+      richMeta: {
+        version: 0.3,
+        blockCount: 1,
+        imageCount: 0,
+        layout: 'text',
+        replacement: true,
+        replaced: { status: 'valid', digest: 'abcdef0123456789abcdef0123456789', blockCount: 2 },
+      },
+    }
+    const replacedJob = {
+      ...pendingJob('enr_replace', ['p1']),
+      status: 'completed',
+      options: {
+        allowRewriteTitle: false,
+        allowRewriteDescription: false,
+        allowRichContent: true,
+        allowReplaceRichContent: true,
+        richTemplateId: 'builtin_main_first',
+      },
+      summary: { total: 1, pending: 0, running: 0, success: 1, failed: 0, skipped: 0 },
+      items: [
+        {
+          productId: 'p1',
+          title: '商品 p1',
+          status: 'success',
+          baseHash: 'base-hash-replace',
+          scoreBefore: 25,
+          scoreAfterEstimate: 25,
+          estimatedGain: 0,
+          suggestions: [replacementSuggestion],
+          notes: [],
+        },
+      ],
+    }
+    let jobCreatePayload: any = null
+    let applyPayload: any = null
+    mocks.http.get.mockImplementation(async (url: string) => {
+      if (url === '/api/catalog/enrichment/jobs/enr_replace') return { data: replacedJob }
+      return baseGetMock()(url)
+    })
+    mocks.http.post.mockImplementation(async (url: string, body: any) => {
+      if (url === '/api/catalog/content-scores') return { data: { items: scoreItems(25), missingIds: [] } }
+      if (url === '/api/catalog/score-optimize') {
+        return {
+          data: {
+            dryRun: true, started: false, runnable: 1, total: 1, skippedCount: 0, blockedCount: 0,
+            expectedGain: 0, officialScoring: false, note: '只读预估', items: [], missingIds: [],
+          },
+        }
+      }
+      if (url === '/api/catalog/enrichment/jobs') {
+        jobCreatePayload = body
+        return { data: { jobId: 'enr_replace', job: pendingJob('enr_replace', ['p1']) } }
+      }
+      if (url === '/api/catalog/enrichment/apply') {
+        applyPayload = body
+        return {
+          data: {
+            applied: 1,
+            failed: 0,
+            results: [{
+              productId: 'p1',
+              ok: true,
+              appliedKeys: ['richContent'],
+              scoreBefore: 25,
+              scoreAfter: 25,
+              baseHash: 'base-hash-replaced',
+              replacedRichContent: true,
+            }],
+          },
+        }
+      }
+      return { data: {} }
+    })
+
+    wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('tbody tr')[0].find('td.actions-col').findAll('button')
+      .find(btn => btn.text() === 'AI丰富信息')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('.enrichment-dialog')
+    const replaceToggle = dialog.find('.replace-rich-toggle')
+    expect((replaceToggle.element as HTMLInputElement).checked).toBe(false)
+    expect((replaceToggle.element as HTMLInputElement).disabled).toBe(false)
+    await replaceToggle.setValue(true)
+    await flushPromises()
+    await dialog.find('.enrich-start').trigger('click')
+    await flushPromises()
+
+    expect(jobCreatePayload).toEqual({
+      productIds: ['p1'],
+      options: {
+        allowRewriteTitle: false,
+        allowRewriteDescription: false,
+        allowRichContent: true,
+        allowReplaceRichContent: true,
+        richTemplateId: 'builtin_main_first',
+      },
+    })
+
+    const card = dialog.find('.suggestion-item[data-key="richContent"]')
+    expect(card.exists()).toBe(true)
+    expect((card.find('input[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    expect(card.find('.replace-badge').text()).toBe('将替换已有副内容')
+    expect(card.find('.rich-replace-tag').text()).toBe('替换已有副内容')
+    expect(card.find('.rich-replace-hint').text()).toContain('覆盖商品已有有效富内容')
+    expect(card.find('.rich-replace-hint').text()).toContain('abcdef012345')
+    expect(card.find('.rich-warnings').text()).toContain('旧副内容会被覆盖')
+
+    await card.find('input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    await dialog.find('.enrich-apply').trigger('click')
+    await flushPromises()
+    expect(applyPayload).toEqual({
+      items: [{
+        productId: 'p1',
+        baseHash: 'base-hash-replace',
+        allowReplaceRichContent: true,
+        selections: [{ key: 'richContent', value: richValue }],
+      }],
+    })
+    expect(dialog.find('.apply-results').text()).toContain('已替换已有副内容')
+    expect(dialog.find('.apply-results').text()).toContain('未自动发布，未写入线上商品')
+  })
+
+  it('批量替换已有副内容：二次确认提示其中 N 个商品将替换已有副内容，分项透传授权并按商品显示结果', async () => {
+    const richValue = JSON.stringify({ version: 0.3, content: [] })
+    const batchReplacementJob = {
+      ...pendingJob('enr_batch_replace', ['p1', 'p2']),
+      status: 'completed',
+      persistence: 'db',
+      options: {
+        allowRewriteTitle: false,
+        allowRewriteDescription: false,
+        allowRichContent: true,
+        allowReplaceRichContent: true,
+        richTemplateId: 'builtin_main_first',
+      },
+      summary: { total: 2, pending: 0, running: 0, success: 2, failed: 0, skipped: 0 },
+      items: [
+        {
+          productId: 'p1',
+          title: '商品 p1',
+          status: 'success',
+          baseHash: 'base-p1',
+          scoreBefore: 25,
+          scoreAfterEstimate: 25,
+          estimatedGain: 0,
+          suggestions: [{
+            key: 'richContent',
+            field: 'richContent',
+            label: '富内容（图文描述）',
+            before: '将替换已有有效富内容（1 块，原摘要 olddigest123）',
+            after: 'V03 富内容：1 块纯文本',
+            value: richValue,
+            source: 'ai',
+            reason: '将替换已有有效富内容并生成新草稿',
+            safe: false,
+            replacement: true,
+            richMeta: {
+              version: 0.3, blockCount: 1, imageCount: 0, layout: 'text', replacement: true,
+              replaced: { status: 'valid', digest: 'olddigest123456789', blockCount: 1 },
+            },
+          }],
+          notes: [],
+        },
+        {
+          productId: 'p2',
+          title: '商品 p2',
+          status: 'success',
+          baseHash: 'base-p2',
+          scoreBefore: 29.5,
+          scoreAfterEstimate: 37,
+          estimatedGain: 7.5,
+          suggestions: [suggestionSafe],
+          notes: [],
+        },
+      ],
+    }
+    let applyPayload: any = null
+    mocks.http.get.mockImplementation(async (url: string) => {
+      if (url === '/api/catalog/enrichment/jobs/enr_batch_replace') return { data: batchReplacementJob }
+      return baseGetMock()(url)
+    })
+    mocks.http.post.mockImplementation(async (url: string, body: any) => {
+      if (url === '/api/catalog/content-scores') return { data: { items: scoreItems(25), missingIds: [] } }
+      if (url === '/api/catalog/score-optimize') {
+        return {
+          data: {
+            dryRun: true, started: false, runnable: 2, total: 2, skippedCount: 0, blockedCount: 0,
+            expectedGain: 7.5, officialScoring: false, note: '只读预估', items: [], missingIds: [],
+          },
+        }
+      }
+      if (url === '/api/catalog/enrichment/jobs') {
+        return { data: { jobId: 'enr_batch_replace', job: pendingJob('enr_batch_replace', ['p1', 'p2']) } }
+      }
+      if (url === '/api/catalog/enrichment/apply') {
+        applyPayload = body
+        return {
+          data: {
+            applied: 2,
+            failed: 0,
+            results: [
+              {
+                productId: 'p1', ok: true, appliedKeys: ['richContent'],
+                scoreBefore: 25, scoreAfter: 25, baseHash: 'after-p1', replacedRichContent: true,
+              },
+              {
+                productId: 'p2', ok: true, appliedKeys: ['attribute:4975'],
+                scoreBefore: 29.5, scoreAfter: 37, baseHash: 'after-p2',
+              },
+            ],
+          },
+        }
+      }
+      return { data: {} }
+    })
+
+    wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('tbody tr input[type="checkbox"]')[0].setValue(true)
+    await wrapper.findAll('tbody tr input[type="checkbox"]')[1].setValue(true)
+    await flushPromises()
+    await wrapper.findAll('.footer button').find(btn => btn.text() === '批量 AI 丰富信息')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('.enrichment-dialog')
+    expect((dialog.find('.replace-rich-toggle').element as HTMLInputElement).checked).toBe(false)
+    await dialog.find('.replace-rich-toggle').setValue(true)
+    await flushPromises()
+    await dialog.find('.enrich-start').trigger('click')
+    await flushPromises()
+
+    // 默认仅 p2 安全项勾选；richContent 替换建议默认不勾选 → 无替换提示
+    expect(dialog.find('.enrich-apply').text()).toBe('一键应用全部（1 个商品）')
+    await dialog.find('.enrich-apply').trigger('click')
+    await flushPromises()
+    expect(dialog.find('.apply-confirm .confirm-replace').exists()).toBe(false)
+    await dialog.find('.apply-confirm .btn').trigger('click')
+    await flushPromises()
+
+    // 手动勾选替换建议后，确认层明确提示替换数量
+    const replacementCheck = dialog.find('.enrich-item[data-product-id="p1"] .suggestion-item[data-key="richContent"] input[type="checkbox"]')
+    await replacementCheck.setValue(true)
+    await flushPromises()
+    expect(dialog.find('.enrich-apply').text()).toBe('一键应用全部（2 个商品）')
+    await dialog.find('.enrich-apply').trigger('click')
+    await flushPromises()
+    const confirm = dialog.find('.apply-confirm')
+    expect(confirm.find('.confirm-replace').text()).toContain('其中 1 个商品将替换已有副内容')
+    expect(applyPayload).toBeNull()
+    await dialog.find('.enrich-apply-confirm').trigger('click')
+    await flushPromises()
+
+    expect(applyPayload).toEqual({
+      items: [
+        {
+          productId: 'p1',
+          baseHash: 'base-p1',
+          allowReplaceRichContent: true,
+          selections: [{ key: 'richContent', value: richValue }],
+        },
+        {
+          productId: 'p2',
+          baseHash: 'base-p2',
+          selections: [{ key: 'attribute:4975', value: [{ dictionary_value_id: 61936, value: 'Металл' }] }],
+        },
+      ],
+    })
+    const resultRows = dialog.findAll('.apply-result')
+    expect(resultRows).toHaveLength(2)
+    expect(resultRows[0].text()).toContain('已替换已有副内容')
+    expect(resultRows[1].text()).not.toContain('已替换已有副内容')
+    expect(dialog.find('.apply-summary').text()).toContain('成功 2 个')
   })
 
   it('批量一键应用：总览筛选、二次确认、分片提交、冲突隔离与结果汇总', async () => {

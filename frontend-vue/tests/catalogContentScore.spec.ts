@@ -268,16 +268,24 @@ describe('CollectView 属性评分环与评分详情', () => {
 
     const scoreDialog = wrapper.find('.content-score-dialog')
     expect(scoreDialog.exists()).toBe(true)
-    expect(scoreDialog.find('.gap-rich-entry').text()).toContain('用 AI 丰富信息生成富内容')
-    expect(scoreDialog.find('.gap-rich-entry').text()).toContain('+12.5 分')
-    await scoreDialog.find('.gap-rich-btn').trigger('click')
+    expect(scoreDialog.find('.gap-rich-hint').text()).toContain('+12.5 分')
+    expect(scoreDialog.find('.gap-rich-hint').text()).toContain('下方「AI 丰富信息」')
+    expect(scoreDialog.find('.gap-rich-btn').exists()).toBe(false)
+    expect(scoreDialog.find('.score-optimize-btn').exists()).toBe(false)
+    const aiButtons = scoreDialog.findAll('button').filter(btn => btn.text().includes('AI'))
+    expect(aiButtons).toHaveLength(1)
+    expect(aiButtons[0].classes()).toContain('score-enrich-btn')
+    expect(aiButtons[0].text()).toBe('AI 丰富信息')
+    await aiButtons[0].trigger('click')
     await flushPromises()
 
     expect(wrapper.find('.content-score-dialog').exists()).toBe(false)
     const enrichDialog = wrapper.find('.enrichment-dialog')
     expect(enrichDialog.exists()).toBe(true)
     expect(enrichDialog.text()).toContain('已选 1 个采集箱商品')
+    expect(enrichDialog.find('h2').text()).toBe('AI 丰富信息')
     expect((enrichDialog.find('.allow-rich-toggle').element as HTMLInputElement).checked).toBe(true)
+    expect((enrichDialog.find('.replace-rich-toggle').element as HTMLInputElement).checked).toBe(false)
   })
 
   it('101–500 字符无富内容时仅提示富内容不加分，不展示误导性入口', async () => {
