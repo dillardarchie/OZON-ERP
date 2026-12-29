@@ -132,7 +132,7 @@ def prompts(content_type, text, platform='ozon', language='ru'):
             "事实边界（硬性）：只使用商品资料、known_facts、product_info.dimensions（明确标注 packaging 的只能用于包装类字段）和实际附图；"
             "资料或附图不足时返回 status=no_evidence，禁止用包装尺寸、近似值、类目惯例或猜测编造商品净尺寸、数值、型号、材质、认证、保修、保质期、海关编码等行政/合规字段；"
             "禁止把包装尺寸当作商品本身尺寸。单选/多选字典字段必须由原文或结构化同款事实唯一支持；没有依据时不要给推断值，返回 no_evidence 或省略。"
-            "title 不超过 200 字符；description 不少于 outputs.description.minChars；两者使用自然俄语，不加入未证实的品牌授权、官方经销、正品、认证、外链、价格承诺。"
+            "title 不超过 200 字符；description 不少于 outputs.description.minChars 且不超过 outputs.description.maxChars（未给出时为 500 字符）；两者使用自然俄语，不加入未证实的品牌授权、官方经销、正品、认证、外链、价格承诺。"
             "如果 outputs.attributes 启用，attributes 是对象，逐个检查 pending_attributes，优先 required："
             "字典字段返回 {\"source\":\"sources 的键\",\"quote\":\"包含该规格的连续原文短句\",\"observed_values\":[\"原句中的实际规格字词\"],\"option_ids\":[official_options 中的 id]}，只选该字段 official_options 里的 id，多选每个值都要有对应原文字词；"
             "非字典字段返回 {\"source\":\"sources 的键\",\"quote\":\"原文短句\",\"value\":\"按字段类型和单位输出的原文值\"}。"

@@ -67,12 +67,35 @@ def _payload(protocol: str, model: str, messages: list[dict[str, Any]],
     return payload
 
 
-def _chat_text(data: dict[str, Any]) -> str:
+def _chat_choice(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     choices = data.get("choices")
     choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
     message = choice.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
+    return choice, message if isinstance(message, dict) else {}
+
+
+def _chat_text(data: dict[str, Any]) -> str:
+    _, message = _chat_choice(data)
+    content = message.get("content")
     return content.strip() if isinstance(content, str) else ""
+
+
+def _chat_empty_detail(data: dict[str, Any]) -> str:
+    """Explain why a chat completion had no usable content (no reasoning text leaked)."""
+    choice, message = _chat_choice(data)
+    parts: list[str] = []
+    finish = choice.get("finish_reason")
+    if isinstance(finish, str) and finish:
+        parts.append(f"finish_reason={finish}")
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning.strip():
+        parts.append(f"reasoning_content={len(reasoning.strip())}字（仅返回推理过程，未返回正文）")
+    usage = data.get("usage")
+    details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+    reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if isinstance(reasoning_tokens, (int, float)) and reasoning_tokens > 0:
+        parts.append(f"reasoning_tokens={int(reasoning_tokens)}")
+    return "; ".join(parts)
 
 
 def _responses_text(data: dict[str, Any]) -> str:
@@ -208,7 +231,9 @@ def complete(config: dict[str, Any], messages: list[dict[str, Any]], *, max_toke
             raise RuntimeError(f"AI API 未返回有效结果 ({endpoint})")
         text = _responses_text(data) if protocol == "responses" else _chat_text(data)
         if not text:
-            raise RuntimeError(f"AI 未返回有效内容 ({endpoint})")
+            detail = _chat_empty_detail(data) if protocol != "responses" else ""
+            suffix = f"; {detail}" if detail else ""
+            raise RuntimeError(f"AI 未返回有效内容 ({endpoint}{suffix})")
         actual_model = data.get("model")
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return TextResult(text, actual_model if isinstance(actual_model, str) and actual_model else model,
