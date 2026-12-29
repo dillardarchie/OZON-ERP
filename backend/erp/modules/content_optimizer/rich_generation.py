@@ -141,12 +141,17 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
     source = source or {}
     basis = product_context.fact_basis(data, source)
     active_flags = normalized_rich_flags(flags)
-    outputs = {"rich_blocks": {"minBlocks": 1, "maxBlocks": 4,
-                               "format": "paired_v1" if delivered else "text_only"}}
+    outputs = {"rich_blocks": {"minBlocks": 1, "maxBlocks": 4}}
 
     def build_request(active_delivered: list[dict[str, Any]]) -> dict[str, Any]:
-        request = product_context.request(data, source, {}, active_flags, outputs, list(gallery or []))
-        request["outputs"] = outputs
+        request_outputs = {
+            "rich_blocks": {
+                **outputs["rich_blocks"],
+                "format": "paired_v1" if active_delivered else "text_only",
+            },
+        }
+        request = product_context.request(data, source, {}, active_flags, request_outputs, list(gallery or []))
+        request["outputs"] = request_outputs
         request["fact_basis"] = basis
         request["product_info"]["vision_image_count"] = len(active_delivered)
         request["product_info"]["attached_images"] = [
@@ -177,6 +182,15 @@ def generate_rich_material(*, data: dict[str, Any], gallery: list[str] | None = 
                 ai_service._reset_meta()
             raw_text = ai_call("product_optimization", json.dumps(request, ensure_ascii=False), params)
         except (RuntimeError, OSError, ValueError) as exc:
+            if attempt == 0 and current_delivered and product_context.configured(model_status.get("text")):
+                # Read-image model unavailable/erroring (e.g. model_not_found/503):
+                # degrade to a text-only V03 draft with the configured text model.
+                fallback_calls = 1
+                degrade_reason = "vision_call_failed_text_fallback"
+                current_delivered = []
+                current_parts = []
+                purpose = "text"
+                continue
             raise RichGenerationError(f"富内容模型调用失败：{exc}", 502) from exc
         if hasattr(ai_service, "consume_generation_meta"):
             meta = ai_service.consume_generation_meta()

@@ -526,6 +526,109 @@ def test_rich_image_delivery_failure_degrades_to_text(db_session, monkeypatch):
     assert rich["preview"]["layout"] == "text"
 
 
+def test_rich_vision_call_failure_degrades_to_text_fallback(db_session, monkeypatch):
+    _create_product(db_session, "p_rich_vision_fail", description=LONG_DESC, images=["https://cdn.example/1.jpg"])
+    _patch_models(monkeypatch, vision=True, text=True)
+    _patch_fetch(monkeypatch)
+    deliver_calls = _fake_deliver(monkeypatch)
+    calls: list[dict] = []
+
+    def fake_generate(content_type, raw, params=None):
+        request = json.loads(raw)
+        calls.append({"content_type": content_type, "params": dict(params or {}), "request": request})
+        if (params or {}).get("purpose") == "vision":
+            raise RuntimeError(
+                "AI API HTTP 503 (/chat/completions): model_not_found 分组 svip 下模型 gemini-4-carbon 无可用渠道"
+            )
+        return json.dumps(
+            {"rich_blocks": [{"title": DEFAULT_TITLE, "text": DEFAULT_TEXT, "fact_ids": ["title"]}]},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(enrichment_service.ai_service, "generate", fake_generate)
+    result = enrichment_service.generate_suggestions(
+        db_session, catalog_service.find_by_id(db_session, "p_rich_vision_fail")
+    )
+    rich = _rich_suggestion(result)
+    assert rich is not None
+    assert rich["safe"] is False and rich["after"] == "V03 富内容：1 块纯文本"
+    assert rich["preview"]["layout"] == "text" and rich["preview"]["imageCount"] == 0
+    assert rich["preview"]["blocks"][0]["title"] == DEFAULT_TITLE
+    assert rich["richMeta"]["degradeReason"] == "vision_call_failed_text_fallback"
+    assert rich["richMeta"]["model"]["model"] == "text-fixture"
+    assert rich["richMeta"]["model"]["promptVersion"] == "text_only"
+    assert rich["richMeta"]["model"].get("actualImageCount", 0) == 0
+    assert rich["richMeta"]["model"]["fallbackCalls"] == 1
+    assert "视觉降级：vision_call_failed_text_fallback" in " ".join(rich["preview"]["warnings"])
+    assert deliver_calls and len(deliver_calls) == 1
+    assert [call["params"]["purpose"] for call in calls] == ["vision", "text"]
+    vision_request, text_request = calls
+    assert vision_request["request"]["outputs"]["rich_blocks"]["format"] == "paired_v1"
+    assert len(vision_request["request"]["product_info"]["attached_images"]) == 1
+    assert vision_request["params"]["max_tokens"] == 2200
+    assert text_request["request"]["outputs"]["rich_blocks"]["format"] == "text_only"
+    assert text_request["request"]["product_info"]["attached_images"] == []
+    assert text_request["params"]["max_tokens"] == 1400
+    assert "image_urls" not in text_request["params"]
+    notes = _note_reasons(result, "richContent")
+    assert any("已生成富内容草稿：V03 富内容：1 块纯文本" in reason for reason in notes)
+
+
+def test_rich_vision_call_failure_without_text_model_reports_error(db_session, monkeypatch):
+    _create_product(
+        db_session, "p_rich_vision_fail_notext", description=LONG_DESC, images=["https://cdn.example/1.jpg"]
+    )
+    _patch_models(monkeypatch, vision=True, text=False)
+    _patch_fetch(monkeypatch)
+    _fake_deliver(monkeypatch)
+    purposes: list[str] = []
+
+    def fake_generate(content_type, raw, params=None):
+        purposes.append(str((params or {}).get("purpose") or ""))
+        raise RuntimeError("AI API HTTP 503 (/chat/completions): model_not_found")
+
+    monkeypatch.setattr(enrichment_service.ai_service, "generate", fake_generate)
+    result = enrichment_service.generate_suggestions(
+        db_session, catalog_service.find_by_id(db_session, "p_rich_vision_fail_notext")
+    )
+    assert _rich_suggestion(result) is None
+    assert purposes == ["vision"]
+    reasons = _note_reasons(result, "richContent")
+    assert any("富内容模型调用失败" in reason and "model_not_found" in reason for reason in reasons)
+
+
+def test_rich_vision_invalid_json_fallback_request_is_text_only(db_session, monkeypatch):
+    _create_product(db_session, "p_rich_parse_fallback", description=LONG_DESC, images=["https://cdn.example/1.jpg"])
+    _patch_models(monkeypatch, vision=True, text=True)
+    _patch_fetch(monkeypatch)
+    _fake_deliver(monkeypatch)
+    calls: list[dict] = []
+
+    def fake_generate(content_type, raw, params=None):
+        request = json.loads(raw)
+        calls.append({"params": dict(params or {}), "request": request})
+        if (params or {}).get("purpose") == "vision":
+            return "not valid json"
+        return json.dumps(
+            {"rich_blocks": [{"title": DEFAULT_TITLE, "text": DEFAULT_TEXT, "fact_ids": ["title"]}]},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(enrichment_service.ai_service, "generate", fake_generate)
+    result = enrichment_service.generate_suggestions(
+        db_session, catalog_service.find_by_id(db_session, "p_rich_parse_fallback")
+    )
+    rich = _rich_suggestion(result)
+    assert rich is not None
+    assert rich["richMeta"]["degradeReason"] == "vision_parse_failed_text_fallback"
+    assert rich["richMeta"]["model"]["fallbackCalls"] == 1
+    assert rich["preview"]["layout"] == "text"
+    assert [call["params"]["purpose"] for call in calls] == ["vision", "text"]
+    assert calls[0]["request"]["outputs"]["rich_blocks"]["format"] == "paired_v1"
+    assert calls[1]["request"]["outputs"]["rich_blocks"]["format"] == "text_only"
+    assert calls[1]["request"]["product_info"]["attached_images"] == []
+
+
 def test_rich_failure_does_not_block_other_suggestions_and_copy_is_separate(db_session, monkeypatch):
     _create_product(
         db_session, "p_rich_fail", title="", description="Коротко", images=[],
