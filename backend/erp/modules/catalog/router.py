@@ -90,6 +90,7 @@ class EnrichmentApplyItem(BaseModel):
     productId: str
     baseHash: str = ""
     selections: list[EnrichmentSelection] = Field(default_factory=list)
+    allowReplaceRichContent: bool = False
 
 
 class EnrichmentApplyRequest(BaseModel):

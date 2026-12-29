@@ -53,6 +53,12 @@ GAP_ACTION_MAP: dict[str, dict[str, str]] = {
 }
 
 ACTION_ORDER = ("extend_description", "add_rich_content", "fill_attributes")
+EXPLICIT_ACTION_ORDER = (
+    "rewrite_title",
+    "rewrite_description",
+    "generate_rich_content",
+    "replace_rich_content",
+)
 
 _OPTION_ORDER = ("optimizeDescription", "allowRichContent", "optimizeAttributes")
 
@@ -72,17 +78,29 @@ def _normalize_ids(product_ids: list[str] | None) -> list[str]:
     return ids
 
 
-def _rich_block_reason(product: dict[str, Any]) -> str:
+def _collector_rich_state_safe(product: dict[str, Any]) -> dict[str, Any]:
+    try:
+        state = enrichment_rich.collector_rich_state(product)
+    except Exception:  # noqa: BLE001 - 状态探测失败按不可生成处理
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _rich_platform_reason(product: dict[str, Any]) -> str:
     platform = str(product.get("platform") or "").strip().lower()
     if platform != "ozon":
         return "仅 Ozon 商品支持富内容生成"
     locked = enrichment_rich.collector_content_locked(product)
     if locked:
         return locked
-    try:
-        state = enrichment_rich.collector_rich_state(product)
-    except Exception:  # noqa: BLE001 - 状态探测失败按不可生成处理
-        state = {}
+    return ""
+
+
+def _rich_block_reason(product: dict[str, Any]) -> str:
+    platform_reason = _rich_platform_reason(product)
+    if platform_reason:
+        return platform_reason
+    state = _collector_rich_state_safe(product)
     if state.get("valid"):
         return "已有有效富内容，默认保留不覆盖"
     return ""
@@ -118,6 +136,7 @@ def _base_item_options(*, allow_ai: bool = True) -> dict[str, Any]:
         "allowRewriteTitle": False,
         "allowRewriteDescription": False,
         "allowRichContent": False,
+        "allowReplaceRichContent": False,
         "allowAi": bool(allow_ai),
         "optimizeTitle": False,
         "optimizeDescription": False,
@@ -144,6 +163,11 @@ def _build_plan_item(
     *,
     modules: set[str],
     allow_ai: bool,
+    wants_rewrite_title: bool = False,
+    wants_rewrite_description: bool = False,
+    explicit_rich: bool = False,
+    wants_rich: bool = False,
+    replace_rich: bool = False,
 ) -> dict[str, Any]:
     rich_block_reason = _rich_block_reason(product)
     before = float(card.get("score") or 0.0)
@@ -163,7 +187,10 @@ def _build_plan_item(
         mapping = GAP_ACTION_MAP.get(action)
         extra_block = ""
         if mapping and mapping["kind"] == "add_rich_content":
-            extra_block = rich_block_reason
+            if explicit_rich and not wants_rich:
+                extra_block = "已关闭富内容生成（allowRichContent=false）"
+            else:
+                extra_block = rich_block_reason
         eligible = (
             bool(gap.get("auto"))
             and not gap.get("blocked")
@@ -204,15 +231,70 @@ def _build_plan_item(
                 "reason": reason,
             })
 
-    # 按固定顺序输出动作 kind，保证前端与测试稳定
+    # 用户显式勾选的选项（改写/富内容/替换）不受“无评分缺口”跳过限制。
+    explicit_rows: list[dict[str, Any]] = []
+    explicit_kinds: list[str] = []
+
+    def _add_explicit(kind: str, option: str, label: str) -> None:
+        if kind in explicit_kinds:
+            return
+        explicit_kinds.append(kind)
+        explicit_rows.append({
+            "kind": kind,
+            "option": option,
+            "gapId": "",
+            "module": "",
+            "action": "explicit_option",
+            "label": label,
+            "deltaPoints": 0.0,
+            "explicit": True,
+        })
+
+    if wants_rewrite_title:
+        _add_explicit("rewrite_title", "optimizeTitle", "改写已有标题")
+    if wants_rewrite_description:
+        _add_explicit("rewrite_description", "optimizeDescription", "改写已有描述")
+    if explicit_rich and wants_rich:
+        rich_platform_reason = _rich_platform_reason(product)
+        rich_state = _collector_rich_state_safe(product) if not rich_platform_reason else {}
+        valid_rich = bool(rich_state.get("valid"))
+        if rich_platform_reason:
+            blocked_rows.append({
+                "id": "richContent.generate",
+                "module": "text",
+                "code": "richContent.generate",
+                "action": "rich_text_builder",
+                "label": "富内容（图文描述）",
+                "deltaPoints": 0.0,
+                "auto": True,
+                "reason": rich_platform_reason,
+            })
+        elif valid_rich and not replace_rich:
+            blocked_rows.append({
+                "id": "richContent.replace",
+                "module": "text",
+                "code": "richContent.replace",
+                "action": "rich_text_builder",
+                "label": "已有有效富内容",
+                "deltaPoints": 0.0,
+                "auto": True,
+                "reason": "已有有效富内容，默认保留不覆盖（如需替换请勾选“已有副内容也替换”）",
+            })
+        elif valid_rich and replace_rich:
+            _add_explicit("replace_rich_content", "allowRichContent", "替换已有副内容")
+        elif "add_rich_content" not in selected_kinds:
+            _add_explicit("generate_rich_content", "allowRichContent", "生成富内容")
+
     ordered_kinds = [kind for kind in ACTION_ORDER if kind in selected_kinds]
     ordered_kinds += [kind for kind in selected_kinds if kind not in ACTION_ORDER]
+    ordered_kinds += [kind for kind in EXPLICIT_ACTION_ORDER if kind in explicit_kinds]
     action_rows.sort(
         key=lambda row: (
             ordered_kinds.index(row["kind"]) if row["kind"] in ordered_kinds else 99,
             row["gapId"],
         )
     )
+    action_rows.extend(explicit_rows)
     planned_gain = round(planned_gain, 1)
     after_estimate = round(min(100.0, before + planned_gain), 1)
     blockers = [str(row) for row in (card.get("blockers") or []) if str(row or "").strip()]
@@ -236,6 +318,16 @@ def _build_plan_item(
         for option in _OPTION_ORDER:
             if option in selected_options:
                 item_options[option] = True
+        if wants_rewrite_title:
+            item_options["optimizeTitle"] = True
+            item_options["allowRewriteTitle"] = True
+        if wants_rewrite_description:
+            item_options["optimizeDescription"] = True
+            item_options["allowRewriteDescription"] = True
+        if {"add_rich_content", "generate_rich_content", "replace_rich_content"} & set(ordered_kinds):
+            item_options["allowRichContent"] = True
+        if "replace_rich_content" in ordered_kinds:
+            item_options["allowReplaceRichContent"] = True
 
     return {
         "productId": str(card.get("productId") or product.get("id") or ""),
@@ -290,6 +382,12 @@ def plan_products(
     module_set = {
         str(module or "").strip() for module in (modules or []) if str(module or "").strip()
     }
+    # 统一弹窗显式选项：richContent 相关开关仅在显式传入时生效，未传入保持旧评分缺口口径。
+    explicit_rich = "allowRichContent" in opts
+    wants_rich = bool(opts.get("allowRichContent", False)) if explicit_rich else False
+    replace_rich = bool(opts.get("allowReplaceRichContent", False)) and explicit_rich and wants_rich
+    wants_rewrite_title = bool(opts.get("allowRewriteTitle", False))
+    wants_rewrite_description = bool(opts.get("allowRewriteDescription", False))
     preview = content_score.preview_products(session, ids, include_status=include_status)
     cards = list(preview.get("items") or [])
     missing = [str(pid) for pid in (preview.get("missingIds") or [])]
@@ -308,7 +406,17 @@ def plan_products(
             missing_after_fetch.append(pid)
             continue
         items.append(
-            _build_plan_item(card, product, modules=module_set, allow_ai=allow_ai)
+            _build_plan_item(
+                card,
+                product,
+                modules=module_set,
+                allow_ai=allow_ai,
+                wants_rewrite_title=wants_rewrite_title,
+                wants_rewrite_description=wants_rewrite_description,
+                explicit_rich=explicit_rich,
+                wants_rich=wants_rich,
+                replace_rich=replace_rich,
+            )
         )
     missing.extend(pid for pid in missing_after_fetch if pid not in missing)
 
@@ -361,9 +469,11 @@ def create_score_optimize_job(
     valid_ids = [item["productId"] for item in plan["items"] if item["productId"]]
     selected_template = plan.get("selectedRichTemplate") or enrichment_templates.default_snapshot()
     base_options = {
-        "allowRewriteTitle": False,
-        "allowRewriteDescription": False,
-        "allowRichContent": False,
+        "allowRewriteTitle": bool(opts.get("allowRewriteTitle", False)),
+        "allowRewriteDescription": bool(opts.get("allowRewriteDescription", False)),
+        "allowRichContent": bool(opts.get("allowRichContent", False)),
+        "allowReplaceRichContent": bool(opts.get("allowReplaceRichContent", False))
+        and bool(opts.get("allowRichContent", False)),
         "richTemplateId": selected_template.get("id") or enrichment_templates.DEFAULT_TEMPLATE_ID,
         "richTemplate": selected_template,
         "allowAi": allow_ai,
