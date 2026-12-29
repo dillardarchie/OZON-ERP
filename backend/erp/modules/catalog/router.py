@@ -350,6 +350,24 @@ def create_enrichment_job(body: EnrichmentJobCreate) -> dict[str, Any]:
     return {"jobId": job["id"], "job": job}
 
 
+@router.get("/api/catalog/enrichment/jobs", summary="全局任务列表（采集箱 AI 任务摘要）")
+def list_enrichment_jobs(
+    limit: int = Query(
+        default=enrichment_jobs.LIST_DEFAULT_LIMIT,
+        ge=1,
+        le=enrichment_jobs.LIST_MAX_LIMIT,
+    ),
+    activeOnly: bool = False,
+    status: str = "",
+) -> dict[str, Any]:
+    try:
+        return enrichment_jobs.list_jobs(
+            limit=limit, active_only=activeOnly, status=status
+        )
+    except enrichment_service.EnrichmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
 @router.get("/api/catalog/enrichment/jobs/{job_id}", summary="查询 AI 丰富信息任务进度与建议")
 def get_enrichment_job(job_id: str) -> dict[str, Any]:
     job = enrichment_jobs.get_job(job_id)

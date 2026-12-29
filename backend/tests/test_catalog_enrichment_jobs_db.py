@@ -399,3 +399,340 @@ def test_retry_only_retries_failed_interrupted_skipped(db_session, api_client, m
         db_session.commit()
     assert api_client.post(f"/api/catalog/enrichment/jobs/{job_id}/retry", json={"includeSkipped": False}).status_code == 400
     assert api_client.post(f"/api/catalog/enrichment/jobs/{job_id}/retry", json={"includeSkipped": True}).status_code == 200
+
+
+# ===== 全局任务列表接口（GET /api/catalog/enrichment/jobs） =====
+
+
+def _add_job(
+    db_session,
+    job_id: str,
+    *,
+    status: str = "completed",
+    mode: str = "manual",
+    created_at: datetime | None = None,
+    finished_at: datetime | None = None,
+    expected_gain: float = 0.0,
+    note: str = "",
+    items: list[dict] | None = None,
+):
+    now = datetime.now()
+    created = created_at or now
+    db_session.add(CatalogEnrichmentJob(
+        id=job_id,
+        status=status,
+        mode=mode,
+        options=enrichment_jobs.normalize_options({"allowAi": False}),
+        enrich_version="collect-enrich/v1",
+        preview_version="collect-content-score/v1",
+        expected_gain=expected_gain,
+        note=note,
+        created_at=created,
+        updated_at=created,
+        started_at=created if status in ("running", "completed", "interrupted") else None,
+        finished_at=finished_at,
+    ))
+    for pos, spec in enumerate(items or []):
+        db_session.add(CatalogEnrichmentJobItem(
+            job_id=job_id,
+            position=pos,
+            product_id=spec.get("product_id", f"p_{pos}"),
+            status=spec.get("status", "success"),
+            title=spec.get("title", ""),
+            reason=spec.get("reason", ""),
+            error=spec.get("error", ""),
+            error_code=spec.get("error_code", ""),
+            score_before=spec.get("score_before"),
+            score_after_estimate=spec.get("score_after_estimate"),
+            estimated_gain=spec.get("estimated_gain", 0.0),
+            actions=spec.get("actions", []),
+            suggestions=spec.get("suggestions", []),
+            notes=spec.get("notes", []),
+            started_at=spec.get("started_at"),
+            finished_at=spec.get("finished_at"),
+        ))
+    db_session.flush()
+
+
+def _live_job_thread(monkeypatch):
+    """让列表查询看到一个本进程正在执行的任务（不真正跑 AI）。"""
+    import threading
+
+    release = threading.Event()
+    original = enrichment_jobs.run_job
+
+    def _blocking_run(job_id):
+        release.wait(3)
+
+    monkeypatch.setattr(enrichment_jobs, "run_job", _blocking_run)
+    thread = enrichment_jobs.spawn_job_thread("enr_live")
+    return release, thread, original
+
+
+def test_list_jobs_empty(api_client):
+    res = api_client.get("/api/catalog/enrichment/jobs")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["list"] == []
+    assert data["total"] == 0
+    assert data["counts"] == {
+        "total": 0, "active": 0, "pending": 0, "running": 0,
+        "completed": 0, "interrupted": 0, "failed": 0, "completedToday": 0,
+    }
+
+
+def test_list_jobs_order_limit_summary_and_no_big_payload(db_session, api_client):
+    now = datetime.now()
+    huge_marker = "超大富内容标记"
+    _add_job(
+        db_session,
+        "enr_old",
+        status="completed",
+        created_at=now - timedelta(minutes=10),
+        finished_at=now - timedelta(minutes=10),
+        note="n" * 400,
+        items=[{
+            "product_id": "p_old",
+            "status": "success",
+            "title": "标题" * 200,
+            "score_before": 40.0,
+            "score_after_estimate": 44.5,
+            "estimated_gain": 4.5,
+            "suggestions": [{"key": "richContent", "value": huge_marker + "x" * 100_000}],
+            "notes": [{"reason": huge_marker}],
+            "base_hash": "secret-base-hash",
+        }],
+    )
+    _add_job(
+        db_session,
+        "enr_mid",
+        status="interrupted",
+        mode="score_optimize",
+        expected_gain=12.0,
+        created_at=now - timedelta(minutes=5),
+        finished_at=now - timedelta(minutes=5),
+        items=[{
+            "product_id": "p_mid",
+            "status": "interrupted",
+            "reason": "服务重启时任务未完成，已标记为中断；可点击重试继续",
+            "score_before": 55.0,
+        }],
+    )
+    _add_job(
+        db_session,
+        "enr_new",
+        status="completed",
+        created_at=now - timedelta(minutes=1),
+        finished_at=now - timedelta(minutes=1),
+        items=[
+            {"product_id": "p_new_a", "status": "success", "title": "新商品 A"},
+            {
+                "product_id": "p_new_b",
+                "status": "failed",
+                "error": "AI 调用失败",
+                "error_code": "ai_error",
+            },
+        ],
+    )
+    db_session.commit()
+
+    res = api_client.get("/api/catalog/enrichment/jobs")
+    assert res.status_code == 200
+    data = res.json()
+    assert [job["id"] for job in data["list"]] == ["enr_new", "enr_mid", "enr_old"]
+    assert data["total"] == 3
+    assert data["counts"]["total"] == 3
+    assert data["counts"]["completed"] == 2
+    assert data["counts"]["interrupted"] == 1
+    assert data["counts"]["failed"] == 1
+    assert data["counts"]["completedToday"] == 2
+    assert data["counts"]["active"] == 0
+
+    newest = data["list"][0]
+    assert newest["jobId"] == "enr_new" and newest["source"] == "catalog_enrichment"
+    assert newest["status"] == "completed" and newest["mode"] == "manual"
+    assert newest["createdAt"] and newest["startedAt"] and newest["finishedAt"]
+    assert newest["summary"]["total"] == 2 and newest["summary"]["failed"] == 1
+    assert newest["progress"] == {"done": 2, "total": 2, "percent": 100}
+    assert newest["canRetry"] is True and newest["canRetrySkipped"] is False
+    assert newest["productIds"] == ["p_new_a", "p_new_b"]
+    assert [item["status"] for item in newest["items"]] == ["success", "failed"]
+    assert "options" not in newest
+
+    mid = data["list"][1]
+    assert mid["mode"] == "score_optimize"
+    assert mid["expectedGain"] == 12.0
+    assert mid["canRetry"] is True
+    assert mid["items"][0]["reason"].startswith("服务重启时任务未完成")
+
+    old = data["list"][2]
+    assert old["status"] == "completed"
+    assert old["canRetry"] is False and old["canRetrySkipped"] is False
+    assert len(old["note"]) <= 160 and old["note"].endswith("…")
+    item = old["items"][0]
+    assert set(item) <= {
+        "productId", "status", "title", "reason", "error", "errorCode",
+        "scoreBefore", "scoreAfterEstimate", "estimatedGain", "actions",
+    }
+    assert len(item["title"]) <= 120
+    assert "suggestions" not in item and "notes" not in item and "baseHash" not in item
+    body_text = res.text
+    assert huge_marker not in body_text
+    assert "secret-base-hash" not in body_text
+
+    # limit / total 语义
+    limited = api_client.get("/api/catalog/enrichment/jobs", params={"limit": 2}).json()
+    assert len(limited["list"]) == 2
+    assert [job["id"] for job in limited["list"]] == ["enr_new", "enr_mid"]
+    assert limited["total"] == 3
+    assert limited["counts"]["total"] == 3
+    assert api_client.get("/api/catalog/enrichment/jobs", params={"limit": 50}).status_code == 200
+    assert api_client.get("/api/catalog/enrichment/jobs", params={"limit": 0}).status_code == 422
+    assert api_client.get("/api/catalog/enrichment/jobs", params={"limit": 51}).status_code == 422
+    assert api_client.get("/api/catalog/enrichment/jobs", params={"limit": "abc"}).status_code == 422
+    unknown = api_client.get("/api/catalog/enrichment/jobs", params={"status": "bogus"})
+    assert unknown.status_code == 422 and "未知任务状态筛选" in unknown.json()["detail"]
+
+
+def test_list_jobs_lazy_interrupts_stale_but_not_inprocess_active(
+    db_session, api_env, api_client, monkeypatch
+):
+    now = datetime.now()
+    _add_job(db_session, "enr_stale_pending", status="pending", created_at=now, items=[
+        {"product_id": "p_a", "status": "running"},
+    ])
+    _add_job(db_session, "enr_stale_running", status="running", created_at=now - timedelta(seconds=1), items=[
+        {"product_id": "p_b", "status": "running"},
+    ])
+    _add_job(db_session, "enr_live", status="running", created_at=now - timedelta(seconds=2), items=[
+        {"product_id": "p_live", "status": "running"},
+    ])
+    _add_job(db_session, "enr_done", status="completed", created_at=now - timedelta(seconds=3),
+             finished_at=now - timedelta(seconds=3), items=[
+                 {"product_id": "p_done", "status": "success"},
+             ])
+    db_session.commit()
+    release, thread, original_run = _live_job_thread(monkeypatch)
+    try:
+        res = api_client.get("/api/catalog/enrichment/jobs")
+        assert res.status_code == 200
+        data = res.json()
+        by_id = {job["id"]: job for job in data["list"]}
+        assert by_id["enr_live"]["status"] == "running"
+        assert by_id["enr_live"]["items"][0]["status"] == "running"
+        assert by_id["enr_live"]["canRetry"] is False
+        for stale_id in ("enr_stale_pending", "enr_stale_running"):
+            stale = by_id[stale_id]
+            assert stale["status"] == "interrupted"
+            assert stale["finishedAt"]
+            assert stale["items"][0]["status"] == "interrupted"
+            assert "中断" in stale["items"][0]["reason"]
+            assert stale["canRetry"] is True
+        assert by_id["enr_done"]["status"] == "completed"
+        assert data["counts"]["running"] == 1
+        assert data["counts"]["interrupted"] == 2
+        assert data["counts"]["completed"] == 1
+
+        db_session.expire_all()
+        assert db_session.get(CatalogEnrichmentJob, "enr_stale_pending").status == "interrupted"
+        assert db_session.get(CatalogEnrichmentJob, "enr_stale_running").status == "interrupted"
+        assert db_session.get(CatalogEnrichmentJob, "enr_live").status == "running"
+        assert db_session.get(CatalogEnrichmentJob, "enr_done").status == "completed"
+
+        # 再次读取幂等，不重复改写
+        again = api_client.get("/api/catalog/enrichment/jobs").json()
+        assert again["counts"]["interrupted"] == 2
+        assert again["counts"]["running"] == 1
+    finally:
+        release.set()
+        thread.join(3)
+        monkeypatch.setattr(enrichment_jobs, "run_job", original_run)
+
+
+def test_list_jobs_counts_filters_and_retry_flow(
+    db_session, api_env, api_client, monkeypatch
+):
+    _seed_category(db_session)
+    _create_product(
+        db_session,
+        "p_retry",
+        characteristics=[{"title": "Материал", "value": "Металл"}],
+        attributes=[{"id": 9048, "value": "AI-1", "values": [{"value": "AI-1"}]}],
+    )
+    now = datetime.now()
+    yesterday = now - timedelta(days=1)
+    _add_job(db_session, "enr_live", status="pending", created_at=now, items=[
+        {"product_id": "p_live", "status": "pending"},
+    ])
+    _add_job(db_session, "enr_stale", status="running", created_at=now - timedelta(minutes=6), items=[
+        {"product_id": "p_retry", "status": "running"},
+    ])
+    _add_job(db_session, "enr_failed_today", status="completed", created_at=now - timedelta(minutes=5),
+             finished_at=now - timedelta(minutes=5), items=[
+                 {"product_id": "p_retry", "status": "success"},
+                 {"product_id": "p_fail", "status": "failed", "error": "失败原因"},
+             ])
+    _add_job(db_session, "enr_ok_today", status="completed", created_at=now - timedelta(minutes=4),
+             finished_at=now - timedelta(minutes=4), items=[
+                 {"product_id": "p_retry", "status": "success"},
+             ])
+    _add_job(db_session, "enr_ok_yesterday", status="completed", created_at=yesterday,
+             finished_at=yesterday, items=[
+                 {"product_id": "p_retry", "status": "skipped", "reason": "无可补全内容"},
+             ])
+    db_session.commit()
+    release, thread, original_run = _live_job_thread(monkeypatch)
+    try:
+        data = api_client.get("/api/catalog/enrichment/jobs").json()
+        assert data["counts"] == {
+            "total": 5, "active": 1, "pending": 1, "running": 0,
+            "completed": 3, "interrupted": 1, "failed": 1, "completedToday": 2,
+        }
+        assert data["total"] == 5
+
+        active = api_client.get("/api/catalog/enrichment/jobs", params={"activeOnly": "true"}).json()
+        assert [job["id"] for job in active["list"]] == ["enr_live"]
+        assert active["total"] == 1
+        assert active["counts"]["total"] == 5
+
+        failed = api_client.get("/api/catalog/enrichment/jobs", params={"status": "failed"}).json()
+        assert [job["id"] for job in failed["list"]] == ["enr_failed_today"]
+        assert failed["total"] == 1
+
+        interrupted = api_client.get("/api/catalog/enrichment/jobs", params={"status": "interrupted"}).json()
+        assert [job["id"] for job in interrupted["list"]] == ["enr_stale"]
+        assert interrupted["list"][0]["canRetry"] is True
+        assert interrupted["list"][0]["items"][0]["status"] == "interrupted"
+
+        completed = api_client.get("/api/catalog/enrichment/jobs", params={"status": "completed"}).json()
+        assert completed["total"] == 3
+
+        skipped_job = next(
+            job for job in completed["list"] if job["id"] == "enr_ok_yesterday"
+        )
+        assert skipped_job["canRetry"] is False
+        assert skipped_job["canRetrySkipped"] is True
+    finally:
+        release.set()
+        thread.join(3)
+        monkeypatch.setattr(enrichment_jobs, "run_job", original_run)
+
+    # 列表已把遗留活动任务核对为 interrupted；按既有 retry 语义重试后可完成
+    _sync_spawn(monkeypatch)
+    retried = api_client.post("/api/catalog/enrichment/jobs/enr_stale/retry", json={})
+    assert retried.status_code == 200
+    after = api_client.get("/api/catalog/enrichment/jobs").json()
+    by_id = {job["id"]: job for job in after["list"]}
+    stale = by_id["enr_stale"]
+    assert stale["status"] == "completed"
+    assert stale["summary"]["success"] == 1
+    assert stale["items"][0]["status"] == "success"
+    assert stale["canRetry"] is False
+
+    # skipped-only 任务：includeSkipped=false 不合法，true 才可重试（遵循既有语义）
+    assert api_client.post(
+        "/api/catalog/enrichment/jobs/enr_ok_yesterday/retry", json={"includeSkipped": False}
+    ).status_code == 400
+    assert api_client.post(
+        "/api/catalog/enrichment/jobs/enr_ok_yesterday/retry", json={"includeSkipped": True}
+    ).status_code == 200
