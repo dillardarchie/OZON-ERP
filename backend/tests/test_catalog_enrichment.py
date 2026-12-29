@@ -350,6 +350,7 @@ def test_ai_enrichment_verifies_evidence_dictionary_and_builds_safe_suggestions(
     assert params["language"] == "ru"
     request = json.loads(text)
     assert "title" in request["outputs"] and "description" in request["outputs"]
+    assert request["outputs"]["description"] == {"minChars": 101, "maxChars": 500}
     pending_ids = {row["id"] for row in request["pending_attributes"]}
     assert 999001 in pending_ids and 999002 in pending_ids
     assert 85 not in pending_ids  # 品牌不允许 AI 编造

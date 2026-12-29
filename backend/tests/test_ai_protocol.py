@@ -167,3 +167,42 @@ def test_responses_json_mode_keeps_structured_output_for_category(wire, monkeypa
     results.append(_responses('{"matched":true}'))
     assert json.loads(ai_matcher._call_ai_api([{"role": "user", "content": "Return JSON"}])) == {"matched": True}
     assert calls[0][1]["text"] == {"format": {"type": "json_object"}}
+
+
+def test_reasoning_only_empty_content_error_includes_diagnostics(wire):
+    calls, results = wire
+    results.append({
+        "model": "reasoning-model",
+        "choices": [{
+            "finish_reason": "length",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "internal chain of thought that must not leak",
+            },
+        }],
+        "usage": {"completion_tokens_details": {"reasoning_tokens": 1200}},
+    })
+    with pytest.raises(RuntimeError) as excinfo:
+        ai_protocol.complete(_cfg(), [{"role": "user", "content": "x"}], retries=0)
+    message = str(excinfo.value)
+    assert "AI 未返回有效内容 (/chat/completions" in message
+    assert "finish_reason=length" in message
+    assert "reasoning_content=" in message
+    assert "reasoning_tokens=1200" in message
+    assert "internal chain of thought" not in message
+    assert [call[0] for call in calls] == [BASE + "/chat/completions"]
+
+
+def test_plain_empty_chat_content_keeps_minimal_error(wire):
+    calls, results = wire
+    results.append({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "  "}}]})
+    with pytest.raises(RuntimeError, match=r"AI 未返回有效内容 \(/chat/completions; finish_reason=stop\)"):
+        ai_protocol.complete(_cfg(), [{"role": "user", "content": "x"}], retries=0)
+    assert [call[0] for call in calls] == [BASE + "/chat/completions"]
+
+
+def test_product_optimization_prompt_states_description_upper_bound():
+    system, _ = ai_service.prompts("product_optimization", "{}")
+    assert "不超过 outputs.description.maxChars" in system
+    assert "500 字符" in system

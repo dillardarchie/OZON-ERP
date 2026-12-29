@@ -794,7 +794,7 @@ def _build_ai_request(
     if need_title or rewrite_title:
         outputs["title"] = {"maxChars": 200}
     if need_description or rewrite_description:
-        outputs["description"] = {"minChars": 101}
+        outputs["description"] = {"minChars": 101, "maxChars": 500}
     pending: list[dict[str, Any]] = []
     for attr in pending_attributes:
         attr_id = content_score.normalize_attribute_id(attr.get("id"))
