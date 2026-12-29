@@ -13,6 +13,7 @@ vi.mock('@/legacy/collect/adapter', () => ({ installLegacyApi: () => undefined }
 vi.mock('@/legacy/collect/loader', () => ({ loadLegacyCollect: () => Promise.resolve() }))
 
 import CollectView from '../src/modules/catalog/views/CollectView.vue'
+import EnrichmentDialog from '../src/modules/catalog/components/EnrichmentDialog.vue'
 
 const rows = [
   {
@@ -1253,4 +1254,123 @@ describe('采集箱 AI 丰富信息流程', () => {
       rows.splice(originalLength)
     }
   })
+  it('弹窗展示校准口径/可选属性，以及发布默认、可选与证据来源类型标记', async () => {
+    const plan = {
+      dryRun: true,
+      started: false,
+      jobId: null,
+      job: null,
+      reason: '',
+      total: 1,
+      runnable: 1,
+      skippedCount: 0,
+      blockedCount: 0,
+      expectedGain: 15,
+      officialScoring: false,
+      optionalAttributeCount: 1,
+      note: '预计增益按采集箱内容评分规则本地估算（未上架预估，officialScoring=false，非 Ozon 官方评分）',
+      items: [{
+        productId: 'p1',
+        title: '商品 p1',
+        scoreBefore: 29.5,
+        plannedGain: 15,
+        scoreAfterEstimate: 44.5,
+        actions: ['fill_attributes'],
+        actionDetails: [{ kind: 'fill_attributes', gapId: 'other_attributes.fill', deltaPoints: 15, official: false, attributes: ['配套'] }],
+        blocked: [],
+        blockers: [],
+        skipped: false,
+        reason: '',
+        itemOptions: { allowAi: true, optimizeAttributes: true },
+        scoringSource: 'calibrated_estimate',
+        officialGroupsUsed: false,
+        estimated: true,
+        scoringBasis: { source: 'calibrated_estimate' },
+        optionalAttributeCount: 1,
+        optionalAttributes: [{ id: 22232, name: 'HS 编码', reason: '合规字段，禁止 AI/自动填充' }],
+      }],
+      missingIds: [],
+      previewVersion: 'collect-content-score/v1+ozon-content-rating/§7+v2-media',
+      recheck: null,
+      modules: [],
+    }
+    const defaultSuggestion = {
+      ...suggestionSafe,
+      key: 'attribute:4389',
+      label: '原产国',
+      after: 'Китай',
+      value: [{ dictionary_value_id: 90296, value: 'Китай' }],
+      source: 'rule',
+      reason: '原产国为空且无相反证据：按发布基线默认中国（90296）',
+      evidence: [{ source: 'default', quote: '默认原产国：为空且无相反证据 → 90296（Китай）' }],
+      default: true,
+    }
+    const optionalSuggestion = {
+      ...suggestionSafe,
+      key: 'attribute:4497',
+      label: '含包装重量，克',
+      after: '450',
+      value: [{ value: '450' }],
+      source: 'rule',
+      reason: '从包装重量证据换算为 450 g',
+      evidence: [{ source: '1688.packaging', sourceType: '1688_packaging', quote: 'grossWeight: 450g' }],
+      optional: true,
+    }
+    const completed = {
+      ...pendingJob('enr_ui', ['p1']),
+      status: 'completed',
+      summary: { total: 1, pending: 0, running: 0, success: 1, failed: 0, skipped: 0 },
+      items: [{
+        productId: 'p1',
+        title: '商品 p1',
+        status: 'success',
+        baseHash: 'base-ui',
+        scoreBefore: 29.5,
+        scoreAfterEstimate: 44.5,
+        estimatedGain: 15,
+        suggestions: [defaultSuggestion, optionalSuggestion],
+        notes: [{ scope: 'attribute:22232', reason: '「HS 编码」合规字段，禁止 AI/自动填充，仅人工或知识库确认' }],
+      }],
+    }
+    mocks.http.get.mockImplementation(async (url: string) => {
+      if (url === '/api/catalog/rich-templates') {
+        return { data: { list: [{ id: 'builtin_main_first', name: '图文·主图优先', kind: 'image_text', imageSource: 'main', maxImages: 4, layout: 'auto', isDefault: true }] } }
+      }
+      if (url === '/api/catalog/enrichment/jobs/enr_ui') return { data: completed }
+      return { data: {} }
+    })
+    mocks.http.post.mockImplementation(async (url: string) => {
+      if (url === '/api/catalog/score-optimize') return { data: plan }
+      if (url === '/api/catalog/enrichment/jobs') {
+        return { data: { jobId: 'enr_ui', job: { ...pendingJob('enr_ui', ['p1']) } } }
+      }
+      return { data: {} }
+    })
+    const wrapper = mount(EnrichmentDialog, {
+      attachTo: document.body,
+      props: { visible: true, productIds: ['p1'] },
+    })
+    await flushPromises()
+    await flushPromises()
+    const dialog = wrapper.find('.enrichment-dialog')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('未上架预估（校准）')
+    expect(dialog.text()).toContain('可选/信息完善 1 项（非计分，不计入提分）')
+    const planItem = dialog.find('.plan-item[data-product-id="p1"]')
+    expect(planItem.text()).toContain('HS 编码')
+    expect(planItem.find('.plan-actions').text()).not.toContain('HS 编码')
+    expect(dialog.text()).toContain('配套/重量/每包数量/含包装重量需带原文引用才补填')
+    expect(dialog.text()).toContain('HS 编码、保修及未列入白名单的受保护字段不自动补全')
+
+    await dialog.find('.enrich-start').trigger('click')
+    await flushPromises()
+    await flushPromises()
+    const reviewText = wrapper.find('.enrichment-dialog').text()
+    expect(reviewText).toContain('发布默认')
+    expect(reviewText).toContain('可选 / 信息完善')
+    expect(reviewText).toContain('1688.packaging · 1688_packaging')
+    expect(reviewText).toContain('attribute:22232')
+    wrapper.unmount()
+  })
+
 })

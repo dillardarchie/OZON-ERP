@@ -126,7 +126,11 @@ def test_score_uses_spec_tiers_and_gaps(db_session):
     assert gaps["text.description"]["deltaPoints"] == 25.0
     assert gaps["other_attributes.fill"]["deltaPoints"] == 7.5
     assert gaps["other_attributes.fill"]["target"] == 5  # ceil(50% * 9)
-    assert "类型" in gaps["other_attributes.fill"]["attributes"]
+    # 系统默认字段（8229 类型/9048 型号/4389 原产国/85 品牌）不作为提分属性；
+    # 8229 仅保留在 missingRequired，不进入计分缺口 attributes。
+    assert "抗压玩具类型" in gaps["other_attributes.fill"]["attributes"]
+    assert "类型" not in gaps["other_attributes.fill"]["attributes"]
+    assert [row["id"] for row in card["attributes"]["missingScored"]] == [22576, 7188, 10097, 10096]
     assert "图片/视频生成待接入影策" in card["media"]["note"]
     assert card["media"]["generationAvailable"] is False
     assert card["mediaLimited"] is True

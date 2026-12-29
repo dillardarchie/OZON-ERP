@@ -54,6 +54,7 @@ function dryPlan(runnable = 1) {
     blockedCount: 2,
     expectedGain: runnable ? 7.5 : 0,
     officialScoring: false,
+    optionalAttributeCount: 2,
     note: planNote,
     items: [
       {
@@ -69,6 +70,15 @@ function dryPlan(runnable = 1) {
         skipped: !runnable,
         reason: runnable ? '' : '暂无可自动执行的评分缺口：图片/视频生成待接入影策',
         itemOptions: runnable ? { allowAi: true, optimizeAttributes: true } : null,
+        scoringSource: 'calibrated_estimate',
+        officialGroupsUsed: false,
+        estimated: true,
+        scoringBasis: { source: 'calibrated_estimate', officialGroupsUsed: false },
+        optionalAttributeCount: 2,
+        optionalAttributes: [
+          { id: 22232, name: 'HS 编码', reason: '合规字段，禁止 AI/自动填充' },
+          { id: 12748, name: '电池片数量', reason: '非计分属性，仅作信息完善' },
+        ],
       },
       {
         productId: 'p2',
@@ -264,6 +274,11 @@ describe('采集箱统一 AI 丰富信息入口', () => {
     expect(p1Plan.text()).toContain('预估分 29.5 → 37')
     expect(p1Plan.text()).toContain('+7.5')
     expect(p1Plan.text()).toContain('补全属性（fill_attributes）')
+    expect(p1Plan.text()).toContain('未上架预估（校准）')
+    expect(p1Plan.text()).toContain('可选 / 信息完善（非计分，2 项）')
+    expect(p1Plan.text()).toContain('HS 编码')
+    expect(p1Plan.find('.plan-actions').text()).not.toContain('HS 编码')
+    expect(dialog.text()).toContain('可选/信息完善 2 项（非计分，不计入提分）')
     expect(p1Plan.find('.plan-blocked').text()).toContain('图片/视频生成待接入影策')
     const p2Plan = dialog.find('.plan-item[data-product-id="p2"]')
     expect(p2Plan.attributes('data-skipped')).toBe('true')

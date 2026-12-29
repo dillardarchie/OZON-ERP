@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-RULE_VERSION = "ozon-content-rating/§7"
+RULE_VERSION = "ozon-content-rating/§7+v2-media"
 
 # ---------------------------------------------------------------- 三模块
 
@@ -37,7 +37,8 @@ RICH_CONTENT_ATTRIBUTE_ID = 11254     # 富文本描述
 VIDEO_ATTRIBUTE_IDS: tuple[int, ...] = (21841, 21845)
 RECOMMENDED_IMAGES = 8
 RECOMMENDED_VIDEOS = 1
-VIDEO_FLOOR_POINTS = 18.0             # 文档：Math.max(n, hasVideo ? 18 : 0)
+MEDIA_VIDEO_BASE_POINTS = 40.0        # 官方加和口径：有视频先加 40 分
+MEDIA_IMAGE_MAX_POINTS = 60.0
 RICH_TEXT_BONUS = 12.5
 DESCRIPTION_MIN_CHARS = 101
 DESCRIPTION_LONG_CHARS = 501
@@ -48,10 +49,31 @@ ATTRIBUTE_LOW_RATIO = 0.15   # 严格大于
 
 # ---------------------------------------------------------------- 官方档位表（逐字对齐 08 文档 §7.2 / §7.6）
 
-# media：图片张数 + 是否有视频 → 分。规则是“先按图片档位取分，再看视频保底”。
+# media：官方加和口径 media = min(100, (hasVideo ? 40 : 0) + imageTier) * 0.45。
+# imageTier：8+ 张=60，5–7 张=50，3–4 张=30，1–2 张=10，0 张=0。
+# 修正前旧实现把“有视频”当成 18 分保底（3–4 张+视频仍是 18），
+# 现改为与官方逐档对齐的加和：5–7+视频=40.5、3–4+视频=31.5、1–2+视频=22.5、
+# 仅视频=18、无视频档位不变。
+MEDIA_IMAGE_TIER_TABLE: tuple[dict[str, Any], ...] = (
+    {"minImages": 8, "maxImages": None, "imagePoints": 60.0, "condition": "≥8 张"},
+    {"minImages": 5, "maxImages": 7, "imagePoints": 50.0, "condition": "5–7 张"},
+    {"minImages": 3, "maxImages": 4, "imagePoints": 30.0, "condition": "3–4 张"},
+    {"minImages": 1, "maxImages": 2, "imagePoints": 10.0, "condition": "1–2 张"},
+    {"minImages": 0, "maxImages": 0, "imagePoints": 0.0, "condition": "0 张"},
+)
+
+# 10 种（图片档 × 是否有视频）组合的完整分表，供 UI/说明直接引用。
 MEDIA_TIER_TABLE: tuple[dict[str, Any], ...] = (
     {"minImages": 8, "maxImages": None, "hasVideo": True, "points": 45.0,
-     "condition": "≥8 张 + 1 个视频", "label": "图片视频齐全"},
+     "condition": "≥8 张 + 视频", "label": "图片视频齐全"},
+    {"minImages": 5, "maxImages": 7, "hasVideo": True, "points": 40.5,
+     "condition": "5–7 张 + 视频", "label": "图片基本够且有视频"},
+    {"minImages": 3, "maxImages": 4, "hasVideo": True, "points": 31.5,
+     "condition": "3–4 张 + 视频", "label": "图片偏少但有视频"},
+    {"minImages": 1, "maxImages": 2, "hasVideo": True, "points": 22.5,
+     "condition": "1–2 张 + 视频", "label": "图片过少但有视频"},
+    {"minImages": 0, "maxImages": 0, "hasVideo": True, "points": 18.0,
+     "condition": "仅视频", "label": "仅视频"},
     {"minImages": 8, "maxImages": None, "hasVideo": False, "points": 27.0,
      "condition": "≥8 张", "label": "图片充足"},
     {"minImages": 5, "maxImages": 7, "hasVideo": False, "points": 22.5,
@@ -62,9 +84,6 @@ MEDIA_TIER_TABLE: tuple[dict[str, Any], ...] = (
      "condition": "1–2 张", "label": "图片过少"},
     {"minImages": 0, "maxImages": 0, "hasVideo": False, "points": 0.0,
      "condition": "无图片且无视频", "label": "无媒体"},
-    # 文档的保底项：只要有视频，媒体分不低于 18（即使没有图片）。
-    {"minImages": 0, "maxImages": None, "hasVideo": True, "points": 18.0,
-     "condition": "有 1 个视频（无图片时的保底）", "label": "仅视频"},
 )
 
 # text：描述长度档 + 是否有富文本。两项叠加后封顶 25（文档 Math.min(25, …)）。

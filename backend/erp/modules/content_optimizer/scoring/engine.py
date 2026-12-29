@@ -45,25 +45,29 @@ def round_half_up(value: float, digits: int = 1) -> float:
 
 # ---------------------------------------------------------------- 官方公式
 
-def media_points(image_count: Any, has_video: Any) -> float:
-    """dG(imageCount, hasVideo)：满分 45。"""
+def _media_image_tier(image_count: Any) -> float:
+    """官方 imageTier 档位：8+=60，5–7=50，3–4=30，1–2=10，0=0。"""
     try:
         count = max(0, int(image_count or 0))
     except (TypeError, ValueError):
         count = 0
-    video = bool(has_video)
-    if count >= 8:
-        base = 45.0 if video else 27.0
-    elif count >= 5:
-        base = 22.5
-    elif count >= 3:
-        base = 13.5
-    elif count >= 1:
-        base = 4.5
-    else:
-        base = 0.0
-    # 文档保底：Math.max(n, hasVideo ? 18 : 0)
-    return max(base, spec.VIDEO_FLOOR_POINTS if video else 0.0)
+    for row in spec.MEDIA_IMAGE_TIER_TABLE:
+        min_images = row["minImages"]
+        max_images = row["maxImages"]
+        if count >= min_images and (max_images is None or count <= max_images):
+            return float(row["imagePoints"])
+    return 0.0
+
+
+def media_points(image_count: Any, has_video: Any) -> float:
+    """dG(imageCount, hasVideo)：官方加和口径，满分 45。
+
+    ``min(100, (hasVideo ? 40 : 0) + imageTier) * 0.45``。
+    结果按官方 ``Math.round(x*10)/10`` 保留 1 位小数。
+    """
+    video_bonus = spec.MEDIA_VIDEO_BASE_POINTS if bool(has_video) else 0.0
+    raw = min(100.0, video_bonus + _media_image_tier(image_count))
+    return round_half_up(raw * 0.45, 1)
 
 
 def text_points(description_len: Any, has_rich_content: Any) -> float:

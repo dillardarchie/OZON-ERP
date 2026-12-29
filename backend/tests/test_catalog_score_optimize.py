@@ -254,8 +254,9 @@ def test_score_optimize_job_run_recheck_refresh_before_and_after_apply(db_sessio
     assert run_item["itemOptions"]["allowAi"] is False
     assert run_item["itemOptions"]["optimizeAttributes"] is True
     assert run_item["scoreBefore"] == 29.5
-    assert run_item["scoreAfterEstimate"] == 37.0
-    assert run_item["estimatedGain"] == 7.5
+    # 建议含 P0-5 默认值（85/8229/4389）+ 材料：5/9=55.6% -> 15；29.5+15=44.5
+    assert run_item["scoreAfterEstimate"] == 44.5
+    assert run_item["estimatedGain"] == 15.0
     material = next(s for s in run_item["suggestions"] if s["key"] == "attribute:4975")
     assert material["value"] == [{"dictionary_value_id": 61936, "value": "Металл"}]
     skip_item = job_by_pid["p_job_skip"]
@@ -263,7 +264,7 @@ def test_score_optimize_job_run_recheck_refresh_before_and_after_apply(db_sessio
     assert skip_item["reason"]
     assert skip_item["actions"] == []
 
-    # recheck（应用前）：刷新 scoreBefore/AfterEstimate，保持基线，预计 +7.5
+    # recheck（应用前）：刷新 scoreBefore/AfterEstimate，保持基线，预计 +15
     recheck_before = api_client.post(f"/api/catalog/enrichment/jobs/{job_id}/recheck")
     assert recheck_before.status_code == 200
     rb = recheck_before.json()
@@ -272,11 +273,11 @@ def test_score_optimize_job_run_recheck_refresh_before_and_after_apply(db_sessio
     row = rb_items["p_job"]
     assert row["status"] == "success"
     assert row["before"] == 29.5 and row["current"] == 29.5
-    assert row["after"] == 37.0 and row["delta"] == 7.5
+    assert row["after"] == 44.5 and row["delta"] == 15.0
     assert row["changed"] is False
-    assert row["scoreBefore"] == 29.5 and row["scoreAfterEstimate"] == 37.0
-    assert row["estimatedGain"] == 7.5
-    assert row["byModule"] == {"other_attributes": 7.5}
+    assert row["scoreBefore"] == 29.5 and row["scoreAfterEstimate"] == 44.5
+    assert row["estimatedGain"] == 15.0
+    assert row["byModule"] == {"other_attributes": 15.0}
     skipped_row = rb_items["p_job_skip"]
     assert skipped_row["delta"] == 0.0 and skipped_row["changed"] is False
     assert skipped_row["scoreAfterEstimate"] == skipped_row["before"]
@@ -305,10 +306,10 @@ def test_score_optimize_job_run_recheck_refresh_before_and_after_apply(db_sessio
     after_row = {r["productId"]: r for r in recheck_after.json()["items"]}["p_job"]
     assert after_row["before"] == 29.5
     assert after_row["current"] == 37.0
-    assert after_row["after"] == 37.0
-    assert after_row["delta"] == 7.5
+    assert after_row["after"] == 44.5
+    assert after_row["delta"] == 15.0
     assert after_row["changed"] is True
-    assert after_row["estimatedGain"] == 7.5
+    assert after_row["estimatedGain"] == 15.0
     # 刷新结果写回持久化 job item
     db_session.expire_all()
     stored_item = db_session.scalar(
@@ -318,8 +319,8 @@ def test_score_optimize_job_run_recheck_refresh_before_and_after_apply(db_sessio
         )
     )
     assert stored_item.score_before == 29.5
-    assert stored_item.score_after_estimate == 37.0
-    assert stored_item.estimated_gain == 7.5
+    assert stored_item.score_after_estimate == 44.5
+    assert stored_item.estimated_gain == 15.0
 
 
 def test_plan_edge_cases_non_ozon_plain_description_valid_rich_and_empty(db_session, api_client):

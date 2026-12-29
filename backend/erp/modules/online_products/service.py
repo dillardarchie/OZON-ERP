@@ -962,7 +962,11 @@ def normalize_content_groups(raw_groups: Any) -> list[dict[str, Any]]:
                 }
             )
         improve = []
-        for attr in raw.get("improve_attributes") or []:
+        # 兼容 Ozon 原始 improve_attributes 与本地 content_rating_payload 归一后的 improveAttributes
+        raw_improve = raw.get("improve_attributes")
+        if raw_improve is None:
+            raw_improve = raw.get("improveAttributes")
+        for attr in raw_improve or []:
             if not isinstance(attr, dict):
                 continue
             improve.append(

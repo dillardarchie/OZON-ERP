@@ -33,7 +33,8 @@ from .models import CatalogEnrichmentJob, Product
 
 SCORING_NOTE = (
     "预计增益按采集箱内容评分规则本地估算（未上架预估，officialScoring=false，"
-    "非 Ozon 官方评分）；生成后需人工审核并确认应用，不自动写回商品、不发布"
+    "非 Ozon 官方评分（非官方实时评分）；有官方 content_groups 缓存时其他属性取官方评级，"
+    "否则取校准估算口径）；生成后需人工审核并确认应用，不自动写回商品、不发布"
 )
 
 # 评分缺口 action → 在线 auto-optimize 对齐的动作 kind 与 enrichment 选项开关
@@ -345,6 +346,12 @@ def _build_plan_item(
         "itemOptions": item_options,
         "grade": card.get("grade"),
         "previewVersion": card.get("previewVersion") or content_score.PREVIEW_VERSION,
+        # P0-2/P0-3 附加字段（向后兼容，只增不减）：评分来源、是否估算、可选/信息完善属性。
+        "scoringSource": card.get("scoringSource") or "calibrated_estimate",
+        "officialGroupsUsed": bool(card.get("officialGroupsUsed")),
+        "estimated": bool((card.get("attributes") or {}).get("estimated")),
+        "scoringBasis": card.get("scoringBasis") or {},
+        "optionalAttributes": card.get("optionalAttributes") or [],
     }
 
 
@@ -433,6 +440,7 @@ def plan_products(
         "runnable": len(runnable_items),
         "skippedCount": len(items) - len(runnable_items),
         "blockedCount": sum(len(item["blocked"]) for item in items),
+        "optionalAttributeCount": sum(len(item.get("optionalAttributes") or []) for item in items),
         "expectedGain": expected_gain,
         "officialScoring": False,
         "note": SCORING_NOTE,
