@@ -435,8 +435,13 @@ onBeforeUnmount(() => {
 
     <footer class="footer">
       <div class="footer-left">
-        <span>已选 <strong>{{ selected.size }}</strong> 条</span>
-        <button class="btn sm" :disabled="busy || !selected.size" @click="openBatchEnrichment">AI 丰富信息</button>
+        <span>已选 <strong>{{ selected.size }}</strong> 个商品</span>
+        <button
+          class="btn sm"
+          :disabled="busy || !selected.size"
+          :title="selected.size ? `已选 ${selected.size} 个商品：批量生成建议，审核后可一键应用` : '请先勾选商品'"
+          @click="openBatchEnrichment"
+        >批量 AI 丰富信息</button>
         <button class="btn sm score-optimize-entry" :disabled="busy || !selected.size" @click="openBatchScoreOptimize">一键优化评分缺口</button>
         <button class="btn sm" :disabled="busy || !selected.size" @click="batchPublish">批量发布</button>
         <button class="btn sm danger" :disabled="busy || !selected.size" @click="batchDelete"><Trash2 :size="12" /> 批量删除</button>

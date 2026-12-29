@@ -6,7 +6,7 @@
  *
  * 只写采集箱 products，不自动发布、不写线上商品；AI 建议必须经后端证据/字典校验。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
 import RichTemplateManager from './RichTemplateManager.vue'
@@ -75,6 +75,16 @@ const error = ref('')
 const applyResults = ref<EnrichmentApplyResult[] | null>(null)
 const selection = ref<Record<string, Record<string, boolean>>>({})
 const productCount = computed(() => new Set(props.productIds.filter(Boolean)).size)
+// 批量流程（一次勾选多个商品）：审核阶段显示总览、二次确认与一键应用全部。
+type OverviewFilter = 'all' | 'selected' | 'unselected' | 'problem' | 'conflict'
+const isBatch = computed(() => productCount.value > 1)
+const confirmApplyOpen = ref(false)
+const applyProgress = ref('')
+const lastApplySubmittedIds = ref<string[]>([])
+const overviewFilter = ref<OverviewFilter>('all')
+const focusedProductId = ref('')
+const itemsSection = ref<HTMLElement | null>(null)
+const APPLY_CHUNK_SIZE = 25
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let pollSeq = 0
 
@@ -98,6 +108,15 @@ function stopPolling() {
   pollSeq++
 }
 
+function resetApplyState() {
+  applyResults.value = null
+  confirmApplyOpen.value = false
+  applyProgress.value = ''
+  lastApplySubmittedIds.value = []
+  overviewFilter.value = 'all'
+  focusedProductId.value = ''
+}
+
 function resetForOpen() {
   stopPolling()
   planSeq++
@@ -114,8 +133,8 @@ function resetForOpen() {
   notice.value = ''
   plan.value = null
   planLoading.value = false
-  applyResults.value = null
   selection.value = {}
+  resetApplyState()
   const loadSeq = ++templateLoadSeq
   void (async () => {
     await loadRichTemplates(loadSeq)
@@ -304,7 +323,7 @@ async function startScoreOptimize(ids: string[]) {
   starting.value = true
   error.value = ''
   notice.value = ''
-  applyResults.value = null
+  resetApplyState()
   try {
     const response = await http.post<ScoreOptimizePlan>('/api/catalog/score-optimize', {
       productIds: ids,
@@ -350,7 +369,7 @@ async function start() {
   }
   starting.value = true
   error.value = ''
-  applyResults.value = null
+  resetApplyState()
   job.value = null
   jobId.value = ''
   selection.value = {}
@@ -389,7 +408,7 @@ async function retryItems() {
   if (!jobId.value) return
   stopPolling()
   error.value = ''
-  applyResults.value = null
+  resetApplyState()
   phase.value = 'running'
   try {
     const response = await http.post<{ jobId: string; job: EnrichmentJob }>(
@@ -425,6 +444,130 @@ function buildApplyItems() {
   return items
 }
 
+const pendingApplyItems = computed(() => buildApplyItems())
+const batchApplySummary = computed(() => ({
+  productCount: pendingApplyItems.value.length,
+  suggestionCount: pendingApplyItems.value.reduce((sum, item) => sum + item.selections.length, 0),
+}))
+const resultByProductId = computed(() => {
+  const map: Record<string, EnrichmentApplyResult> = {}
+  for (const result of applyResults.value || []) map[result.productId] = result
+  return map
+})
+const submittedIdSet = computed(() => new Set(lastApplySubmittedIds.value))
+
+function isConflictResult(result: EnrichmentApplyResult | null | undefined): boolean {
+  return Boolean(
+    result
+    && !result.ok
+    && (result.status === 'conflict' || result.code === 'conflict' || result.httpStatus === 409),
+  )
+}
+function isFailedResult(result: EnrichmentApplyResult | null | undefined): boolean {
+  return Boolean(result && !result.ok && !isConflictResult(result))
+}
+const applySummary = computed(() => {
+  const results = applyResults.value || []
+  const ok = results.filter(result => result.ok).length
+  const conflict = results.filter(result => isConflictResult(result)).length
+  const failed = results.filter(result => isFailedResult(result)).length
+  const submitted = submittedIdSet.value
+  const skipped = applyResults.value
+    ? (job.value?.items || []).filter(item => !submitted.has(item.productId)).length
+    : 0
+  return { ok, conflict, failed, skipped }
+})
+function itemSelectedCount(item: EnrichmentJobItem): number {
+  return (item.suggestions || []).filter(suggestion => isSelected(item.productId, suggestion.key)).length
+}
+function itemSafeCount(item: EnrichmentJobItem): number {
+  return (item.suggestions || []).filter(suggestion => suggestion.safe).length
+}
+function itemResult(productId: string): EnrichmentApplyResult | null {
+  return resultByProductId.value[productId] || null
+}
+function itemResultKind(productId: string): 'ok' | 'conflict' | 'failed' | 'unsubmitted' | '' {
+  const result = itemResult(productId)
+  if (result) return result.ok ? 'ok' : isConflictResult(result) ? 'conflict' : 'failed'
+  if (applyResults.value && !submittedIdSet.value.has(productId) && itemStatusById(productId) === 'success') {
+    return 'unsubmitted'
+  }
+  return ''
+}
+function itemStatusById(productId: string): string {
+  return (job.value?.items || []).find(item => item.productId === productId)?.status || ''
+}
+function overviewStatusLabel(item: EnrichmentJobItem): string {
+  const kind = itemResultKind(item.productId)
+  if (kind === 'ok') return '已应用'
+  if (kind === 'conflict') return '冲突'
+  if (kind === 'failed') return '应用失败'
+  if (kind === 'unsubmitted') return '未提交'
+  return statusLabel(item.status)
+}
+function overviewStatusClass(item: EnrichmentJobItem): string {
+  const kind = itemResultKind(item.productId)
+  if (kind === 'ok') return 'status-applied'
+  if (kind === 'conflict') return 'status-conflict'
+  if (kind === 'failed') return 'status-failed'
+  if (kind === 'unsubmitted') return 'status-skipped'
+  return `status-${item.status}`
+}
+function isProblemItem(item: EnrichmentJobItem): boolean {
+  return item.status === 'failed'
+    || item.status === 'interrupted'
+    || ['conflict', 'failed'].includes(itemResultKind(item.productId))
+}
+const overviewCounts = computed(() => {
+  const items = job.value?.items || []
+  return {
+    all: items.length,
+    selected: items.filter(item => itemSelectedCount(item) > 0).length,
+    unselected: items.filter(item => itemSelectedCount(item) === 0).length,
+    problem: items.filter(isProblemItem).length,
+    conflict: items.filter(item => itemResultKind(item.productId) === 'conflict').length,
+  }
+})
+const overviewItems = computed(() => {
+  const items = job.value?.items || []
+  if (overviewFilter.value === 'selected') return items.filter(item => itemSelectedCount(item) > 0)
+  if (overviewFilter.value === 'unselected') return items.filter(item => itemSelectedCount(item) === 0)
+  if (overviewFilter.value === 'conflict') return items.filter(item => itemResultKind(item.productId) === 'conflict')
+  if (overviewFilter.value === 'problem') return items.filter(isProblemItem)
+  return items
+})
+const displayedItems = computed(() => (
+  isBatch.value && phase.value === 'review' ? overviewItems.value : (job.value?.items || [])
+))
+
+async function focusItem(productId: string) {
+  focusedProductId.value = productId
+  if (!displayedItems.value.some(item => item.productId === productId)) {
+    overviewFilter.value = 'all'
+  }
+  await nextTick()
+  const nodes = itemsSection.value?.querySelectorAll<HTMLElement>('.enrich-item') || []
+  for (const node of Array.from(nodes)) {
+    if (node.dataset.productId === productId) {
+      node.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      break
+    }
+  }
+}
+
+function onApplyClick() {
+  if (applying.value) return
+  if (!pendingApplyItems.value.length) {
+    toast('请先勾选要应用的建议', 'info')
+    return
+  }
+  if (isBatch.value) {
+    confirmApplyOpen.value = true
+    return
+  }
+  void applySelected()
+}
+
 async function applySelected() {
   if (applying.value) return
   const items = buildApplyItems()
@@ -432,29 +575,73 @@ async function applySelected() {
     toast('请先勾选要应用的建议', 'info')
     return
   }
+  confirmApplyOpen.value = false
   applying.value = true
   error.value = ''
-  const total = selectedTotal.value
+  applyProgress.value = ''
+  applyResults.value = null
+  lastApplySubmittedIds.value = items.map(item => item.productId)
+  const total = items.reduce((sum, item) => sum + item.selections.length, 0)
+  const results: EnrichmentApplyResult[] = []
   try {
-    const response = await http.post<{ results: EnrichmentApplyResult[]; applied: number }>(
-      '/api/catalog/enrichment/apply',
-      { items },
-    )
-    const results = Array.isArray(response.data?.results) ? response.data.results : []
+    // 后端 apply 逐项 savepoint 隔离；这里按批分片提交，避免单请求体过大并让已完成分片独立落库。
+    for (let start = 0; start < items.length; start += APPLY_CHUNK_SIZE) {
+      const chunk = items.slice(start, start + APPLY_CHUNK_SIZE)
+      applyProgress.value = items.length > APPLY_CHUNK_SIZE
+        ? `正在应用 ${Math.min(start + chunk.length, items.length)}/${items.length} 个商品…`
+        : '正在应用…'
+      try {
+        const response = await http.post<{ results: EnrichmentApplyResult[]; applied: number }>(
+          '/api/catalog/enrichment/apply',
+          { items: chunk },
+        )
+        const chunkResults = Array.isArray(response.data?.results) ? response.data.results : []
+        const returned = new Set(chunkResults.map(result => result.productId))
+        results.push(...chunkResults)
+        for (const item of chunk) {
+          if (!returned.has(item.productId)) {
+            results.push({
+              productId: item.productId,
+              ok: false,
+              status: 'error',
+              code: 'missing_result',
+              error: '后端未返回该商品的应用结果',
+            })
+          }
+        }
+      } catch (e) {
+        const message = (e as Error).message
+        for (let index = start; index < items.length; index += 1) {
+          results.push({
+            productId: items[index].productId,
+            ok: false,
+            status: 'error',
+            code: 'request_failed',
+            error: `批量应用请求失败：${message}`,
+          })
+        }
+        break
+      }
+    }
     applyResults.value = results
-    const okCount = results.filter(r => r.ok).length
+    const okCount = results.filter(result => result.ok).length
+    const failCount = results.length - okCount
     if (okCount > 0) {
-      toast(`已应用 ${okCount} 个商品（${total} 项建议）`, 'success')
+      toast(
+        failCount > 0
+          ? `已应用 ${okCount} 个商品（${total} 项建议），${failCount} 个未成功`
+          : `已应用 ${okCount} 个商品（${total} 项建议）`,
+        failCount > 0 ? 'info' : 'success',
+      )
       emit('applied')
     } else if (results.length) {
       toast('应用未成功，请查看失败原因', 'error')
     } else {
       toast('后端未返回应用结果', 'error')
     }
-  } catch (e) {
-    toast('应用失败：' + (e as Error).message, 'error')
   } finally {
     applying.value = false
+    applyProgress.value = ''
   }
 }
 
@@ -539,10 +726,10 @@ function close() {
         <div class="head-text">
           <h2>{{ dialogTitle }}</h2>
           <p v-if="isScoreMode" class="dialog-sub">
-            已选 {{ productCount }} 个采集箱商品 · 按评分缺口生成对应草稿 · 审核后才写入，不自动应用、不发布
+            已选 {{ productCount }} 个采集箱商品 · 按评分缺口生成对应草稿 · 审核后才写入，不自动应用、不发布<template v-if="isBatch"> · 完成后可一键应用全部</template>
           </p>
           <p v-else class="dialog-sub">
-            已选 {{ productCount }} 个采集箱商品 · 默认仅补全缺失项 · 审核后才写入，不自动发布、不写线上商品
+            已选 {{ productCount }} 个采集箱商品 · 默认仅补全缺失项 · 审核后才写入，不自动发布、不写线上商品<template v-if="isBatch"> · 完成后可一键应用全部</template>
           </p>
         </div>
         <button type="button" class="icon-close" aria-label="关闭" title="关闭" @click="close">×</button>
@@ -733,16 +920,98 @@ function close() {
             </div>
           </section>
 
-          <section class="enrich-items" aria-label="商品与建议列表">
+          <section
+            v-if="isBatch && phase === 'review'"
+            class="review-overview"
+            aria-label="批量结果总览"
+          >
+            <div class="overview-head">
+              <strong>批量结果总览</strong>
+              <span>共 {{ job.items.length }} 个商品 · 生成成功 {{ job.summary.success }} · 跳过 {{ job.summary.skipped }} · 失败 {{ job.summary.failed }}</span>
+              <span class="overview-selected">
+                待应用 {{ batchApplySummary.productCount }} 个商品 / {{ batchApplySummary.suggestionCount }} 条建议
+              </span>
+            </div>
+            <div class="overview-filters" role="group" aria-label="商品筛选">
+              <button
+                type="button"
+                class="overview-filter"
+                :class="{ active: overviewFilter === 'all' }"
+                @click="overviewFilter = 'all'"
+              >全部（{{ overviewCounts.all }}）</button>
+              <button
+                type="button"
+                class="overview-filter"
+                :class="{ active: overviewFilter === 'selected' }"
+                @click="overviewFilter = 'selected'"
+              >有勾选（{{ overviewCounts.selected }}）</button>
+              <button
+                type="button"
+                class="overview-filter"
+                :class="{ active: overviewFilter === 'unselected' }"
+                @click="overviewFilter = 'unselected'"
+              >无勾选（{{ overviewCounts.unselected }}）</button>
+              <button
+                type="button"
+                class="overview-filter"
+                :class="{ active: overviewFilter === 'problem' }"
+                @click="overviewFilter = 'problem'"
+              >失败/冲突（{{ overviewCounts.problem }}）</button>
+              <button
+                v-if="overviewCounts.conflict > 0"
+                type="button"
+                class="overview-filter"
+                :class="{ active: overviewFilter === 'conflict' }"
+                @click="overviewFilter = 'conflict'"
+              >仅冲突（{{ overviewCounts.conflict }}）</button>
+            </div>
+            <ul class="overview-list">
+              <li v-for="item in overviewItems" :key="`overview-${item.productId}`">
+                <button
+                  type="button"
+                  class="overview-row"
+                  :class="{ focused: focusedProductId === item.productId }"
+                  :title="item.title || item.productId"
+                  @click="focusItem(item.productId)"
+                >
+                  <span class="status-badge" :class="overviewStatusClass(item)">{{ overviewStatusLabel(item) }}</span>
+                  <span class="overview-title">{{ item.title || item.productId }}</span>
+                  <span class="overview-counts">
+                    建议 {{ (item.suggestions || []).length }} 条（安全 {{ itemSafeCount(item) }}）· 已选 {{ itemSelectedCount(item) }} 条
+                  </span>
+                  <span
+                    v-if="itemResult(item.productId)"
+                    class="overview-result"
+                    :class="itemResultKind(item.productId)"
+                  >{{ itemResult(item.productId)?.error || '已写回采集箱草稿' }}</span>
+                </button>
+              </li>
+            </ul>
+            <div v-if="!overviewItems.length" class="overview-empty">当前筛选没有商品</div>
+            <div class="overview-hint">
+              点击商品可跳转到下方建议详情；逐个商品审核勾选后，可一键应用全部（仅应用已勾选建议，无勾选商品自动跳过）。
+            </div>
+          </section>
+
+          <section ref="itemsSection" class="enrich-items" aria-label="商品与建议列表">
+            <div v-if="isBatch && phase === 'review' && !displayedItems.length" class="overview-empty">
+              当前筛选没有商品
+            </div>
             <article
-              v-for="item in job.items"
+              v-for="item in displayedItems"
               :key="item.productId"
               class="enrich-item"
+              :class="{ focused: focusedProductId === item.productId }"
               :data-status="item.status"
               :data-product-id="item.productId"
             >
               <div class="item-head">
                 <span class="status-badge" :class="`status-${item.status}`">{{ statusLabel(item.status) }}</span>
+                <span
+                  v-if="itemResult(item.productId)"
+                  class="status-badge"
+                  :class="overviewStatusClass(item)"
+                >{{ overviewStatusLabel(item) }}</span>
                 <span class="item-title" :title="item.title || item.productId">{{ item.title || item.productId }}</span>
                 <span class="item-id">{{ item.productId }}</span>
                 <span v-for="action in item.actions || []" :key="action" class="action-chip">{{ scoreOptimizeActionLabel(action) }}</span>
@@ -763,6 +1032,18 @@ function close() {
               </div>
               <div v-else-if="item.status === 'pending' || item.status === 'running'" class="item-reason">
                 正在分析商品数据并生成建议…
+              </div>
+
+              <div
+                v-if="itemResult(item.productId) && !itemResult(item.productId)?.ok"
+                class="item-apply-result"
+                :class="itemResultKind(item.productId)"
+              >
+                <strong>应用结果：</strong>
+                {{ itemResult(item.productId)?.error || '应用失败' }}
+                <span v-if="itemResult(item.productId)?.currentBaseHash" class="conflict-hash">
+                  最新 baseHash：{{ itemResult(item.productId)?.currentBaseHash }}；请重新生成建议后再应用（未覆盖该商品）
+                </span>
               </div>
 
               <template v-if="item.status === 'success' && phase === 'review'">
@@ -883,6 +1164,12 @@ function close() {
 
           <section v-if="applyResults" class="apply-results" aria-label="应用结果">
             <h3>应用结果</h3>
+            <div class="apply-summary">
+              <span class="ok">成功 {{ applySummary.ok }} 个</span>
+              <span v-if="applySummary.conflict > 0" class="conflict">冲突 {{ applySummary.conflict }} 个</span>
+              <span v-if="applySummary.failed > 0" class="failed">失败 {{ applySummary.failed }} 个</span>
+              <span v-if="isBatch && applySummary.skipped > 0" class="muted">未提交 {{ applySummary.skipped }} 个（无已选建议，保持原样）</span>
+            </div>
             <div
               v-for="(result, index) in applyResults"
               :key="`${result.productId}-${index}`"
@@ -898,9 +1185,12 @@ function close() {
                 <strong>{{ result.productId }}</strong>
                 应用失败（{{ result.code || result.status || 'error' }}）：{{ result.error }}
                 <span v-if="result.currentBaseHash" class="conflict-hash">
-                  最新 baseHash：{{ result.currentBaseHash }}；请重新生成建议后再应用
+                  最新 baseHash：{{ result.currentBaseHash }}；请重新生成建议后再应用（未覆盖该商品）
                 </span>
               </template>
+            </div>
+            <div v-if="applySummary.conflict > 0" class="apply-note conflict-note">
+              冲突商品未写入、保持原样；可在弹窗内点击「重新生成」后重新审核，或关闭后手动编辑。
             </div>
             <div v-if="applyResults.some(r => r.ok)" class="apply-note">
               已写回采集箱商品并记录审计日志；未自动发布，未写入线上商品；列表评分环已刷新。
@@ -934,17 +1224,53 @@ function close() {
           <button type="button" class="btn" @click="close">关闭</button>
         </template>
         <template v-else>
+          <span v-if="isBatch" class="foot-hint">
+            待应用 {{ batchApplySummary.productCount }} 个商品 / {{ batchApplySummary.suggestionCount }} 条建议 · 仅写回采集箱草稿，不自动发布
+          </span>
           <button type="button" class="btn" :disabled="applying" @click="start">重新生成</button>
           <button type="button" class="btn" @click="close">关闭</button>
           <button
             v-if="!applyResults"
             type="button"
             class="btn primary enrich-apply"
-            :disabled="applying || selectedTotal === 0"
-            @click="applySelected"
-          >{{ applying ? '正在应用…' : `应用选中项（${selectedTotal} 项）` }}</button>
+            :disabled="applying || (isBatch ? batchApplySummary.productCount === 0 : selectedTotal === 0)"
+            @click="onApplyClick"
+          >{{ applying ? (applyProgress || '正在应用…') : isBatch ? `一键应用全部（${batchApplySummary.productCount} 个商品）` : `应用选中项（${selectedTotal} 项）` }}</button>
         </template>
       </footer>
+
+      <div
+        v-if="confirmApplyOpen"
+        class="apply-confirm-overlay"
+        role="presentation"
+        @click.self="confirmApplyOpen = false"
+      >
+        <div class="apply-confirm" role="alertdialog" aria-modal="true" aria-label="确认批量应用">
+          <h3>确认一键应用全部？</h3>
+          <p>
+            将应用 <strong>{{ batchApplySummary.productCount }}</strong> 个商品，共
+            <strong>{{ batchApplySummary.suggestionCount }}</strong> 条建议。
+          </p>
+          <p class="confirm-warning">
+            仅写回采集箱草稿，不自动发布、不改线上商品；每个商品按各自 baseHash 校验，冲突或失败不影响其他商品。
+          </p>
+          <p class="confirm-muted">
+            沿用当前逐项勾选（默认仅安全项，富内容等未勾选的不应用）。
+            <template v-if="batchApplySummary.productCount < productCount">
+              另有 {{ productCount - batchApplySummary.productCount }} 个商品未勾选建议，将跳过且保持原样。
+            </template>
+          </p>
+          <div class="confirm-actions">
+            <button type="button" class="btn" :disabled="applying" @click="confirmApplyOpen = false">取消</button>
+            <button
+              type="button"
+              class="btn primary enrich-apply-confirm"
+              :disabled="applying || batchApplySummary.productCount === 0"
+              @click="applySelected"
+            >{{ applying ? '正在应用…' : `确认应用 ${batchApplySummary.productCount} 个商品` }}</button>
+          </div>
+        </div>
+      </div>
     </section>
     <RichTemplateManager
       :visible="templateManagerOpen"
@@ -957,7 +1283,7 @@ function close() {
 
 <style scoped>
 .enrich-overlay{position:fixed;inset:0;z-index:1200;background:rgba(15,23,42,.42);display:flex;align-items:center;justify-content:center;padding:20px}
-.enrichment-dialog{width:min(980px,96vw);max-height:90vh;background:#fff;border-radius:10px;box-shadow:0 18px 48px rgba(15,23,42,.22);display:flex;flex-direction:column;overflow:hidden;outline:none}
+.enrichment-dialog{position:relative;width:min(980px,96vw);max-height:90vh;background:#fff;border-radius:10px;box-shadow:0 18px 48px rgba(15,23,42,.22);display:flex;flex-direction:column;overflow:hidden;outline:none}
 .dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:15px 20px;border-bottom:1px solid #ebeef5}
 .head-text{min-width:0}
 .dialog-head h2{margin:0;font-size:17px;font-weight:700;color:#1f2d3d}
@@ -1059,6 +1385,9 @@ function close() {
 .apply-result.ok{color:#16803c}
 .apply-result.failed{color:#c73535}
 .conflict-hash{display:block;font-size:11.5px;color:#9a5b00;word-break:break-all}
+.item-apply-result{margin-top:6px;padding:6px 9px;border-radius:5px;font-size:12px;line-height:1.55}
+.item-apply-result.conflict{background:#fdf6ec;border:1px solid #faecd8;color:#9a5b00}
+.item-apply-result.failed{background:#fef0f0;border:1px solid #fde2e2;color:#c73535}
 .apply-note{margin-top:6px;font-size:11.5px;color:#8492a6;line-height:1.5}
 .mini-btn{border:1px solid #dcdfe6;background:#fff;border-radius:4px;padding:3px 8px;font-size:11.5px;color:#5a6a7d;cursor:pointer}
 .mini-btn:hover{color:#1a73e8;border-color:#b9d4f5}
@@ -1087,5 +1416,41 @@ function close() {
 .plan-blocked ul{margin:4px 0 0;padding-left:18px;line-height:1.65}
 .item-reason.warn{color:#9a5b00}
 .status-interrupted{background:#fdf6ec;color:#b36b00}
+.status-conflict{background:#fdf6ec;color:#b36b00}
+.status-applied{background:#f0f9eb;color:#16803c}
 .job-interrupted{color:#b36b00}
+.review-overview{margin-bottom:12px;border:1px solid #dbe7f7;border-radius:8px;background:#f7fbff;padding:10px 12px}
+.overview-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;color:#5a6a7d}
+.overview-head strong{font-size:13px;color:#1f2d3d}
+.overview-selected{margin-left:auto;color:#1a73e8;font-weight:600;font-variant-numeric:tabular-nums}
+.overview-filters{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 6px}
+.overview-filter{border:1px solid #dcdfe6;background:#fff;border-radius:999px;padding:2px 9px;font-size:11.5px;color:#5a6a7d;cursor:pointer}
+.overview-filter:hover{color:#1a73e8;border-color:#b9d4f5}
+.overview-filter.active{border-color:#1a73e8;color:#1a73e8;font-weight:600}
+.overview-list{list-style:none;margin:0;padding:0;max-height:190px;overflow:auto;display:flex;flex-direction:column;gap:4px}
+.overview-row{display:flex;align-items:center;gap:8px;width:100%;border:1px solid #e4e8ee;border-radius:6px;background:#fff;padding:5px 8px;cursor:pointer;text-align:left;font-size:12px;color:#1f2d3d}
+.overview-row:hover{border-color:#b9d4f5;background:#fbfdff}
+.overview-row.focused{border-color:#1a73e8;box-shadow:0 0 0 2px rgba(26,115,232,.12)}
+.overview-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.overview-counts{font-size:11.5px;color:#5a6a7d;font-variant-numeric:tabular-nums;white-space:nowrap}
+.overview-result{font-size:11px;padding:1px 7px;border-radius:8px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;background:#f4f4f5;color:#8492a6}
+.overview-result.ok{background:#f0f9eb;color:#16803c}
+.overview-result.conflict{background:#fdf6ec;color:#b36b00}
+.overview-result.failed{background:#fef0f0;color:#c73535}
+.overview-hint{margin-top:7px;font-size:11.5px;color:#8492a6;line-height:1.5}
+.overview-empty{padding:10px;font-size:12px;color:#8492a6;text-align:center}
+.enrich-item.focused{border-color:#1a73e8;box-shadow:0 0 0 2px rgba(26,115,232,.12)}
+.apply-summary{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;font-size:12.5px;font-weight:600}
+.apply-summary .ok{color:#16803c}
+.apply-summary .conflict{color:#b36b00}
+.apply-summary .failed{color:#c73535}
+.apply-summary .muted{color:#8492a6;font-weight:400}
+.apply-note.conflict-note{color:#9a5b00}
+.apply-confirm-overlay{position:absolute;inset:0;z-index:5;background:rgba(15,23,42,.32);display:flex;align-items:center;justify-content:center;padding:20px}
+.apply-confirm{width:min(460px,100%);background:#fff;border-radius:10px;box-shadow:0 18px 48px rgba(15,23,42,.24);padding:16px 18px}
+.apply-confirm h3{margin:0 0 8px;font-size:15px;color:#1f2d3d}
+.apply-confirm p{margin:0 0 8px;font-size:12.5px;color:#5a6a7d;line-height:1.6}
+.apply-confirm .confirm-warning{padding:8px 10px;border-radius:6px;background:#fdf6ec;border:1px solid #faecd8;color:#9a5b00}
+.apply-confirm .confirm-muted{color:#8492a6;font-size:12px}
+.confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 </style>

@@ -404,16 +404,19 @@ describe('采集箱 AI 丰富信息流程', () => {
     await flushPromises()
     expect(productGetCalls).toBe(1)
 
-    // 未选择时批量按钮禁用
-    const footerButton = () => wrapper!.findAll('.footer button').find(btn => btn.text() === 'AI 丰富信息')!
+    // 未选择时批量按钮禁用；底部栏明确提示已选商品数与批量/一键应用能力
+    const footerButton = () => wrapper!.findAll('.footer button').find(btn => btn.text() === '批量 AI 丰富信息')!
     expect(footerButton().attributes('disabled')).toBeDefined()
+    expect(footerButton().attributes('title')).toContain('请先勾选商品')
 
     const rowChecks = wrapper.findAll('tbody tr input[type="checkbox"]')
     await rowChecks[0].setValue(true)
     await rowChecks[1].setValue(true)
     await flushPromises()
-    expect(wrapper.find('.footer-left').text()).toContain('已选 2 条')
+    expect(wrapper.find('.footer-left').text()).toContain('已选 2 个商品')
     expect(footerButton().attributes('disabled')).toBeUndefined()
+    expect(footerButton().attributes('title')).toContain('已选 2 个商品')
+    expect(footerButton().attributes('title')).toContain('一键应用')
 
     await footerButton().trigger('click')
     await flushPromises()
@@ -444,10 +447,28 @@ describe('采集箱 AI 丰富信息流程', () => {
     expect(retried.text()).toContain('材料')
     expect(retried.text()).toContain('本地字典')
 
-    // 应用返回 baseHash 冲突：明确提示并给出最新 hash，不触发列表刷新
+    // 批量模式：审核阶段显示结果总览；一键应用全部需二次确认
+    const overview = dialog.find('.review-overview')
+    expect(overview.exists()).toBe(true)
+    expect(overview.text()).toContain('批量结果总览')
+    expect(overview.text()).toContain('共 2 个商品')
+    expect(overview.text()).toContain('建议 1 条（安全 1）')
+    expect(overview.findAll('.overview-row')).toHaveLength(2)
+
     const applyButton = dialog.find('.enrich-apply')
-    expect(applyButton.text()).toBe('应用选中项（1 项）')
+    expect(applyButton.text()).toBe('一键应用全部（1 个商品）')
     await applyButton.trigger('click')
+    await flushPromises()
+    expect(applyPayload).toBeNull()
+    const confirm = dialog.find('.apply-confirm')
+    expect(confirm.exists()).toBe(true)
+    expect(confirm.text()).toContain('确认一键应用全部')
+    expect(confirm.text()).toContain('1 个商品')
+    expect(confirm.text()).toContain('1 条建议')
+    expect(confirm.text()).toContain('仅写回采集箱草稿，不自动发布、不改线上商品')
+    expect(confirm.text()).toContain('另有 1 个商品未勾选建议，将跳过')
+
+    await dialog.find('.enrich-apply-confirm').trigger('click')
     await flushPromises()
 
     expect(applyPayload).toEqual({
@@ -469,6 +490,10 @@ describe('采集箱 AI 丰富信息流程', () => {
     expect(failedResult.text()).toContain('conflict')
     expect(failedResult.text()).toContain('商品数据已变更，请重新生成建议后再应用')
     expect(failedResult.text()).toContain('new-base-hash')
+    expect(dialog.find('.apply-summary').text()).toContain('成功 0 个')
+    expect(dialog.find('.apply-summary').text()).toContain('冲突 1 个')
+    expect(dialog.find('.apply-summary').text()).toContain('未提交 1 个')
+    expect(dialog.find('.conflict-note').text()).toContain('重新生成')
     expect(productGetCalls).toBe(1)
     expect(mocks.toast).toHaveBeenCalledWith('应用未成功，请查看失败原因', 'error')
   })
@@ -679,5 +704,226 @@ describe('采集箱 AI 丰富信息流程', () => {
       options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: false },
     })
     expect(dialog.text()).toContain('allowRichContent=false')
+  })
+
+  it('批量一键应用：总览筛选、二次确认、分片提交、冲突隔离与结果汇总', async () => {
+    const originalLength = rows.length
+    for (let i = 3; i <= 30; i += 1) {
+      rows.push({ ...rows[0], id: `p${i}`, title: `商品 p${i}`, sku: `SKU-${i}` })
+    }
+    try {
+      const ids = Array.from({ length: 30 }, (_, index) => `p${index + 1}`)
+      const richSuggestion = {
+        ...suggestionAi,
+        key: 'richContent',
+        field: 'richContent',
+        label: '富内容（图文描述）',
+        value: JSON.stringify({ version: 0.3, content: [] }),
+        after: 'V03 富内容草稿',
+        safe: false,
+      }
+      const successItem = (productId: string, suggestions: unknown[]) => ({
+        productId,
+        title: `商品 ${productId}`,
+        status: 'success',
+        baseHash: `base-${productId}`,
+        scoreBefore: 29.5,
+        scoreAfterEstimate: 37,
+        estimatedGain: 7.5,
+        suggestions,
+        notes: [],
+      })
+      const jobItems = ids.map((productId, index) => {
+        if (index <= 24) return successItem(productId, [suggestionSafe])
+        if (index === 25) return successItem(productId, [suggestionAi])
+        if (index === 26) return successItem(productId, [richSuggestion])
+        if (index === 27) return successItem(productId, [suggestionSafe])
+        if (index === 28) {
+          return {
+            productId,
+            title: `商品 ${productId}`,
+            status: 'failed',
+            error: 'AI 调用超时',
+            errorCode: 'ai_failed',
+            baseHash: '',
+            suggestions: [],
+            notes: [],
+          }
+        }
+        return {
+          productId,
+          title: `商品 ${productId}`,
+          status: 'skipped',
+          reason: '未发现可安全补全的内容',
+          baseHash: '',
+          suggestions: [],
+          notes: [],
+        }
+      })
+      const batchJob = {
+        ...pendingJob('enr_batch', ids),
+        status: 'completed',
+        persistence: 'db',
+        summary: { total: 30, pending: 0, running: 0, success: 28, failed: 1, skipped: 1 },
+        items: jobItems,
+      }
+      let productGetCalls = 0
+      const applyRequests: Array<{ items: Array<{ productId: string; baseHash: string; selections: Array<{ key: string; value: unknown }> }> }> = []
+      mocks.http.get.mockImplementation(async (url: string) => {
+        if (url === '/api/products') {
+          productGetCalls += 1
+          return { data: { list: rows, total: rows.length } }
+        }
+        if (url === '/api/products/stats') {
+          return { data: { stats: { unpublished: rows.length }, total: rows.length } }
+        }
+        if (url === '/api/catalog/enrichment/jobs/enr_batch') return { data: batchJob }
+        return { data: {} }
+      })
+      mocks.http.post.mockImplementation(async (url: string, body: unknown) => {
+        if (url === '/api/catalog/content-scores') return { data: { items: scoreItems(29.5), missingIds: [] } }
+        if (url === '/api/catalog/enrichment/jobs') {
+          return { data: { jobId: 'enr_batch', job: pendingJob('enr_batch', ids) } }
+        }
+        if (url === '/api/catalog/enrichment/apply') {
+          const payload = body as { items: Array<{ productId: string }> }
+          applyRequests.push(payload)
+          const results = payload.items.map(item => (
+            item.productId === 'p28'
+              ? {
+                  productId: item.productId,
+                  ok: false,
+                  status: 'conflict',
+                  code: 'conflict',
+                  error: '商品数据已变更，请重新生成建议后再应用',
+                  httpStatus: 409,
+                  currentBaseHash: 'latest-base-hash',
+                }
+              : {
+                  productId: item.productId,
+                  ok: true,
+                  appliedKeys: ['attribute:4975'],
+                  scoreBefore: 29.5,
+                  scoreAfter: 37,
+                  baseHash: `after-${item.productId}`,
+                }
+          ))
+          const applied = results.filter(result => result.ok).length
+          return { data: { results, applied, failed: results.length - applied } }
+        }
+        return { data: {} }
+      })
+
+      wrapper = mountView()
+      await flushPromises()
+      expect(productGetCalls).toBe(1)
+
+      await wrapper.find('input[aria-label="全选"]').setValue(true)
+      await flushPromises()
+      expect(wrapper.find('.footer-left').text()).toContain('已选 30 个商品')
+      await wrapper.findAll('.footer button').find(btn => btn.text() === '批量 AI 丰富信息')!.trigger('click')
+      await flushPromises()
+      const dialog = wrapper.find('.enrichment-dialog')
+      await dialog.find('.enrich-start').trigger('click')
+      await flushPromises()
+
+      // 批量结果总览：全部商品、状态、各自建议数量与安全项数
+      const overview = dialog.find('.review-overview')
+      expect(overview.exists()).toBe(true)
+      expect(overview.text()).toContain('共 30 个商品 · 生成成功 28 · 跳过 1 · 失败 1')
+      expect(overview.text()).toContain('待应用 26 个商品 / 26 条建议')
+      expect(overview.findAll('.overview-row')).toHaveLength(30)
+      const p27Row = overview.findAll('.overview-row')[26]
+      expect(p27Row.text()).toContain('商品 p27')
+      expect(p27Row.text()).toContain('建议 1 条（安全 0）')
+      expect(p27Row.text()).toContain('已选 0 条')
+      expect(p27Row.text()).toContain('已生成')
+
+      // 默认仅安全项：richContent 不勾选；手动勾选 AI 建议后纳入提交口径
+      const richCheck = dialog.find('.enrich-item[data-product-id="p27"] .suggestion-item[data-key="richContent"] input[type="checkbox"]')
+      expect((richCheck.element as HTMLInputElement).checked).toBe(false)
+      const aiCheck = dialog.find('.enrich-item[data-product-id="p26"] .suggestion-item[data-key="title"] input[type="checkbox"]')
+      expect((aiCheck.element as HTMLInputElement).checked).toBe(false)
+      await aiCheck.setValue(true)
+      await flushPromises()
+      expect(overview.text()).toContain('待应用 27 个商品 / 27 条建议')
+      expect(dialog.find('.enrich-apply').text()).toBe('一键应用全部（27 个商品）')
+
+      // 总览筛选联动详情列表，点击商品可定位/高亮对应项
+      const filterButton = (label: string) => overview.findAll('.overview-filter').find(btn => btn.text().startsWith(label))!
+      await filterButton('有勾选').trigger('click')
+      expect(dialog.findAll('.enrich-items .enrich-item')).toHaveLength(27)
+      await filterButton('无勾选').trigger('click')
+      expect(dialog.findAll('.enrich-items .enrich-item')).toHaveLength(3)
+      await filterButton('失败/冲突').trigger('click')
+      expect(dialog.findAll('.enrich-items .enrich-item')).toHaveLength(1)
+      await filterButton('全部').trigger('click')
+      await overview.findAll('.overview-row')[29].trigger('click')
+      await flushPromises()
+      expect(dialog.find('.enrich-item[data-product-id="p30"]').classes()).toContain('focused')
+
+      // 二次确认：说明商品数、建议数、仅写回草稿不发布不改线上；取消不提交
+      await dialog.find('.enrich-apply').trigger('click')
+      await flushPromises()
+      expect(applyRequests).toHaveLength(0)
+      const confirm = dialog.find('.apply-confirm')
+      expect(confirm.exists()).toBe(true)
+      expect(confirm.text()).toContain('27 个商品')
+      expect(confirm.text()).toContain('27 条建议')
+      expect(confirm.text()).toContain('仅写回采集箱草稿，不自动发布、不改线上商品')
+      expect(confirm.text()).toContain('沿用当前逐项勾选')
+      expect(confirm.text()).toContain('另有 3 个商品未勾选建议，将跳过且保持原样')
+      await confirm.findAll('.btn')[0].trigger('click')
+      expect(dialog.find('.apply-confirm').exists()).toBe(false)
+      expect(applyRequests).toHaveLength(0)
+
+      await dialog.find('.enrich-apply').trigger('click')
+      await flushPromises()
+      await dialog.find('.enrich-apply-confirm').trigger('click')
+      await flushPromises()
+
+      // 按 25 个商品分片提交；无勾选商品（p27 richContent）不提交；p29/p30 不提交
+      expect(applyRequests).toHaveLength(2)
+      expect(applyRequests[0].items.map(item => item.productId)).toEqual(ids.slice(0, 25))
+      expect(applyRequests[1].items.map(item => item.productId)).toEqual(['p26', 'p28'])
+      const p26Payload = applyRequests[1].items[0]
+      expect(p26Payload).toEqual({
+        productId: 'p26',
+        baseHash: 'base-p26',
+        selections: [{ key: 'title', value: suggestionAi.value }],
+      })
+      expect(applyRequests.flatMap(req => req.items).some(item => item.productId === 'p27')).toBe(false)
+
+      // 结果汇总：成功 26、冲突 1、未提交 3；冲突项保留在弹窗内可重新生成
+      const results = dialog.find('.apply-results')
+      expect(results.find('.apply-summary').text()).toContain('成功 26 个')
+      expect(results.find('.apply-summary').text()).toContain('冲突 1 个')
+      expect(results.find('.apply-summary').text()).toContain('未提交 3 个')
+      expect(results.find('.apply-result.failed').text()).toContain('p28')
+      expect(results.find('.conflict-note').text()).toContain('重新生成')
+      expect(dialog.find('.apply-confirm').exists()).toBe(false)
+      expect(dialog.find('.enrich-apply').exists()).toBe(false)
+      expect(dialog.find('.enrich-retry').exists()).toBe(true)
+
+      const conflictFilter = dialog.findAll('.overview-filter').find(btn => btn.text().startsWith('仅冲突'))!
+      expect(conflictFilter.text()).toBe('仅冲突（1）')
+      await conflictFilter.trigger('click')
+      expect(dialog.findAll('.enrich-items .enrich-item')).toHaveLength(1)
+      expect(dialog.find('.enrich-item[data-product-id="p28"]').text()).toContain('冲突')
+      expect(dialog.find('.enrich-item[data-product-id="p28"]').text()).toContain('商品数据已变更')
+      await filterButton('全部').trigger('click')
+      expect(dialog.find('.overview-row .status-skipped')).toBeDefined()
+      expect(dialog.find('.enrich-item[data-product-id="p29"]').text()).toContain('失败原因：AI 调用超时')
+
+      // 应用后刷新采集箱列表与评分环；无发布调用
+      expect(productGetCalls).toBe(2)
+      const scorePosts = mocks.http.post.mock.calls.filter(([url]) => url === '/api/catalog/content-scores')
+      expect(scorePosts).toHaveLength(2)
+      const postedUrls = mocks.http.post.mock.calls.map(([url]) => String(url))
+      expect(postedUrls.filter(url => url.includes('publish'))).toHaveLength(0)
+      expect(mocks.toast).toHaveBeenCalledWith('已应用 26 个商品（27 项建议），1 个未成功', 'info')
+    } finally {
+      rows.splice(originalLength)
+    }
   })
 })
