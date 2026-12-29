@@ -112,6 +112,8 @@ def _budget_tokens(content_type: str, text: str) -> int:
         return 2500
     if content_type == "attributes":
         return 3000
+    if content_type == "category_match":
+        return 1000
     return 2000
 
 
@@ -166,6 +168,12 @@ def prompts(content_type, text, platform='ozon', language='ru'):
         return (f'你是跨境电商 SEO 专家，为 {platform} 提取 10-15 个搜索关键词。请用{lang}输出，逗号分隔。', f'商品信息：\n{text}')
     if content_type == 'translate':
         return (f'你是专业电商翻译，请将文本翻译为{lang}，保留营销语气和格式，仅返回译文。', text)
+    if content_type == 'category_match':
+        return (
+            '你是跨境电商 Ozon 类目匹配专家。只根据提供的候选类目与商品信息判断最匹配的类目；'
+            '只输出 JSON 对象，不要输出其他文字。',
+            text,
+        )
     return (f'你是跨境电商文案专家，为 {platform} 撰写突出卖点、规格、场景和保障的商品描述。请用{lang}输出，仅返回描述。', f'商品信息：\n{text}')
 
 
@@ -319,21 +327,35 @@ def generate(content_type, text, params=None):
     temperature_param = params.pop('temperature', None)
     degrade_reason = str(params.pop('degrade_reason', '') or '')
     purpose = params.pop('purpose', 'text') or 'text'
-    cfg = get_ai_config(purpose)
+    system_prompt_override = params.pop('system_prompt', None)
+    user_prompt_override = params.pop('user_prompt', None)
+    prompt_version_param = params.pop('prompt_version', None)
+    max_images_param = params.pop('max_images', None)
+    config_override = params.pop('ai_config', None)
+    json_object = bool(params.pop('json_object', False))
+    cfg = config_override if isinstance(config_override, dict) else get_ai_config(purpose)
     if not cfg.get('api_key'):
         raise RuntimeError('AI API Key 未配置')
     if not cfg.get('base_url') or not cfg.get('model'):
         raise RuntimeError('AI base_url 或 model 未配置')
-    system, user = prompts(content_type, text, params.get('platform', 'ozon'), params.get('language', 'ru'))
+    if system_prompt_override is not None and user_prompt_override is not None:
+        system, user = str(system_prompt_override), str(user_prompt_override)
+    else:
+        system, user = prompts(content_type, text, params.get('platform', 'ozon'), params.get('language', 'ru'))
     optimizing = content_type == 'product_optimization'
     paired = output_protocol == 'paired_v1'
-    if content_type in ('product_optimization', 'attributes') and (image_parts is not None or image_urls):
+    images_allowed = content_type in ('product_optimization', 'attributes', 'category_match')
+    if images_allowed and (image_parts is not None or image_urls):
         if image_parts is not None:
             parts = list(image_parts)
             delivered = list(delivered_images or [])
         else:
+            try:
+                max_images = int(max_images_param) if max_images_param else MAX_DELIVERED_IMAGES
+            except (TypeError, ValueError):
+                max_images = MAX_DELIVERED_IMAGES
             delivery = deliver_images(
-                image_urls, limit=MAX_DELIVERED_IMAGES,
+                image_urls, limit=min(MAX_DELIVERED_IMAGES, max(1, max_images)),
                 allow_remote_fallback=False, use_thumbnails=paired,
             )
             parts = delivery["parts"]
@@ -386,7 +408,7 @@ def generate(content_type, text, params=None):
                 result = complete(
                     cfg, [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
                     max_tokens=max_tokens, temperature=temperature, timeout=timeout, retries=retries,
-                    on_rate_limit=_on_rate_limit,
+                    json_object=json_object, on_rate_limit=_on_rate_limit,
                 )
             except Exception as exc:
                 if "429" in str(exc) and noted["count"] == 0:
@@ -402,7 +424,7 @@ def generate(content_type, text, params=None):
         "protocol": result.protocol,
         "usage": dict(result.usage or {}),
         "max_tokens": max_tokens,
-        "prompt_version": "paired_v1" if paired else content_type,
+        "prompt_version": "paired_v1" if paired else (str(prompt_version_param) if prompt_version_param else content_type),
         "delivered_images": delivered if (image_parts is not None or image_urls) else [],
         "excluded_images": list(excluded_images),
         "actualImageCount": len(delivered) if (image_parts is not None or image_urls) else 0,

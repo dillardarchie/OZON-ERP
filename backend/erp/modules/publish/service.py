@@ -361,6 +361,11 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     # 完整可编辑草稿；写回后把内存 product 刷新为同一份 DB 字段，payload 与 DB 一致。
     if product.get('id'):
         try:
+            # 发布前校准：有效 ID 对 + categoryMatch.matched=false 直接标记 existing_valid
+            catalog_service.calibrate_existing_valid_category(session, product, persist=True)
+        except Exception as calib_err:  # noqa: BLE001 - 校准失败不阻断发布
+            print(f'[发布] 类目校准跳过（非致命）: {calib_err}')
+        try:
             images = [img for img in (product.get('images') or []) if img][:30]
             updates = {
                 'title': product.get('title', '') or '',

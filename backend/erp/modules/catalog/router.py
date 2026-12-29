@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ...core.database import get_session
 from . import (
+    category_sync_jobs,
     content_score,
     enrichment_jobs,
     enrichment_service,
@@ -97,6 +98,16 @@ class EnrichmentApplyRequest(BaseModel):
     items: list[EnrichmentApplyItem] = Field(default_factory=list)
 
 
+class CategorySyncEnsureRequest(BaseModel):
+    productIds: list[str] = Field(default_factory=list)
+    trigger: str = "collect_page"
+
+
+class CategorySyncRematchRequest(BaseModel):
+    productIds: list[str] = Field(default_factory=list)
+    scope: str = "failed"
+
+
 @router.get("/api/products", summary="商品池列表")
 def list_products(
     page: int = Query(default=1, ge=1),
@@ -132,8 +143,14 @@ def collect_product(body: dict[str, Any], session: Session = Depends(get_session
         product, existed = service.collect_product(session, body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    service.attach_category_display(session, product)
     product["_isExisting"] = existed
     product["_wasPublished"] = bool(product.get("ozonProductId") or product.get("status") == "published")
+    try:
+        session.commit()
+        category_sync_jobs.spawn_active_pending()
+    except Exception:  # noqa: BLE001 - 后台同步启动失败不影响采集响应
+        pass
     return product
 
 
@@ -181,9 +198,13 @@ def get_product(product_id: str, session: Session = Depends(get_session)) -> dic
 def update_product(product_id: str, body: dict[str, Any], session: Session = Depends(get_session)) -> dict[str, Any]:
     if not body:
         raise HTTPException(status_code=400, detail="请求体不能为空")
-    product = service.update_product(session, product_id, body)
+    try:
+        product = service.update_product(session, product_id, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not product:
         raise HTTPException(status_code=404, detail="商品不存在")
+    service.attach_category_display(session, product)
     return product
 
 
@@ -315,6 +336,57 @@ def toggle_rule(rule_id: int, body: dict[str, Any] | None = None, session: Sessi
     if not rule:
         raise HTTPException(status_code=404, detail="选品规则不存在")
     return rule
+
+
+# ===== 采集箱类目自动同步（P1-3 持久化 job + 页面/手动入口） =====
+
+
+@router.post("/api/catalog/category-sync/ensure", summary="进入采集箱/刷新时确保类目同步任务")
+def ensure_category_sync(body: CategorySyncEnsureRequest | None = None) -> dict[str, Any]:
+    payload = body or CategorySyncEnsureRequest()
+    trigger = str(payload.trigger or "collect_page").strip() or "collect_page"
+    if trigger not in ("collect_page", "import", "selection", "manual"):
+        trigger = "collect_page"
+    return category_sync_jobs.ensure_job(
+        trigger=trigger,
+        product_ids=list(payload.productIds or []) or None,
+        force=False,
+        spawn=True,
+    )
+
+
+@router.get("/api/catalog/category-sync/status", summary="采集箱类目同步进度与商品统计")
+def category_sync_status() -> dict[str, Any]:
+    return category_sync_jobs.status_overview()
+
+
+@router.get("/api/catalog/category-sync/jobs", summary="类目同步任务列表")
+def list_category_sync_jobs(limit: int = Query(default=20, ge=1, le=100), activeOnly: bool = False) -> dict[str, Any]:
+    return {
+        "list": category_sync_jobs.list_jobs(limit=limit, active_only=activeOnly),
+        "status": category_sync_jobs.status_overview(),
+    }
+
+
+@router.get("/api/catalog/category-sync/jobs/{job_id}", summary="类目同步任务详情与逐商品结果")
+def get_category_sync_job(job_id: str) -> dict[str, Any]:
+    job = category_sync_jobs.get_job(job_id, include_items=True)
+    if not job:
+        raise HTTPException(status_code=404, detail="类目同步任务不存在")
+    return {"job": job, "status": category_sync_jobs.status_overview()}
+
+
+@router.post("/api/catalog/category-sync/rematch", summary="手动重新匹配类目（单个/失败/待确认）")
+def rematch_category_sync(body: CategorySyncRematchRequest | None = None) -> dict[str, Any]:
+    payload = body or CategorySyncRematchRequest()
+    scope = str(payload.scope or "failed").strip().lower() or "failed"
+    if scope not in ("failed", "needs_review", "all", "pending"):
+        scope = "failed"
+    return category_sync_jobs.retry_scope(
+        scope=scope,
+        product_ids=list(payload.productIds or []) or None,
+        trigger="manual",
+    )
 
 
 # ===== 采集箱内容评分预估（只读） =====

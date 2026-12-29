@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import alias, delete, func, select
 from sqlalchemy.orm import Session
 
+from . import textnorm
 from .models import (
     AttrSyncProgress,
     AttributeDictionaryValue,
@@ -25,15 +26,38 @@ from .models import (
 # 与旧版一致的缓存策略
 CACHE_TTL_SECONDS = 30 * 24 * 3600
 MAX_MAPPINGS = 2000
+# P0-2：缓存格式版本。旧缓存（无版本/legacy）读取时忽略，不删除。
+CACHE_VERSION = "v2"
+_PLATFORM_LIKE = {"ozon", "1688", "taobao", "tmall", "pdd", "jd", "aliexpress", "amazon", "wb", "manual"}
 
 
 class CategoryError(ValueError):
     """业务错误，router 层转为 HTTP 4xx。"""
 
 
-def generate_key(source_category: str, title: str = "") -> str:
-    raw = f"{source_category or ''}||{title or ''}"
+def _normalized_source_key(source_category: str) -> str:
+    segments = textnorm.split_path_raw(source_category)
+    if segments:
+        return " / ".join(textnorm.normalize_segment(seg) for seg in segments)
+    return textnorm.normalize_segment(source_category)
+
+
+def generate_key(source_category: str, title: str = "", platform: str = "") -> str:
+    raw = f"{CACHE_VERSION}|{_normalized_source_key(source_category)}||{platform or ''}||{title or ''}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_key_args(title: Any, platform: Any) -> tuple[str, str]:
+    """兼容旧调用 ``get/set_mapping_cached(session, source, "ozon", ...)``。
+
+    旧代码把 source_platform 放在第三个位置（title 参数）；新代码显式传
+    ``platform=``。若 platform 为空且 title 明显是平台名，按平台处理。
+    """
+    title_text = str(title or "").strip()
+    platform_text = str(platform or "").strip()
+    if not platform_text and title_text.lower() in _PLATFORM_LIKE:
+        return "", title_text.lower()
+    return title_text, platform_text
 
 
 def row_dict(row: Any) -> dict[str, Any]:
@@ -175,27 +199,48 @@ def find_l3_child(session: Session, parent_id: int, type_id: int) -> OzonCategor
 def validate_category_pair_db(
     session: Session, desc_cat_id: int, type_id: int
 ) -> dict[str, Any]:
-    """基于本地类目库校验 (description_category_id, type_id) 并生成层级标签。
+    """基于本地类目库校验 (description_category_id, type_id) 并生成中文层级标签。
 
-    与旧版 validate_category_pair 语义一致，但数据源是已同步的本地类目库
-    （旧版优先读 Ozon API 树，Phase B 接入后可切回）。
+    返回统一结构供匹配器、自动匹配业务层、编辑保存与发布预检复用：
+    ``{"valid": bool, "reason": str, "code": str, "label": zh_path, ...}``。
+    本地类目库为空时 ``code == "category_db_empty"``，调用方可按自身场景决定
+    是否跳过校验（例如离线单测/类目树尚未同步）。
     """
     try:
         target_desc_id = int(desc_cat_id)
         target_type_id = int(type_id)
     except (TypeError, ValueError):
-        return {"valid": False, "reason": "类目 ID 格式无效"}
+        return {"valid": False, "reason": "类目 ID 格式无效", "code": "invalid_format"}
 
     if category_count(session) == 0:
-        return {"valid": False, "reason": "本地类目库为空，请先执行类目树同步"}
+        return {
+            "valid": False,
+            "reason": "本地类目库为空，请先执行类目树同步",
+            "code": "category_db_empty",
+        }
 
     l2 = find_l2_by_description_category_id(session, target_desc_id)
     if not l2:
-        return {"valid": False, "reason": "descriptionCategoryId 不在当前 Ozon 类目库中"}
+        return {
+            "valid": False,
+            "reason": "descriptionCategoryId 不在当前 Ozon 类目库中",
+            "code": "description_category_not_found",
+        }
 
     l3 = find_l3_child(session, l2.id, target_type_id)
     if not l3:
-        return {"valid": False, "reason": "typeId 不属于 descriptionCategoryId"}
+        return {
+            "valid": False,
+            "reason": "typeId 不属于 descriptionCategoryId",
+            "code": "type_not_in_category",
+        }
+
+    if int(l2.disabled or 0) or int(l3.disabled or 0):
+        return {
+            "valid": False,
+            "reason": "类目已停用",
+            "code": "category_disabled",
+        }
 
     l1 = session.get(OzonCategory, l2.parent_id) if l2.parent_id else None
     parts = [
@@ -203,13 +248,33 @@ def validate_category_pair_db(
         l2.category_name_zh or l2.category_name,
         l3.category_name_zh or l3.category_name,
     ]
+    label = " / ".join(str(part) for part in parts if part)
     return {
         "valid": True,
+        "code": "valid",
         "description_category_id": target_desc_id,
         "type_id": target_type_id,
-        "label": " / ".join(str(part) for part in parts if part),
+        "label": label,
+        "label_zh": label,
+        "type_name_zh": l3.category_name_zh or l3.category_name or "",
+        "type_name_ru": l3.category_name_ru or "",
         "source": "category_db_pair",
     }
+
+
+def validate_category_pair(session: Session, desc_cat_id: Any, type_id: Any) -> dict[str, Any]:
+    """统一的双 ID 校验入口（P0-2）。"""
+    return validate_category_pair_db(session, desc_cat_id, type_id)
+
+
+def pair_is_valid(session: Session, desc_cat_id: Any, type_id: Any) -> bool:
+    """校验 ID 对；本地类目库为空时视为无法校验（返回 True 由调用方兜底）。"""
+    if desc_cat_id in (None, "") or type_id in (None, ""):
+        return False
+    result = validate_category_pair_db(session, desc_cat_id, type_id)
+    if result.get("valid"):
+        return True
+    return result.get("code") == "category_db_empty"
 
 
 # ===== CategoryMapping（动态映射缓存） =====
@@ -231,6 +296,10 @@ def upsert_mapping(
     confidence: str,
     matched: bool,
     manual: int = 0,
+    cache_version: str = CACHE_VERSION,
+    trusted: bool = True,
+    source_platform: str = "",
+    layer: str = "",
 ) -> None:
     row = find_mapping_by_key(session, cache_key)
     if row is None:
@@ -244,15 +313,33 @@ def upsert_mapping(
     row.confidence = confidence or "medium"
     row.matched = 1 if matched else 0
     row.manual = manual
+    row.cache_version = cache_version or CACHE_VERSION
+    row.trusted = bool(trusted)
+    row.source_platform = source_platform or ""
+    row.layer = layer or ""
     row.hit_count = 0
     session.flush()
 
 
-def get_mapping_cached(session: Session, source_category: str, title: str = "") -> dict[str, Any] | None:
-    """带 TTL 与命中计数的缓存读取（语义与旧 category_mapping_cache.get_mapping 一致）。"""
-    key = generate_key(source_category, title)
+def get_mapping_cached(
+    session: Session,
+    source_category: str,
+    title: str = "",
+    platform: str = "",
+) -> dict[str, Any] | None:
+    """带 TTL、版本、可信标记与双 ID 校验的缓存读取。
+
+    - 旧缓存（``trusted == False`` 或 ``cache_version != CACHE_VERSION``）直接忽略，
+      不删除库内数据；
+    - 命中后必须通过本地类目库双 ID 校验才会返回；
+    - 每次有效命中累加 hit_count。
+    """
+    title, platform = _resolve_key_args(title, platform)
+    key = generate_key(source_category, title, platform)
     entry = find_mapping_by_key(session, key)
     if not entry:
+        return None
+    if not bool(entry.trusted) or str(entry.cache_version or "") != CACHE_VERSION:
         return None
     if entry.updated_at:
         age = datetime.now() - entry.updated_at
@@ -261,6 +348,11 @@ def get_mapping_cached(session: Session, source_category: str, title: str = "") 
             session.flush()
             return None
     if not entry.matched:
+        return None
+    validation = validate_category_pair_db(
+        session, entry.description_category_id or 0, entry.type_id or 0
+    )
+    if not validation.get("valid") and validation.get("code") != "category_db_empty":
         return None
     entry.hit_count = (entry.hit_count or 0) + 1
     session.flush()
@@ -272,6 +364,9 @@ def get_mapping_cached(session: Session, source_category: str, title: str = "") 
         "matched": True,
         "candidates": [],
         "_from_cache": True,
+        "_cache_layer": entry.layer or "",
+        "trusted": True,
+        "cache_version": entry.cache_version,
     }
 
 
@@ -290,21 +385,47 @@ def _evict_mappings_if_needed(session: Session) -> None:
 
 
 def set_mapping_cached(
-    session: Session, source_category: str, title: str, result: dict[str, Any]
+    session: Session,
+    source_category: str,
+    title: str = "",
+    result: dict[str, Any] | None = None,
+    *,
+    platform: str = "",
 ) -> None:
+    """仅写入通过校验的可信缓存（P0-2）。
+
+    调用方必须已在业务层完成接受判定；这里再做双 ID 校验与置信度兜底，
+    未匹配/中低置信/ID 非法的结果不落缓存。
+    """
     if not result or not result.get("matched"):
         return
+    confidence = str(result.get("confidence") or "low").lower()
+    if confidence not in ("high", "medium"):
+        return
+    desc_id = result.get("description_category_id")
+    type_id = result.get("type_id")
+    if desc_id in (None, "") or type_id in (None, ""):
+        return
+    validation = validate_category_pair_db(session, desc_id, type_id)
+    if not validation.get("valid") and validation.get("code") != "category_db_empty":
+        return
+    title, platform = _resolve_key_args(title, platform)
+    label = validation.get("label") if validation.get("valid") else ""
     upsert_mapping(
         session,
-        cache_key=generate_key(source_category, title),
+        cache_key=generate_key(source_category, title, platform),
         source_category=source_category or "",
-        title=title or "",
-        description_category_id=result.get("description_category_id"),
-        type_id=result.get("type_id"),
-        label=result.get("label", ""),
-        confidence=result.get("confidence", "medium"),
+        title=title,
+        description_category_id=int(desc_id),
+        type_id=int(type_id),
+        label=label or result.get("label", ""),
+        confidence=confidence,
         matched=True,
         manual=0,
+        cache_version=CACHE_VERSION,
+        trusted=True,
+        source_platform=platform,
+        layer=str(result.get("_source") or ""),
     )
     _evict_mappings_if_needed(session)
 

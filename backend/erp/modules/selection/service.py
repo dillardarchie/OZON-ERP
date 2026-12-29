@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ...core import crypto
 from ..catalog import tags as tag_rules
+from ..category import textnorm as category_textnorm
 from .adapter import IntakeError, VERIFY_STATUSES, normalize
 from .models import (SelectionAsset, SelectionConnector, SelectionInquiryConfig, SelectionInquiryRecord,
                      SelectionObservation, SelectionSafetyConfig, SelectionSource)
@@ -722,7 +723,28 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
         old_price_cny = 0
 
     title = str((enriched and enriched.get("title")) or asset.title or "")
-    category_text = str((enriched and enriched.get("categoryPath")) or asset.category or "")
+    # P0-1：可信中文 asset.category 优先；enriched.categoryPath（Ozon 买家面包屑）
+    # 仅作为匹配线索，并清洗尾部品牌/店铺段；原始面包屑保留到 extra/证据。
+    trusted_category = str(getattr(asset, "category", "") or "").strip()
+    breadcrumb = str((enriched and enriched.get("categoryPath")) or "").strip()
+    asset_brand = str(getattr(asset, "brand", "") or "").strip()
+    if breadcrumb:
+        breadcrumb_clean = category_textnorm.clean_category_path(breadcrumb, brand=asset_brand)
+        cleaned_breadcrumb = breadcrumb_clean["cleanedPath"]
+        cleaned_segments = list(breadcrumb_clean["cleanedSegments"])
+    else:
+        cleaned_breadcrumb = ""
+        cleaned_segments = []
+    if trusted_category:
+        category_path = category_textnorm.combine_matching_path(cleaned_segments, trusted_category)
+        category_value = trusted_category
+    else:
+        category_path = cleaned_breadcrumb or breadcrumb
+        category_value = (
+            category_textnorm.clean_category_path(breadcrumb, brand=asset_brand)["leaf"]
+            if breadcrumb
+            else ""
+        )
     characteristics = list((enriched and enriched.get("characteristics")) or [])
 
     # 质检数据是物流尺寸的唯一来源：优先 Ozon/质检尺寸，其次才使用已核验的
@@ -778,8 +800,12 @@ def _asset_to_catalog_payload(session, asset, source=None, enriched=None, all_so
         "entrySource": "selection_import",
         "characteristics": characteristics,
         "attributes": product_attrs,
-        "category": category_text,
-        "categoryPath": category_text,
+        "category": category_value,
+        "categoryPath": category_path,
+        "categorySourceRaw": breadcrumb or trusted_category,
+        "categoryPathRaw": breadcrumb,
+        "categoryTrusted": trusted_category,
+        "assetCategory": trusted_category,
         "currency": "CNY",
         "currencyCode": "CNY",
         "price": price_cny,
@@ -952,11 +978,26 @@ def assets_to_catalog(session, ids, *, enrich: bool = True, platform: str = "ozo
             "hasDescription": bool(product.get("description")),
         })
     session.flush()
+    # P1-3：批量转换完成后，把本批缺失/失败/待处理类目的商品幂等加入类目同步任务
+    category_sync_job_id = None
+    product_ids = [str(p.get("productId")) for p in products if p.get("productId")]
+    if product_ids:
+        try:
+            from ..catalog import category_sync_jobs
+
+            enqueued = category_sync_jobs.enqueue_products_in_session(
+                session, product_ids, trigger="selection"
+            )
+            category_sync_job_id = (enqueued.get("job") or {}).get("id")
+        except Exception as exc:  # noqa: BLE001 - 类目同步入队失败不影响导入
+            import logging
+            logging.getLogger("erp.selection").warning("[assets_to_catalog] 类目同步入队失败（非致命）: %s", exc)
     return {
         "converted": len(products),
         "skipped": skipped,
         "products": products,
         "skippedProducts": skipped_products,
+        "categorySyncJobId": category_sync_job_id,
     }
 
 
@@ -1030,6 +1071,14 @@ def submit_assets_to_catalog(ids, *, enrich: bool = True, platform: str = "ozon"
                 worker_session, selected_ids, enrich=False, platform=platform,
                 enriched_by_sku=enriched_by_sku,
             )
+        # 会话已提交后再启动类目同步后台线程，避免线程读不到未提交任务
+        try:
+            from ..catalog import category_sync_jobs
+
+            category_sync_jobs.spawn_active_pending()
+        except Exception as exc:  # noqa: BLE001
+            import logging
+            logging.getLogger("erp.selection").warning("[assets_to_catalog_job] 启动类目同步失败（非致命）: %s", exc)
         result["collectMode"] = collect_mode
         if verification_summary:
             result["verificationSummary"] = verification_summary

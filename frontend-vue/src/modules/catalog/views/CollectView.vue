@@ -23,6 +23,16 @@ import { formatCollectScore, type CollectScoreCard } from '../utils/contentScore
 interface Product {
   id: string; title: string; sku: string; status: string; group: string
   category: string; categoryPath?: string; price: number; currency: string
+  categoryMatch?: Record<string, any>
+  categoryDisplay?: string
+  categoryDisplayState?: string
+  categoryDisplayStateLabel?: string
+  categoryDisplayHint?: string
+  categoryDisplaySource?: string
+  categoryTrusted?: string
+  categorySourceRaw?: string
+  descriptionCategoryId?: number | string | null
+  typeId?: number | string | null
   store: string; sourcePrice: number | null; sourceId: string; sourceName: string; sourceLink: string
   domesticFreight?: number | null; internationalFreight?: number | null
   assignee: string; claimedAt: string | null; createdAt: string; note: string
@@ -66,6 +76,156 @@ const enrichmentProductIds = ref<string[]>([])
 const activeScoreCard = computed(() => (
   activeScoreProduct.value ? scoreCards.value[activeScoreProduct.value.id] || null : null
 ))
+
+// ===== 类目统一中文显示（后端字段优先，老数据同规则兜底；绝不显示俄文/品牌叶子） =====
+const CATEGORY_STATE_LABELS: Record<string, string> = {
+  matched: '已匹配', manual: '手动选择', needs_review: '待确认',
+  pending: '待匹配', syncing: '同步中', failed: '匹配失败',
+}
+const CATEGORY_FAILURE_CODES = new Set([
+  'rate_limited', 'network', 'timeout', 'not_configured', 'no_candidate',
+  'invalid_candidate', 'parse_error', 'ai_error', 'internal_error', 'ai_budget_exceeded',
+])
+function hasCjkText(value: unknown) {
+  return /[\u4e00-\u9fff]/.test(String(value || ''))
+}
+function categoryDisplayInfo(row: Product) {
+  const cm = (row.categoryMatch && typeof row.categoryMatch === 'object') ? row.categoryMatch : {}
+  if (row.categoryDisplay) {
+    const state = row.categoryDisplayState || (cm.manualLocked ? 'manual' : (cm.matched ? 'matched' : 'pending'))
+    return {
+      display: String(row.categoryDisplay),
+      state,
+      stateLabel: row.categoryDisplayStateLabel || CATEGORY_STATE_LABELS[state] || '待匹配',
+      hint: String(row.categoryDisplayHint || cm.reason || ''),
+    }
+  }
+  const manualLocked = Boolean(cm.manualLocked) || String(cm.matchedBy || '').toLowerCase() === 'manual'
+  const hasPair = row.descriptionCategoryId != null && row.typeId != null && row.descriptionCategoryId !== '' && row.typeId !== ''
+  const label = String(cm.label || '').trim()
+  if (hasPair && hasCjkText(label)) {
+    const state = manualLocked ? 'manual' : (cm.matched === false || cm.needsReview ? 'needs_review' : 'matched')
+    return { display: label, state, stateLabel: CATEGORY_STATE_LABELS[state], hint: String(cm.reason || '') }
+  }
+  const zhSource = [row.categoryPath, row.categoryTrusted, row.category, row.categorySourceRaw]
+    .map(value => String(value || '').trim())
+    .find(text => text && hasCjkText(text)) || ''
+  const errorCode = String(cm.errorCode || '')
+  let state = 'pending'
+  if (manualLocked) state = 'manual'
+  else if (cm.needsReview || cm.syncState === 'needs_review' || errorCode === 'low_confidence') state = 'needs_review'
+  else if (cm.syncState === 'failed' || CATEGORY_FAILURE_CODES.has(errorCode)) state = 'failed'
+  else if (cm.matched === true && !hasPair) state = 'failed'
+  else if (cm.matched === false && errorCode === 'ambiguous') state = 'needs_review'
+  const display = zhSource || (state === 'manual' ? '未分类' : '待匹配')
+  const hintParts: string[] = []
+  if (cm.reason) hintParts.push(cm.reason)
+  const raw = String(row.categorySourceRaw || cm.sourceCategory || row.categoryPath || '').trim()
+  if (raw && raw !== display) hintParts.push(`原始类目: ${raw.slice(0, 180)}`)
+  if ((state === 'failed' || state === 'needs_review') && errorCode) hintParts.push(`原因码: ${errorCode}`)
+  return { display, state, stateLabel: CATEGORY_STATE_LABELS[state] || '待匹配', hint: hintParts.join('；') }
+}
+function categoryDisplayText(row: Product) { return categoryDisplayInfo(row).display }
+function categoryDisplayState(row: Product) { return categoryDisplayInfo(row).state }
+function categoryDisplayStateLabel(row: Product) { return categoryDisplayInfo(row).stateLabel }
+function categoryDisplayTitle(row: Product) {
+  const info = categoryDisplayInfo(row)
+  return info.hint ? `${info.stateLabel}\n${info.hint}` : info.stateLabel
+}
+
+// ===== 采箱类目自动同步（进入页面 ensure + 轻量轮询 + 完成后刷新列表） =====
+const syncStatus = ref<any>(null)
+const syncBusy = ref(false)
+let syncPollTimer: ReturnType<typeof setTimeout> | null = null
+let syncWasRunning = false
+let syncEnsureInFlight = false
+const syncBarVisible = computed(() => {
+  const status = syncStatus.value
+  if (!status) return false
+  const counts = status.counts || {}
+  return Boolean(status.syncing) || Number(counts.needsSync || 0) > 0
+    || Number(counts.failed || 0) > 0 || Number(counts.needsReview || 0) > 0
+})
+const syncProcessed = computed(() => Number(syncStatus.value?.processed ?? syncStatus.value?.activeJob?.processed ?? 0))
+const syncTotal = computed(() => Number(syncStatus.value?.total ?? syncStatus.value?.activeJob?.total ?? 0))
+function stopSyncPolling() {
+  if (syncPollTimer) { clearTimeout(syncPollTimer); syncPollTimer = null }
+}
+function scheduleSyncPoll(delay = 1500) {
+  stopSyncPolling()
+  syncPollTimer = setTimeout(() => { syncPollTimer = null; void tickSyncStatus() }, delay)
+}
+async function tickSyncStatus() {
+  try {
+    const res = await http.get<any>('/api/catalog/category-sync/status')
+    syncStatus.value = res.data
+    const running = Boolean(res.data?.syncing)
+    if (syncWasRunning && !running) {
+      syncWasRunning = false
+      stopSyncPolling()
+      await load()
+      return
+    }
+    syncWasRunning = running
+    if (running) scheduleSyncPoll(1500)
+  } catch {
+    stopSyncPolling()
+  }
+}
+async function ensureCategorySync() {
+  if (syncEnsureInFlight) return
+  syncEnsureInFlight = true
+  try {
+    const res = await http.post<any>('/api/catalog/category-sync/ensure', { trigger: 'collect_page' })
+    const payload = res.data
+    if (payload?.status) syncStatus.value = payload.status
+    const running = Boolean(payload?.status?.syncing || payload?.started)
+    if (running) {
+      syncWasRunning = true
+      scheduleSyncPoll(800)
+    } else {
+      try {
+        const statusRes = await http.get<any>('/api/catalog/category-sync/status')
+        syncStatus.value = statusRes.data
+      } catch {}
+    }
+  } catch {
+    // 类目同步非阻塞，失败不影响商品列表
+  } finally {
+    syncEnsureInFlight = false
+  }
+}
+async function rematchFailed() {
+  syncBusy.value = true
+  try {
+    const res = await http.post<any>('/api/catalog/category-sync/rematch', { scope: 'failed' })
+    const payload = res.data
+    if (payload?.status) syncStatus.value = payload.status
+    if (payload?.started || payload?.status?.syncing) {
+      syncWasRunning = true
+      scheduleSyncPoll(500)
+      toast('已提交类目重新匹配任务', 'success')
+    } else {
+      toast('当前没有需要重新匹配的商品', 'info')
+    }
+  } catch (e) { toast('提交失败：' + (e as Error).message, 'error') }
+  finally { syncBusy.value = false }
+}
+async function rematchRow(id: string) {
+  syncBusy.value = true
+  try {
+    const res = await http.post<any>('/api/catalog/category-sync/rematch', { scope: 'all', productIds: [id] })
+    const payload = res.data
+    if (payload?.status) syncStatus.value = payload.status
+    if (payload?.started || payload?.status?.syncing) {
+      syncWasRunning = true
+      scheduleSyncPoll(500)
+    } else {
+      await load()
+    }
+  } catch (e) { toast('重新匹配失败：' + (e as Error).message, 'error') }
+  finally { syncBusy.value = false }
+}
 
 const allSelected = computed(() => rows.value.length > 0 && rows.value.every(r => selected.value.has(r.id)))
 const tabCounts = computed<Record<string, number>>(() => ({ ...stats.value, '': total.value }))
@@ -154,6 +314,7 @@ async function load() {
     } else {
       scoreCards.value = {}
     }
+    void ensureCategorySync()
   } catch (e) { error.value = (e as Error).message; rows.value = [] }
   finally { loading.value = false }
 }
@@ -272,6 +433,7 @@ onMounted(() => {
   window.addEventListener('geekozon:collect-updated', onCollectUpdated)
 })
 onBeforeUnmount(() => {
+  stopSyncPolling()
   window.removeEventListener('resize', syncHeight)
   window.removeEventListener('geekozon:collect-updated', onCollectUpdated)
   selected.value = new Set()
@@ -302,6 +464,13 @@ onBeforeUnmount(() => {
       <button class="btn" :disabled="loading" @click="load"><RefreshCw :size="13" />刷新</button>
     </div>
 
+    <div v-if="syncBarVisible" class="sync-bar" role="status">
+      <span v-if="syncStatus?.syncing">类目同步中 {{ syncProcessed }}/{{ syncTotal }}</span>
+      <span v-else>类目待同步 {{ syncStatus?.counts?.needsSync || 0 }}，待确认 {{ syncStatus?.counts?.needsReview || 0 }}，失败 {{ syncStatus?.counts?.failed || 0 }}</span>
+      <button class="btn sm" :disabled="syncBusy" @click="rematchFailed">重新匹配失败/待确认</button>
+      <button class="btn sm" :disabled="syncBusy" @click="ensureCategorySync">立即同步</button>
+    </div>
+
     <div class="tabs">
       <button v-for="tab in TABS" :key="tab.value" class="tab" :class="{ active: activeStatus === tab.value }" @click="applyStatus(tab.value)">
         {{ tab.label }}<span class="tab-count">({{ tabCounts[tab.value] ?? 0 }})</span>
@@ -316,7 +485,7 @@ onBeforeUnmount(() => {
           <col style="width:38px" />
           <col style="width:320px" />
           <col style="width:100px" />
-          <col style="width:110px" />
+          <col style="width:170px" />
           <col style="width:90px" />
           <col style="width:85px" />
           <col style="width:132px" />
@@ -387,7 +556,24 @@ onBeforeUnmount(() => {
                 >-</span>
               </div>
             </td>
-            <td><span class="cat" :title="row.categoryPath || row.category">{{ (row.categoryPath || row.category || '').split('/').pop() || '未分类' }}</span></td>
+            <td>
+              <div class="cat-cell" :title="categoryDisplayTitle(row)">
+                <span class="cat" :class="`cat-${categoryDisplayState(row)}`">{{ categoryDisplayText(row) }}</span>
+                <div class="cat-state-row">
+                  <span
+                    v-if="categoryDisplayState(row) !== 'matched'"
+                    class="cat-state"
+                    :class="`cat-state-${categoryDisplayState(row)}`"
+                  >{{ categoryDisplayStateLabel(row) }}</span>
+                  <button
+                    v-if="['failed', 'needs_review', 'pending'].includes(categoryDisplayState(row))"
+                    class="cat-rematch"
+                    title="重新匹配类目"
+                    @click.stop="rematchRow(row.id)"
+                  >重新匹配</button>
+                </div>
+              </div>
+            </td>
             <td class="col-right numeric">¥{{ money(row.price) }}</td>
             <td class="col-center"><span class="badge">{{ row.store || 'Ozon' }}</span></td>
             <td class="col-right numeric freight-cell">
@@ -501,7 +687,22 @@ td{overflow:hidden;text-overflow:ellipsis}
 .link-search1688:hover{color:#ea580c;text-decoration:underline}
 .dim{color:#94a3b8}
 .badge{display:inline-block;background:#f4f4f5;color:#909399;border:1px solid #ececf0;border-radius:3px;padding:2px 8px;font-size:12px}
-.cat{color:#5a6a7d}
+.sync-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;padding:7px 12px;border:1px solid #dbeafe;background:#eff6ff;border-radius:4px;font-size:13px;color:#1d4ed8;flex-shrink:0}
+.cat-cell{display:flex;flex-direction:column;gap:2px;min-width:0}
+.cat{color:#5a6a7d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cat-matched,.cat-manual{color:#166534}
+.cat-needs_review{color:#b45309}
+.cat-failed{color:#dc2626}
+.cat-pending,.cat-syncing{color:#64748b}
+.cat-state-row{display:flex;align-items:center;gap:4px;min-height:16px}
+.cat-state{display:inline-block;padding:0 5px;border-radius:8px;font-size:10px;line-height:16px;white-space:nowrap;background:#f4f4f5;color:#6b7280}
+.cat-state-matched{background:#f0f9eb;color:#15803d}
+.cat-state-manual{background:#ecf5ff;color:#2563eb}
+.cat-state-needs_review{background:#fff7ed;color:#b45309}
+.cat-state-failed{background:#fef0f0;color:#dc2626}
+.cat-state-syncing{background:#ecf5ff;color:#2563eb}
+.cat-rematch{border:0;background:none;color:#1a73e8;font-size:11px;cursor:pointer;padding:0;white-space:nowrap}
+.cat-rematch:hover{text-decoration:underline}
 .numeric{font-variant-numeric:tabular-nums}
 .freight-cell{line-height:1.35;white-space:normal}
 .price-line{display:flex;align-items:baseline;justify-content:space-between;gap:6px;white-space:nowrap}

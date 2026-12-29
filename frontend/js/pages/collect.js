@@ -109,6 +109,13 @@ function renderCollectPage(route) {
         </button>
       </div>
 
+      <!-- 类目自动同步轻量状态栏（非阻塞） -->
+      <div id="categorySyncBar" style="display:none;align-items:center;gap:10px;margin:0 0 10px;padding:8px 12px;border:1px solid #dbeafe;background:#eff6ff;border-radius:6px;font-size:13px;color:#1d4ed8;">
+        <span id="categorySyncText"></span>
+        <button type="button" class="btn btn-xs btn-ghost" style="border:1px solid #93c5fd;background:#fff;color:#1d4ed8;border-radius:4px;padding:2px 8px;cursor:pointer;" onclick="categorySyncRematchFailed()">重新匹配失败/待确认</button>
+        <button type="button" class="btn btn-xs btn-ghost" style="border:1px solid #93c5fd;background:#fff;color:#1d4ed8;border-radius:4px;padding:2px 8px;cursor:pointer;" onclick="categorySyncRefreshNow()">立即同步</button>
+      </div>
+
       <!-- Tab 筛选栏 -->
       <div class="collect-tabs" id="collectTabs">
         <button class="collect-tab active" data-status="" onclick="switchCollectTab(this)">全部<span class="tab-count" id="tabCountAll"></span></button>
@@ -271,6 +278,7 @@ function loadProducts() {
 
     renderTable();
     updateTabCounts();
+    ensureCategorySyncForCollectPage();
 
     if (window.lucide) lucide.createIcons();
   }).catch(err => {
@@ -279,6 +287,118 @@ function loadProducts() {
     renderTable();
     updateTabCounts();
   });
+}
+
+// ===== 采集箱类目自动同步（P1-3：进入页面 ensure + 轻量轮询 + 完成后刷新） =====
+let _categorySyncPollTimer = null;
+let _categorySyncWasSyncing = false;
+let _categorySyncEnsureBusy = false;
+
+function _renderCategorySyncBar(status) {
+  const bar = document.getElementById('categorySyncBar');
+  const textEl = document.getElementById('categorySyncText');
+  if (!bar || !textEl) return;
+  const counts = status?.counts || {};
+  const syncing = Boolean(status?.syncing);
+  const needsSync = Number(counts.needsSync || 0);
+  const failed = Number(counts.failed || 0);
+  const needsReview = Number(counts.needsReview || 0);
+  if (!syncing && needsSync <= 0 && failed <= 0 && needsReview <= 0) {
+    bar.style.display = 'none';
+    return;
+  }
+  bar.style.display = 'flex';
+  if (syncing) {
+    const processed = Number(status?.processed ?? status?.activeJob?.processed ?? 0);
+    const total = Number(status?.total ?? status?.activeJob?.total ?? 0);
+    textEl.textContent = `类目同步中 ${processed}/${total}`;
+  } else {
+    textEl.textContent = `类目待同步 ${needsSync}，待确认 ${needsReview}，失败 ${failed}`;
+  }
+}
+
+function _stopCategorySyncPolling() {
+  if (_categorySyncPollTimer) {
+    clearTimeout(_categorySyncPollTimer);
+    _categorySyncPollTimer = null;
+  }
+}
+
+async function _tickCategorySync() {
+  try {
+    const res = await Api.categorySyncStatus();
+    const status = res?.code === 200 ? res.data : null;
+    if (!status) { _stopCategorySyncPolling(); return; }
+    _renderCategorySyncBar(status);
+    const nowSyncing = Boolean(status.syncing);
+    if (_categorySyncWasSyncing && !nowSyncing) {
+      _categorySyncWasSyncing = false;
+      _stopCategorySyncPolling();
+      loadProducts();
+      return;
+    }
+    _categorySyncWasSyncing = nowSyncing;
+    if (nowSyncing) {
+      _stopCategorySyncPolling();
+      _categorySyncPollTimer = setTimeout(() => { _categorySyncPollTimer = null; _tickCategorySync(); }, 1500);
+    }
+  } catch (e) {
+    console.warn('[类目同步] 状态轮询失败:', e);
+    _stopCategorySyncPolling();
+  }
+}
+
+function ensureCategorySyncForCollectPage() {
+  if (typeof Api === 'undefined' || typeof Api.categorySyncEnsure !== 'function') return;
+  if (_categorySyncEnsureBusy) return;
+  _categorySyncEnsureBusy = true;
+  Api.categorySyncEnsure({ trigger: 'collect_page' }).then(res => {
+    const payload = res?.code === 200 ? res.data : null;
+    if (payload?.status) _renderCategorySyncBar(payload.status);
+    if (payload?.status?.syncing || payload?.started) {
+      _categorySyncWasSyncing = Boolean(payload.status?.syncing ?? true);
+      _stopCategorySyncPolling();
+      _categorySyncPollTimer = setTimeout(() => { _categorySyncPollTimer = null; _tickCategorySync(); }, 800);
+    } else {
+      Api.categorySyncStatus().then(s => { if (s?.code === 200 && s.data) _renderCategorySyncBar(s.data); }).catch(() => {});
+    }
+  }).catch(e => {
+    console.warn('[类目同步] 入队失败（不影响列表）:', e);
+  }).finally(() => { _categorySyncEnsureBusy = false; });
+}
+
+async function categorySyncRematchFailed() {
+  try {
+    const res = await Api.categorySyncRematch({ scope: 'failed' });
+    if (res?.code === 200) {
+      Toast.show('已提交重新匹配任务', 'success');
+      _categorySyncWasSyncing = false;
+      _stopCategorySyncPolling();
+      _categorySyncPollTimer = setTimeout(() => { _categorySyncPollTimer = null; _tickCategorySync(); }, 500);
+    } else {
+      Toast.show('提交失败: ' + (res?.msg || '未知错误'), 'error');
+    }
+  } catch (e) {
+    Toast.show('提交失败: ' + (e.message || '未知错误'), 'error');
+  }
+}
+
+async function categorySyncRefreshNow() {
+  try {
+    const res = await Api.categorySyncEnsure({ trigger: 'collect_page' });
+    if (res?.code === 200) {
+      if (res.data?.status) _renderCategorySyncBar(res.data.status);
+      if (res.data?.started || res.data?.status?.syncing) {
+        _categorySyncWasSyncing = true;
+        _stopCategorySyncPolling();
+        _categorySyncPollTimer = setTimeout(() => { _categorySyncPollTimer = null; _tickCategorySync(); }, 500);
+      } else {
+        Toast.show('当前没有需要同步的商品', 'info');
+      }
+    }
+  } catch (e) {
+    Toast.show('刷新失败: ' + (e.message || '未知错误'), 'error');
+  }
 }
 
 function renderTable() {
@@ -374,45 +494,89 @@ function renderPublishStatusBadge(p) {
   return `<a href="#/publish" class="pub-badge ${info.cls}" style="display:inline-block;padding:1px 6px;border-radius:8px;font-size:11px;margin-right:4px;cursor:pointer;text-decoration:none;" onclick="event.stopPropagation()">${info.text}</a>`;
 }
 
-/** 渲染类目列（含匹配状态标识） */
+/** 类目中文显示：后端字段优先，老数据按同一规则兜底（不展示俄文/品牌叶子） */
+function hasCjkText(value) {
+  return /[\u4e00-\u9fff]/.test(String(value || ''));
+}
+
+function pickChineseSourceCategory(product) {
+  const values = [
+    product?.categoryPath,
+    product?.categoryTrusted,
+    product?.assetCategory,
+    product?.category,
+    product?.categorySourceRaw,
+  ];
+  for (const value of values) {
+    const text = String(value || '').trim();
+    if (text && hasCjkText(text)) return text;
+  }
+  return '';
+}
+
+function getCategoryDisplayInfo(product) {
+  const p = product || {};
+  const cm = (p.categoryMatch && typeof p.categoryMatch === 'object') ? p.categoryMatch : {};
+  const stateLabels = { matched: '已匹配', manual: '手动选择', needs_review: '待确认', pending: '待匹配', syncing: '同步中', failed: '匹配失败' };
+  if (p.categoryDisplay) {
+    const state = p.categoryDisplayState || (cm.manualLocked ? 'manual' : (cm.matched ? 'matched' : 'pending'));
+    return {
+      display: String(p.categoryDisplay),
+      state,
+      stateLabel: p.categoryDisplayStateLabel || stateLabels[state] || '待匹配',
+      hint: String(p.categoryDisplayHint || cm.reason || ''),
+      source: String(p.categoryDisplaySource || ''),
+    };
+  }
+  const manualLocked = Boolean(cm.manualLocked) || String(cm.matchedBy || '').toLowerCase() === 'manual';
+  const hasPair = p.descriptionCategoryId != null && p.typeId != null && p.descriptionCategoryId !== '' && p.typeId !== '';
+  const label = String(cm.label || '').trim();
+  if (hasPair && label && hasCjkText(label)) {
+    const state = manualLocked ? 'manual' : (cm.matched === false || cm.needsReview ? 'needs_review' : 'matched');
+    return { display: label, state, stateLabel: stateLabels[state], hint: String(cm.reason || ''), source: 'category_label' };
+  }
+  const zhSource = pickChineseSourceCategory(p);
+  let state = 'pending';
+  const errorCode = String(cm.errorCode || '');
+  const failureCodes = ['rate_limited', 'network', 'timeout', 'not_configured', 'no_candidate', 'invalid_candidate', 'parse_error', 'ai_error', 'internal_error', 'ai_budget_exceeded'];
+  if (manualLocked) state = 'manual';
+  else if (p.categorySyncRunning) state = 'syncing';
+  else if (cm.needsReview || cm.syncState === 'needs_review' || errorCode === 'low_confidence') state = 'needs_review';
+  else if (cm.syncState === 'failed' || failureCodes.includes(errorCode)) state = 'failed';
+  else if (cm.matched === true && !hasPair) state = 'failed';
+  else if (cm.matched === false && errorCode === 'ambiguous') state = 'needs_review';
+  const display = zhSource || (state === 'manual' ? '未分类' : '待匹配');
+  const hintParts = [];
+  if (cm.reason) hintParts.push(cm.reason);
+  const raw = String(p.categorySourceRaw || p.categoryPathRaw || cm.sourceCategory || p.categoryPath || '').trim();
+  if (raw && raw !== display) hintParts.push(`原始类目: ${raw.slice(0, 180)}`);
+  if (state === 'failed' || state === 'needs_review') { if (errorCode) hintParts.push(`原因码: ${errorCode}`); }
+  return { display, state, stateLabel: stateLabels[state] || '待匹配', hint: hintParts.join('；'), source: zhSource ? 'source_zh' : 'fallback' };
+}
+
+/** 渲染类目列（统一中文显示 + 匹配状态；不展示俄文/品牌叶子） */
 function renderCategoryCell(p) {
-  const cm = p.categoryMatch;
-  const sourceCat = p.category || '';
-
-  // 有匹配结果
-  if (cm && cm.matched) {
-    const confidenceClass = cm.confidence === 'high' ? 'cat-match-high' : 'cat-match-medium';
-    const confidenceText = cm.confidence === 'high' ? '高' : '中';
-    return `<div class="category-cell">
-      <div class="category-matched ${confidenceClass}" title="匹配置信度: ${confidenceText}&#10;原始分类: ${sourceCat}&#10;Ozon类目: ${cm.label}">
-        <span class="cat-match-icon"></span>
-        <span class="cat-ozon-name">${cm.label}</span>
-      </div>
-      ${sourceCat && sourceCat !== cm.label ? `<div class="cat-source-name" title="原始分类">${sourceCat}</div>` : ''}
-    </div>`;
-  }
-
-  // 有匹配结果但未匹配成功（有候选）
-  if (cm && !cm.matched && cm.candidates && cm.candidates.length > 0) {
-    return `<div class="category-cell">
-      <div class="category-unmatched" title="未自动匹配&#10;原始分类: ${sourceCat}&#10;点击编辑手动选择类目">
-        <span class="cat-unmatch-icon"></span>
-        <span class="cat-source-text">${sourceCat || '未分类'}</span>
-      </div>
-    </div>`;
-  }
-
-  // 无匹配结果
-  if (sourceCat) {
-    return `<div class="category-cell">
-      <div class="category-pending" title="尚未匹配Ozon类目&#10;原始分类: ${sourceCat}">
-        <span class="cat-pending-icon"></span>
-        <span class="cat-source-text">${sourceCat}</span>
-      </div>
-    </div>`;
-  }
-
-  return `<span class="category-text">-</span>`;
+  const info = getCategoryDisplayInfo(p);
+  const stateClass = {
+    matched: 'cat-match-high',
+    manual: 'cat-match-high',
+    needs_review: 'cat-match-medium',
+    syncing: 'cat-match-syncing',
+    failed: 'cat-match-failed',
+    pending: 'cat-match-pending',
+  }[info.state] || 'cat-match-pending';
+  const badgeColors = { manual: '#2563eb', needs_review: '#b45309', syncing: '#2563eb', failed: '#dc2626', pending: '#6b7280', matched: '#15803d' };
+  const showBadge = info.state !== 'matched';
+  const badge = showBadge
+    ? `<span class="cat-state-badge" style="display:inline-block;margin-left:4px;padding:0 5px;border-radius:8px;font-size:10px;line-height:16px;background:#f4f4f5;color:${badgeColors[info.state] || '#6b7280'};">${escapeHtml(info.stateLabel)}</span>`
+    : '';
+  const title = `${info.stateLabel}${info.hint ? '\n' + info.hint : ''}`;
+  const cls = info.state === 'matched' || info.state === 'manual' ? 'category-matched' : 'category-unmatched';
+  return `<div class="category-cell">
+    <div class="${cls} ${stateClass}" title="${escapeAttr(title)}">
+      <span class="cat-ozon-name">${escapeHtml(info.display)}</span>${badge}
+    </div>
+  </div>`;
 }
 
 /** 全选/取消全选 */
@@ -708,18 +872,22 @@ async function editProduct(id, opts = {}) {
     }];
   }
   // 恢复已保存的类目ID（优先使用手动指定的，其次使用自动匹配的）
+  const catDisplayInfo = getCategoryDisplayInfo(product);
+  const savedChineseLabel = hasCjkText(product.categoryMatch?.label) ? product.categoryMatch.label : '';
+  const catDisplayLabel = catDisplayInfo.source === 'category_label' ? catDisplayInfo.display : '';
   if (product.descriptionCategoryId && product.typeId) {
     window._selectedCategory = {
       description_category_id: product.descriptionCategoryId,
       type_id: product.typeId,
-      label: product.categoryMatch?.label || product.category || '',
+      label: catDisplayLabel || savedChineseLabel || catDisplayInfo.display,
+      manualLocked: Boolean(product.categoryMatch?.manualLocked),
     };
-  } else if (product.categoryMatch && product.categoryMatch.matched) {
+  } else if (product.categoryMatch && product.categoryMatch.matched && product.categoryMatch.description_category_id && product.categoryMatch.type_id) {
     // 自动匹配成功但尚未保存到 descriptionCategoryId
     window._selectedCategory = {
       description_category_id: product.categoryMatch.description_category_id,
       type_id: product.categoryMatch.type_id,
-      label: product.categoryMatch.label || '',
+      label: catDisplayLabel || savedChineseLabel || catDisplayInfo.display,
     };
   } else {
     window._selectedCategory = null;
@@ -788,13 +956,14 @@ async function editProduct(id, opts = {}) {
                 <label class="maoz-form-label"><span class="maoz-required">*</span>产品类目：</label>
                 <div class="maoz-form-control">
                   <div class="maoz-category-box">
-                    <span class="maoz-category-breadcrumb" id="editCategoryBreadcrumb">${escapeHtml((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || '-'))}</span>
-                    ${(product.categoryMatch && product.categoryMatch.matched) ? `<span class="maoz-cat-badge-ai">自动匹配</span>` : ''}
-                    ${(product.categoryMatch && !product.categoryMatch.matched && product.category) ? `<span class="cat-match-badge cat-match-badge-low" title="未自动匹配到Ozon类目">待匹配</span>` : ''}
+                    <span class="maoz-category-breadcrumb" id="editCategoryBreadcrumb">${escapeHtml(catDisplayInfo.display)}</span>
+                    <span class="maoz-cat-badge-ai" id="editCategoryStateBadge" title="${escapeAttr(catDisplayInfo.hint)}">${escapeHtml(catDisplayInfo.stateLabel)}</span>
                     <button type="button" class="maoz-btn-link" onclick="openCategorySelector()">修改类目</button>
+                    <button type="button" class="maoz-btn-link" onclick="aiMatchCategoryForProduct()">重新匹配</button>
                   </div>
-                  ${(product.categoryMatch && product.categoryMatch.matched && product.category && product.category !== product.categoryMatch.label) ? `<div class="cat-source-hint">原始分类: ${escapeHtml(product.category)}</div>` : ''}
-                  <input type="hidden" id="editCategoryValue" value="${escapeAttr((product.categoryMatch && product.categoryMatch.matched) ? (product.categoryMatch.label || '') : (product.category || ''))}">
+                  ${(hasCjkText(product.category) && product.category !== catDisplayInfo.display) ? `<div class="cat-source-hint">原始分类: ${escapeHtml(product.category)}</div>` : ''}
+                  <input type="hidden" id="editCategoryValue" value="${escapeAttr(catDisplayLabel || savedChineseLabel || catDisplayInfo.display)}">
+                  <div id="aiMatchResult" style="margin-top:8px;"></div>
                   <div class="maoz-cat-hint" id="editProductType" style="margin-top:6px;">
                     商品类型：${escapeHtml(product.typeName || (product.typeId ? `Type ID ${product.typeId}` : '-'))}
                   </div>
@@ -6100,7 +6269,10 @@ function confirmCategorySelection() {
     description_category_id: descCatId,
     type_id: typeId,
     label: breadcrumbText,
+    manualLocked: true,
   };
+  markManualCategorySelection(descCatId, typeId, breadcrumbText, { reason: '人工选择类目' });
+  updateEditCategoryUI(breadcrumbText, 'manual');
 
   closeCategorySelector();
 
@@ -6231,7 +6403,73 @@ function migrateAliSkuAttrsToOzon() {
   });
 }
 
-/** AI智能匹配类目 */
+/** 匹配错误/状态文案（区分限流冷却、网络、未配置、无候选、低置信度等） */
+const CATEGORY_MATCH_ERROR_TEXT = {
+  rate_limited: 'AI 请求过于频繁（限流冷却中），请稍后重试',
+  network: '网络异常，请稍后重试',
+  not_configured: 'AI 通道未配置，请使用手动选择类目',
+  no_candidate: '没有找到候选类目，请补充商品信息或手动选择',
+  low_confidence: '匹配置信度不足，请从候选类目中手动确认',
+  timeout: 'AI 请求超时，请稍后重试',
+  invalid_candidate: '返回的类目未通过本地校验，请重新匹配或手动选择',
+  parse_error: 'AI 返回格式无法解析，请稍后重试',
+  ai_error: 'AI 服务异常，请稍后重试',
+  internal_error: '类目匹配服务异常，请稍后重试',
+  ai_budget_exceeded: '本次自动匹配已达 AI 调用上限，请稍后重试',
+  ambiguous: '存在多个相近类目，请手动确认',
+};
+const CATEGORY_MATCH_RETRYABLE = ['rate_limited', 'network', 'timeout', 'not_configured', 'ai_error', 'internal_error', 'parse_error', 'ai_budget_exceeded'];
+
+function formatCategoryMatchError(err) {
+  const msg = String((err && err.message) || err || '');
+  const lower = msg.toLowerCase();
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('too many') || msg.includes('限流')) return CATEGORY_MATCH_ERROR_TEXT.rate_limited;
+  if (lower.includes('timeout') || msg.includes('超时')) return CATEGORY_MATCH_ERROR_TEXT.timeout;
+  if (lower.includes('network') || lower.includes('failed to fetch') || lower.includes('econn') || msg.includes('网络')) return CATEGORY_MATCH_ERROR_TEXT.network;
+  if (lower.includes('not configured') || lower.includes('api key') || msg.includes('未配置')) return CATEGORY_MATCH_ERROR_TEXT.not_configured;
+  return msg || '匹配失败，请稍后重试';
+}
+
+function updateEditCategoryUI(label, state) {
+  const breadcrumb = document.getElementById('editCategoryBreadcrumb');
+  const hiddenInput = document.getElementById('editCategoryValue');
+  const badge = document.getElementById('editCategoryStateBadge');
+  if (breadcrumb) breadcrumb.textContent = label;
+  if (hiddenInput) hiddenInput.value = label;
+  if (badge) {
+    const labels = { matched: '自动匹配', manual: '手动选择', needs_review: '待确认', syncing: '同步中', failed: '匹配失败', pending: '待匹配' };
+    badge.textContent = labels[state] || state || '';
+  }
+}
+
+function markManualCategorySelection(descId, typeId, label, extra) {
+  const product = window._editingProduct;
+  if (!product) return;
+  const prev = (product.categoryMatch && typeof product.categoryMatch === 'object') ? product.categoryMatch : {};
+  const sourceEvidence = prev.sourceCategory || product.categorySourceRaw || product.categoryPathRaw || product.categoryPath || product.category || '';
+  product.categoryMatch = {
+    ...prev,
+    matched: true,
+    confidence: 'high',
+    label,
+    description_category_id: Number(descId),
+    type_id: Number(typeId),
+    sourceCategory: sourceEvidence,
+    manualLocked: true,
+    matchedBy: 'manual',
+    layer: 'manual',
+    needsReview: false,
+    syncState: 'manual',
+    errorCode: '',
+    retryable: false,
+    matchedAt: new Date().toISOString(),
+    ...(extra || {}),
+  };
+  product.descriptionCategoryId = Number(descId);
+  product.typeId = Number(typeId);
+}
+
+/** 类目智能匹配（/api/categories/match：本地全路径匹配优先 + AI 兜底） */
 async function aiMatchCategoryForProduct() {
   const product = window._editingProduct;
   if (!product) return;
@@ -6242,14 +6480,22 @@ async function aiMatchCategoryForProduct() {
   const resultDiv = document.getElementById('aiMatchResult');
   if (resultDiv) {
     resultDiv.style.display = 'block';
-    resultDiv.innerHTML = '<div style="padding:12px;color:var(--text-secondary);font-size:13px;">AI 正在分析商品信息并匹配类目...</div>';
+    resultDiv.innerHTML = '<div style="padding:12px;color:var(--text-secondary);font-size:13px;">正在分析商品信息并匹配类目...</div>';
   }
 
   try {
-    const res = await Api.aiMatchCategory(
-      product.category || '',
+    const categoryInput = product.categoryPath || product.category || '';
+    const res = await Api.matchCategory(
+      categoryInput,
+      product.platform || 'ozon',
       product.title || '',
-      product.description || '',
+      {
+        categoryPath: categoryInput,
+        title: product.title || '',
+        description: product.description || '',
+        productId: product.id || '',
+        images: Array.isArray(product.images) ? product.images : [],
+      },
     );
 
     // 竞态保护：异步操作完成前用户可能已切换商品
@@ -6261,22 +6507,43 @@ async function aiMatchCategoryForProduct() {
     if (res.code === 200 && res.data) {
       const data = res.data;
       if (data.matched) {
-        // AI 匹配成功
+        const prevMatch = (product.categoryMatch && typeof product.categoryMatch === 'object') ? product.categoryMatch : {};
         window._selectedCategory = {
           description_category_id: data.description_category_id,
           type_id: data.type_id,
           label: data.label,
         };
-
-        // 更新面包屑
-        const breadcrumb = document.getElementById('editCategoryBreadcrumb');
-        const hiddenInput = document.getElementById('editCategoryValue');
-        if (breadcrumb) breadcrumb.textContent = data.label;
-        if (hiddenInput) hiddenInput.value = data.label;
+        const sourceEvidence = prevMatch.sourceCategory || product.categorySourceRaw || product.categoryPathRaw || product.categoryPath || product.category || '';
+        product.categoryMatch = {
+          ...prevMatch,
+          matched: true,
+          confidence: data.confidence || 'high',
+          label: data.label,
+          description_category_id: data.description_category_id,
+          type_id: data.type_id,
+          sourceCategory: sourceEvidence,
+          sourceCategoryCleaned: data.sourceCategoryCleaned || prevMatch.sourceCategoryCleaned || '',
+          _source: data._source || '',
+          layer: data.layer || data._source || '',
+          matchedBy: data.matchedBy || data.layer || data._source || '',
+          model: data.model || '',
+          promptVersion: data.prompt_version || '',
+          matchedAt: new Date().toISOString(),
+          verified: true,
+          needsReview: false,
+          syncState: 'matched',
+          errorCode: '',
+          retryable: false,
+          manualLocked: false,
+        };
+        product.descriptionCategoryId = data.description_category_id;
+        product.typeId = data.type_id;
+        updateEditCategoryUI(data.label, 'matched');
 
         if (resultDiv) {
+          const confidenceText = { high: '高置信度', medium: '中置信度', low: '低置信度' }[data.confidence] || '已校验';
           resultDiv.innerHTML = `<div style="padding:12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;font-size:13px;color:#15803d;">
-            <strong>AI匹配成功</strong> (${data.confidence === 'high' ? '高置信度' : '中置信度'})<br>
+            <strong>匹配成功</strong> (${escapeHtml(confidenceText)})<br>
             <span style="color:#4b5563;">${escapeHtml(data.label)}</span><br>
             ${data.reason ? `<span style="color:#6b7280;font-size:12px;">理由: ${escapeHtml(data.reason)}</span>` : ''}
           </div>`;
@@ -6298,37 +6565,51 @@ async function aiMatchCategoryForProduct() {
           { preserveSkuAttrs: true }
         ).then((loadResult) => {
           if (!loadResult?.loaded) return;
-          // renderCategoryAttributes 内部已调用 renderSkuAttrs + generateSkuTable + renderColorSamples
           fillAttributeValues(product.attributes);
         });
 
-        Toast.show('AI匹配成功: ' + data.label, 'success');
+        Toast.show('匹配成功: ' + data.label, 'success');
       } else {
-        // AI 未匹配成功
+        // 未达到自动写入条件：保留原类目/空类目，候选交给用户手动确认
+        const errorCode = data.error_code || data.errorCode || 'low_confidence';
+        const retryable = CATEGORY_MATCH_RETRYABLE.includes(errorCode) && data.retryable !== false;
+        const errorText = CATEGORY_MATCH_ERROR_TEXT[errorCode] || data.reason || '未找到可靠类目，请手动确认';
+        const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+        window._aiCandidates = candidates;
         if (resultDiv) {
-          resultDiv.innerHTML = `<div style="padding:12px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;font-size:13px;color:#dc2626;">
-            <strong>AI未能匹配</strong><br>
-            ${data.reason ? `<span style="color:#6b7280;font-size:12px;">${escapeHtml(data.reason)}</span>` : ''}
-            ${data.candidates && data.candidates.length > 0 ? '<br><span style="color:#6b7280;font-size:12px;">候选类目:</span>' : ''}
-            ${(data.candidates || []).map((c, i) => `<div style="margin-top:4px;"><a href="javascript:void(0)" onclick="selectAICandidate(${i})" style="color:#2563eb;font-size:12px;">${escapeHtml(c.label)}</a></div>`).join('')}
+          resultDiv.innerHTML = `<div style="padding:12px;background:${retryable ? '#fffbeb' : '#fff7ed'};border:1px solid #fde68a;border-radius:8px;font-size:13px;color:#b45309;">
+            <strong>${retryable ? '暂时无法匹配' : '需要手动确认'}</strong><br>
+            <span style="color:#6b7280;font-size:12px;">${escapeHtml(errorText)}</span>
+            ${data.reason && data.reason !== errorText ? `<br><span style="color:#6b7280;font-size:12px;">理由: ${escapeHtml(data.reason)}</span>` : ''}
+            ${candidates.length > 0 ? '<br><span style="color:#6b7280;font-size:12px;">候选类目（点击确认，保存后生效）:</span>' : ''}
+            ${candidates.map((c, i) => `<div style="margin-top:4px;"><a href="javascript:void(0)" onclick="selectAICandidate(${i})" style="color:#2563eb;font-size:12px;">${escapeHtml(c.label || '')}${c.confidence ? ` (${escapeHtml(c.confidence)})` : ''}</a></div>`).join('')}
+            ${retryable ? '<div style="margin-top:8px;"><button type="button" class="maoz-btn-link" onclick="aiMatchCategoryForProduct()">重试匹配</button></div>' : ''}
           </div>`;
-          // 保存候选到全局变量
-          window._aiCandidates = data.candidates || [];
         }
-        Toast.show('AI未能确定匹配，请手动选择', 'info');
+        Toast.show(retryable ? ('类目匹配暂不可用: ' + errorText) : '需要手动确认类目', retryable ? 'error' : 'info');
       }
     } else {
-      throw new Error(res.msg || 'API请求失败');
+      const errorCode = (res.data && (res.data.error_code || res.data.errorCode)) || '';
+      const errorText = CATEGORY_MATCH_ERROR_TEXT[errorCode] || res.msg || 'API请求失败';
+      if (resultDiv) {
+        resultDiv.innerHTML = `<div style="padding:12px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;font-size:13px;color:#dc2626;">
+          <strong>匹配失败</strong><br>
+          <span style="color:#6b7280;font-size:12px;">${escapeHtml(errorText)}</span><br>
+          <div style="margin-top:8px;"><button type="button" class="maoz-btn-link" onclick="aiMatchCategoryForProduct()">重试匹配</button></div>
+        </div>`;
+      }
+      Toast.show('匹配失败: ' + errorText, 'error');
     }
   } catch (e) {
+    const errorText = formatCategoryMatchError(e);
     if (resultDiv) {
       resultDiv.innerHTML = `<div style="padding:12px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;font-size:13px;color:#dc2626;">
         <strong>匹配失败</strong><br>
-        <span style="color:#6b7280;font-size:12px;">${escapeHtml(e.message || String(e))}</span><br>
-        <span style="color:#6b7280;font-size:12px;">请检查 AI API Key 是否已配置，或使用手动选择类目</span>
+        <span style="color:#6b7280;font-size:12px;">${escapeHtml(errorText)}</span><br>
+        <div style="margin-top:8px;"><button type="button" class="maoz-btn-link" onclick="aiMatchCategoryForProduct()">重试匹配</button></div>
       </div>`;
     }
-    Toast.show('AI匹配失败: ' + e.message, 'error');
+    Toast.show('匹配失败: ' + errorText, 'error');
   }
 }
 
@@ -6366,12 +6647,12 @@ function selectAICandidate(index) {
     description_category_id: candidate.description_category_id,
     type_id: candidate.type_id,
     label: candidate.label,
+    manualLocked: true,
   };
-
-  const breadcrumb = document.getElementById('editCategoryBreadcrumb');
-  const hiddenInput = document.getElementById('editCategoryValue');
-  if (breadcrumb) breadcrumb.textContent = candidate.label;
-  if (hiddenInput) hiddenInput.value = candidate.label;
+  markManualCategorySelection(candidate.description_category_id, candidate.type_id, candidate.label, { reason: '人工确认候选类目' });
+  updateEditCategoryUI(candidate.label, 'manual');
+  const aiResultDiv = document.getElementById('aiMatchResult');
+  if (aiResultDiv) aiResultDiv.innerHTML = '';
 
   revealAllEditPanels();
   renderSkuAttrs();
@@ -6476,7 +6757,10 @@ function selectCategory(el) {
     description_category_id: descCatId,
     type_id: typeId,
     label: label,
+    manualLocked: true,
   };
+  markManualCategorySelection(descCatId, typeId, label, { reason: '人工选择类目' });
+  updateEditCategoryUI(label, 'manual');
 
   closeCategorySelector();
 
