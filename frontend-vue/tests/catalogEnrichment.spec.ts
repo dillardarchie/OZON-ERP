@@ -228,7 +228,7 @@ describe('采集箱 AI 丰富信息流程', () => {
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1'],
-      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true },
+      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true, richTemplateId: 'builtin_main_first' },
     })
     expect(mocks.http.get).toHaveBeenCalledWith('/api/catalog/enrichment/jobs/enr_1')
 
@@ -428,7 +428,7 @@ describe('采集箱 AI 丰富信息流程', () => {
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1', 'p2'],
-      options: { allowRewriteTitle: true, allowRewriteDescription: true, allowRichContent: true },
+      options: { allowRewriteTitle: true, allowRewriteDescription: true, allowRichContent: true, richTemplateId: 'builtin_main_first' },
     })
 
     // 存在失败项时展示失败原因与重试入口
@@ -520,7 +520,7 @@ describe('采集箱 AI 丰富信息流程', () => {
       ...pendingJob('enr_rich', ['p1']),
       status: 'completed',
       summary: { total: 1, pending: 0, running: 0, success: 1, failed: 0, skipped: 0 },
-      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true },
+      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true, richTemplateId: 'builtin_main_first' },
       items: [
         {
           productId: 'p1',
@@ -582,7 +582,7 @@ describe('采集箱 AI 丰富信息流程', () => {
 
     expect(jobCreatePayload).toEqual({
       productIds: ['p1'],
-      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true },
+      options: { allowRewriteTitle: false, allowRewriteDescription: false, allowRichContent: true, richTemplateId: 'builtin_main_first' },
     })
 
     const card = dialog.find('.suggestion-item[data-key="richContent"]')

@@ -9,16 +9,23 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
+import RichTemplateManager from './RichTemplateManager.vue'
 import {
+  DEFAULT_RICH_TEMPLATE_ID,
+  FALLBACK_RICH_TEMPLATES,
   displaySuggestionValue,
   enrichmentSourceLabel,
   formatCollectScore,
   richLayoutLabel,
+  richTemplateIsTextOnly,
+  richTemplateSummary,
   scoreOptimizeActionLabel,
   type EnrichmentApplyResult,
   type EnrichmentJob,
   type EnrichmentJobItem,
   type EnrichmentSuggestion,
+  type RichTemplate,
+  type RichTemplateListResponse,
   type ScoreOptimizePlan,
 } from '../utils/contentScore'
 
@@ -47,6 +54,19 @@ let planSeq = 0
 const allowRewriteTitle = ref(false)
 const allowRewriteDescription = ref(false)
 const allowRichContent = ref(true)
+// 副内容模板：手动「AI 丰富信息」与「一键优化评分缺口」共用同一选择；
+// 跨弹窗重开保留选择（模板仍存在时），模板被删除/恢复默认后自动回退默认模板。
+const richTemplates = ref<RichTemplate[]>(FALLBACK_RICH_TEMPLATES.map(row => ({ ...row })))
+const selectedRichTemplateId = ref(DEFAULT_RICH_TEMPLATE_ID)
+const richTemplatesError = ref('')
+const richTemplatesLoading = ref(false)
+const templateManagerOpen = ref(false)
+let templateLoadSeq = 0
+const selectedRichTemplate = computed(() => (
+  richTemplates.value.find(row => row.id === selectedRichTemplateId.value) || null
+))
+const selectedRichTemplateIsTextOnly = computed(() => richTemplateIsTextOnly(selectedRichTemplate.value))
+const selectedRichTemplateSummary = computed(() => richTemplateSummary(selectedRichTemplate.value))
 const job = ref<EnrichmentJob | null>(null)
 const jobId = ref('')
 const starting = ref(false)
@@ -85,6 +105,7 @@ function resetForOpen() {
   allowRewriteTitle.value = false
   allowRewriteDescription.value = false
   allowRichContent.value = true
+  templateManagerOpen.value = false
   job.value = null
   jobId.value = ''
   starting.value = false
@@ -95,7 +116,71 @@ function resetForOpen() {
   planLoading.value = false
   applyResults.value = null
   selection.value = {}
-  if (isScoreMode.value) void loadScorePlan()
+  const loadSeq = ++templateLoadSeq
+  void (async () => {
+    await loadRichTemplates(loadSeq)
+    if (loadSeq !== templateLoadSeq || !props.visible) return
+    if (isScoreMode.value) void loadScorePlan()
+  })()
+}
+
+function ensureSelectedTemplateValid() {
+  if (!richTemplates.value.length) {
+    richTemplates.value = FALLBACK_RICH_TEMPLATES.map(row => ({ ...row }))
+  }
+  if (!richTemplates.value.some(row => row.id === selectedRichTemplateId.value)) {
+    const fallback = richTemplates.value.find(row => row.isDefault || row.id === DEFAULT_RICH_TEMPLATE_ID)
+    selectedRichTemplateId.value = fallback?.id || richTemplates.value[0]?.id || DEFAULT_RICH_TEMPLATE_ID
+  }
+}
+
+async function loadRichTemplates(seq?: number) {
+  richTemplatesLoading.value = true
+  try {
+    const response = await http.get<RichTemplateListResponse>('/api/catalog/rich-templates')
+    if (seq !== undefined && seq !== templateLoadSeq) return
+    const data = response.data
+    if (!data || !Array.isArray(data.list) || !data.list.length) {
+      throw new Error('模板列表响应格式无效')
+    }
+    richTemplates.value = data.list
+    richTemplatesError.value = ''
+  } catch (e) {
+    if (seq !== undefined && seq !== templateLoadSeq) return
+    richTemplatesError.value = (e as Error).message
+    // 保留当前加载过的列表；首次加载失败时已由兜底内置模板保证默认项可选
+  } finally {
+    if (seq === undefined || seq === templateLoadSeq) {
+      ensureSelectedTemplateValid()
+      richTemplatesLoading.value = false
+    }
+  }
+}
+
+function onTemplatesUpdated(list: RichTemplate[]) {
+  if (!Array.isArray(list) || !list.length) return
+  const previous = selectedRichTemplateId.value
+  richTemplates.value = list
+  richTemplatesError.value = ''
+  ensureSelectedTemplateValid()
+  if (selectedRichTemplateId.value !== previous && isScoreMode.value && phase.value === 'preflight' && !job.value) {
+    void loadScorePlan()
+  }
+}
+
+function onTemplateChange() {
+  ensureSelectedTemplateValid()
+  if (isScoreMode.value && phase.value === 'preflight' && !job.value && plan.value && !planLoading.value) {
+    void loadScorePlan()
+  }
+}
+
+function openTemplateManager() {
+  templateManagerOpen.value = true
+}
+
+function selectedRichTemplateOption(): string {
+  return selectedRichTemplateId.value || DEFAULT_RICH_TEMPLATE_ID
 }
 
 async function loadScorePlan() {
@@ -112,6 +197,7 @@ async function loadScorePlan() {
     const response = await http.post<ScoreOptimizePlan>('/api/catalog/score-optimize', {
       productIds: ids,
       dryRun: true,
+      options: { richTemplateId: selectedRichTemplateOption() },
     })
     if (seq !== planSeq) return
     const data = response.data
@@ -119,6 +205,10 @@ async function loadScorePlan() {
       throw new Error('评分缺口优化预估响应格式无效')
     }
     plan.value = data
+    if (Array.isArray(data.richTemplates) && data.richTemplates.length) {
+      richTemplates.value = data.richTemplates
+      ensureSelectedTemplateValid()
+    }
     if (!data.runnable && data.reason) notice.value = data.reason
   } catch (e) {
     if (seq !== planSeq) return
@@ -134,6 +224,7 @@ watch(
     if (visible) resetForOpen()
     else stopPolling()
   },
+  { immediate: true },
 )
 onBeforeUnmount(() => stopPolling())
 
@@ -218,6 +309,7 @@ async function startScoreOptimize(ids: string[]) {
     const response = await http.post<ScoreOptimizePlan>('/api/catalog/score-optimize', {
       productIds: ids,
       dryRun: false,
+      options: { richTemplateId: selectedRichTemplateOption() },
     })
     const data = response.data
     if (!data || typeof data !== 'object') throw new Error('后端未返回任务信息')
@@ -264,13 +356,17 @@ async function start() {
   selection.value = {}
   phase.value = 'running'
   try {
+    const options: Record<string, unknown> = {
+      allowRewriteTitle: allowRewriteTitle.value,
+      allowRewriteDescription: allowRewriteDescription.value,
+      allowRichContent: allowRichContent.value,
+    }
+    if (allowRichContent.value) {
+      options.richTemplateId = selectedRichTemplateOption()
+    }
     const response = await http.post<{ jobId: string; job: EnrichmentJob }>('/api/catalog/enrichment/jobs', {
       productIds: ids,
-      options: {
-        allowRewriteTitle: allowRewriteTitle.value,
-        allowRewriteDescription: allowRewriteDescription.value,
-        allowRichContent: allowRichContent.value,
-      },
+      options,
     })
     const data = response.data
     const id = data?.jobId || data?.job?.id || ''
@@ -464,6 +560,31 @@ function close() {
         </div>
 
         <section v-if="phase === 'preflight' && !job" class="score-plan" aria-label="评分缺口优化预估">
+          <div class="rich-template-field score-rich-template-field">
+            <label class="rich-template-label" for="score-rich-template-select">副内容生成模板</label>
+            <div class="rich-template-control">
+              <select
+                id="score-rich-template-select"
+                v-model="selectedRichTemplateId"
+                class="rich-template-select"
+                aria-label="副内容生成模板"
+                :disabled="richTemplatesLoading"
+                @change="onTemplateChange"
+              >
+                <option v-for="tpl in richTemplates" :key="tpl.id" :value="tpl.id">
+                  {{ tpl.name }}{{ tpl.builtin ? '' : '（自定义）' }}
+                </option>
+              </select>
+              <button type="button" class="mini-btn manage-templates-btn" @click="openTemplateManager">管理模板</button>
+            </div>
+            <p v-if="selectedRichTemplateSummary" class="rich-template-desc">{{ selectedRichTemplateSummary }}</p>
+            <p v-if="selectedRichTemplateIsTextOnly" class="rich-template-hint text-only-hint">
+              纯文字模板：不选图、不调用视觉模型（vision），无图商品也可生成。
+            </p>
+            <p v-if="richTemplatesError" class="rich-template-error">
+              模板列表加载失败：{{ richTemplatesError }}（已使用内置模板兜底）
+            </p>
+          </div>
           <div v-if="planLoading" class="plan-loading">正在计算评分缺口与预计增益…</div>
           <template v-else-if="plan">
             <div class="option-note">
@@ -553,6 +674,30 @@ function close() {
               <small>无富内容时用商品原图与俄语卖点生成 Ozon V03 图文；已有有效富内容不覆盖。</small>
             </span>
           </label>
+          <div v-if="allowRichContent" class="rich-template-field manual-rich-template-field">
+            <label class="rich-template-label" for="manual-rich-template-select">副内容生成模板</label>
+            <div class="rich-template-control">
+              <select
+                id="manual-rich-template-select"
+                v-model="selectedRichTemplateId"
+                class="rich-template-select"
+                aria-label="副内容生成模板"
+                @change="onTemplateChange"
+              >
+                <option v-for="tpl in richTemplates" :key="tpl.id" :value="tpl.id">
+                  {{ tpl.name }}{{ tpl.builtin ? '' : '（自定义）' }}
+                </option>
+              </select>
+              <button type="button" class="mini-btn manage-templates-btn" @click="openTemplateManager">管理模板</button>
+            </div>
+            <p v-if="selectedRichTemplateSummary" class="rich-template-desc">{{ selectedRichTemplateSummary }}</p>
+            <p v-if="selectedRichTemplateIsTextOnly" class="rich-template-hint text-only-hint">
+              纯文字模板：不选图、不调用视觉模型（vision），无图商品也可生成。
+            </p>
+            <p v-if="richTemplatesError" class="rich-template-error">
+              模板列表加载失败：{{ richTemplatesError }}（已使用内置模板兜底）
+            </p>
+          </div>
           <div class="option-tips">
             <p>属性补全：按本地类目字典与原文特征精确匹配；重量/尺寸/认证/国家/厂商/型号等受保护字段不自动补全。</p>
             <p>描述目标：缺失或不足 101 字符时生成 101–500 字符俄语描述；富内容（richContent）按需生成 Ozon V03 图文草稿（已有有效富内容默认保留不覆盖），需人工审核后应用。</p>
@@ -801,6 +946,12 @@ function close() {
         </template>
       </footer>
     </section>
+    <RichTemplateManager
+      :visible="templateManagerOpen"
+      :templates="richTemplates"
+      @close="templateManagerOpen = false"
+      @updated="onTemplatesUpdated"
+    />
   </div>
 </template>
 
@@ -823,6 +974,14 @@ function close() {
 .option-row small{display:block;margin-top:3px;font-size:12px;color:#8492a6;line-height:1.5}
 .option-tips{font-size:12px;color:#8492a6;line-height:1.7;padding:2px 2px 0}
 .option-tips p{margin:0}
+.rich-template-field{border:1px solid #dbe7f7;border-radius:7px;padding:9px 11px;background:#f7fbff;display:flex;flex-direction:column;gap:5px}
+.rich-template-label{font-size:12.5px;font-weight:600;color:#1f2d3d}
+.rich-template-control{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rich-template-select{flex:1;min-width:190px;border:1px solid #dcdfe6;border-radius:4px;padding:6px 8px;font-size:12.5px;color:#1f2d3d;background:#fff}
+.rich-template-select:disabled{background:#f4f4f5;color:#909399}
+.rich-template-desc{margin:0;font-size:11.5px;color:#5a6a7d;line-height:1.5}
+.rich-template-hint{margin:0;font-size:11.5px;color:#365a8f;background:#eef4fe;border:1px solid #dbe7f7;border-radius:4px;padding:4px 7px;line-height:1.5}
+.rich-template-error{margin:0;font-size:11.5px;color:#c73535;line-height:1.5}
 .job-progress{border:1px solid #e4e8ee;border-radius:8px;padding:11px 13px;background:#fafbfc;margin-bottom:12px}
 .progress-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px}
 .job-status{font-weight:700;color:#1a73e8}
