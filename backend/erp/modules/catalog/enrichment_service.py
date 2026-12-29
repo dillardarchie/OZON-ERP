@@ -1153,6 +1153,47 @@ def _simulate_suggestions(
     return float(card.get("score") or 0.0)
 
 
+def simulate_applied_score(
+    session: Session,
+    product: dict[str, Any],
+    suggestions: list[dict[str, Any]] | None,
+    *,
+    schema_cache: dict[tuple[int, int], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Recompute current score and the projected score if suggestions were applied."""
+    schema_cache = schema_cache if schema_cache is not None else {}
+    _, schema_attrs, _ = content_score.load_schema_attributes(session, product, schema_cache)
+    scored_attrs = content_score.scored_schema_attributes(schema_attrs)
+    schema_map = _schema_by_id(scored_attrs)
+    before_card = content_score.score_product(
+        product, session=session, schema_cache=schema_cache, include_status=False
+    )
+    before = float(before_card.get("score") or 0.0)
+    applicable = [
+        row for row in (suggestions or [])
+        if isinstance(row, dict) and row.get("key") and "value" in row
+    ]
+    after = before
+    if applicable:
+        try:
+            after = _simulate_suggestions(
+                product,
+                applicable,
+                schema_by_id=schema_map,
+                session=session,
+                schema_cache=schema_cache,
+            )
+        except Exception:  # noqa: BLE001 - 预估失败时保守返回当前分
+            after = before
+    after = float(after)
+    return {
+        "scoreBefore": before,
+        "scoreAfterEstimate": after,
+        "estimatedGain": round(max(0.0, after - before), 1),
+        "card": before_card,
+    }
+
+
 def _rich_model_status() -> dict[str, Any]:
     """Return AI purpose configuration summary for rich generation (never throws)."""
     try:
@@ -1270,6 +1311,11 @@ def generate_suggestions(
     rewrite_description = bool(opts.get("allowRewriteDescription"))
     allow_rich = bool(opts.get("allowRichContent", True))
     allow_ai = bool(opts.get("allowAi", allow_ai))
+    # 评分缺口优化可按模块开关；手动丰富信息默认全部开启，保持既有行为
+    optimize_title = bool(opts.get("optimizeTitle", True))
+    optimize_description = bool(opts.get("optimizeDescription", True))
+    optimize_hashtags = bool(opts.get("optimizeHashtags", True))
+    optimize_attributes = bool(opts.get("optimizeAttributes", True))
     schema_cache = schema_cache if schema_cache is not None else {}
     dict_cache: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
     notes: list[dict[str, Any]] = []
@@ -1334,7 +1380,10 @@ def generate_suggestions(
     title_missing = not title_raw
     need_title = title_missing or title_short or title_forbidden
     title_needs_ai = need_title or rewrite_title
-    if title_missing:
+    if not optimize_title:
+        title_needs_ai = False
+        notes.append({"scope": "title", "reason": "评分缺口优化未选择标题模块，跳过标题建议"})
+    elif title_missing:
         notes.append({"scope": "title", "reason": "标题为空，将尝试通过 AI 生成俄语标题建议"})
     elif title_short:
         notes.append({"scope": "title", "reason": f"标题偏短（{title_len} 字符），建议补充优化"})
@@ -1347,7 +1396,9 @@ def generate_suggestions(
 
     # ---------------- 描述 ----------------
     desc_missing = desc_len < content_score.scoring_spec.DESCRIPTION_MIN_CHARS
-    if desc_missing:
+    if not optimize_description:
+        notes.append({"scope": "description", "reason": "评分缺口优化未选择描述模块，跳过描述建议"})
+    elif desc_missing:
         notes.append({"scope": "description", "reason": f"描述不足 101 字符（当前 {desc_len}），将尝试生成 101–500 字符俄语描述"})
     elif rewrite_description:
         notes.append({"scope": "description", "reason": "已开启允许改写已有描述，仅生成草稿供审核"})
@@ -1364,8 +1415,8 @@ def generate_suggestions(
                     "scope": "description",
                     "reason": "当前预估分已封顶 25，富内容不增加本项分数",
                 })
-    need_description = desc_missing
-    desc_needs_ai = need_description or rewrite_description
+    need_description = desc_missing and optimize_description
+    desc_needs_ai = need_description or (rewrite_description and optimize_description)
 
     # ---------------- 标签 ----------------
     existing_tags = tag_rules.read_product_tags(product)
@@ -1379,12 +1430,14 @@ def generate_suggestions(
     derived = _derive_tags(product, scored_attrs)
     added_tags = [tag for tag in derived if _norm_label(tag) not in {_norm_label(t) for t in cleaned_existing}]
     final_tags = tag_rules.normalize_tags(cleaned_existing + added_tags)
-    if marketing_removed:
+    if marketing_removed and optimize_hashtags:
         notes.append({
             "scope": "hashtags",
             "reason": f"检测到营销词标签（{', '.join(marketing_removed[:5])}），应用后将移除，绝不写回",
         })
-    if marketing_removed or final_tags != existing_tags:
+    if not optimize_hashtags:
+        notes.append({"scope": "hashtags", "reason": "评分缺口优化未选择标签模块，跳过 hashtags"})
+    elif marketing_removed or final_tags != existing_tags:
         reasons = []
         if marketing_removed:
             reasons.append(f"移除营销词 {len(marketing_removed)} 个")
@@ -1414,7 +1467,9 @@ def generate_suggestions(
 
     # ---------------- 属性（确定性） ----------------
     pending_ai_attrs: list[dict[str, Any]] = []
-    if schema_status != "ready" or not scored_attrs:
+    if not optimize_attributes:
+        notes.append({"scope": "attributes", "reason": "评分缺口优化未选择属性模块，跳过属性建议"})
+    elif schema_status != "ready" or not scored_attrs:
         notes.append({
             "scope": "attributes",
             "reason": f"{schema_note}，跳过属性补全；请先同步/完善本地类目属性定义",
@@ -1518,24 +1573,28 @@ def generate_suggestions(
 
     # ---------------- AI（标题/描述/属性） ----------------
     corpus = " ".join(ai_sources.values())
-    pending_attrs = _ai_pending_attributes(
-        pending_ai_attrs,
-        session=session,
-        desc_id=desc_id,
-        type_id=type_id,
-        dict_cache=dict_cache,
-        corpus=corpus,
-        limit=MAX_ATTRIBUTE_CANDIDATES,
+    pending_attrs = (
+        _ai_pending_attributes(
+            pending_ai_attrs,
+            session=session,
+            desc_id=desc_id,
+            type_id=type_id,
+            dict_cache=dict_cache,
+            corpus=corpus,
+            limit=MAX_ATTRIBUTE_CANDIDATES,
+        )
+        if optimize_attributes
+        else []
     )
     ai_result = _ai_copy(
         product,
         sources=ai_sources,
         schema_attrs=scored_attrs,
         pending=pending_attrs,
-        need_title=need_title,
-        need_description=need_description,
-        rewrite_title=rewrite_title,
-        rewrite_description=rewrite_description,
+        need_title=need_title and optimize_title,
+        need_description=need_description and optimize_description,
+        rewrite_title=rewrite_title and optimize_title,
+        rewrite_description=rewrite_description and optimize_description,
         desc_id=desc_id,
         type_id=type_id,
         session=session,
@@ -1544,7 +1603,7 @@ def generate_suggestions(
         allow_ai=allow_ai,
     )
 
-    if ai_result.get("title"):
+    if optimize_title and ai_result.get("title"):
         ai_title = ai_result["title"]
         if title_missing or title_short or title_forbidden:
             safe_title = title_missing  # 空标题补全风险最低；短/禁词改写需人工确认
@@ -1577,7 +1636,7 @@ def generate_suggestions(
                 safe=False,
             ))
 
-    if ai_result.get("description"):
+    if optimize_description and ai_result.get("description"):
         ai_desc = ai_result["description"]
         if desc_missing:
             suggestions.append(_suggestion(
@@ -1607,7 +1666,7 @@ def generate_suggestions(
             ))
 
     existing_ai_keys = {s["key"] for s in suggestions}
-    for ai_attr in ai_result.get("attributes") or []:
+    for ai_attr in (ai_result.get("attributes") or []) if optimize_attributes else []:
         if ai_attr["key"] in existing_ai_keys:
             continue
         # 补上 before 展示
@@ -1690,6 +1749,10 @@ def generate_suggestions(
             "allowRewriteTitle": rewrite_title,
             "allowRewriteDescription": rewrite_description,
             "allowRichContent": allow_rich,
+            "optimizeTitle": optimize_title,
+            "optimizeDescription": optimize_description,
+            "optimizeHashtags": optimize_hashtags,
+            "optimizeAttributes": optimize_attributes,
         },
     }
 

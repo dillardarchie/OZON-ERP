@@ -1,39 +1,73 @@
-"""采集箱 AI 丰富信息后台任务（MVP：进程内任务注册表 + 后台线程）。
+"""采集箱 AI 丰富信息 / 评分缺口优化后台任务（数据库持久化）。
 
-持久化取舍（明确记录）
-----------------------
-* 本模块的 job 状态保存在进程内存 ``_JOBS`` 中，**进程重启/多 worker 时任务与
-  生成中的草稿会丢失**；这是 MVP 的有意取舍：建议本身只是待审核草稿，真正的业务
-  写入必须经过 ``POST /api/catalog/enrichment/apply`` 持久化到 ``products`` 表并写
-  ``extra.enrichmentAudit``，因此重启不会造成已应用数据丢失或状态不一致；
-* 后续若需要跨重启/多实例可靠队列，应按架构规划迁移到持久化 job/workflow 表，
-  当前不新增 Alembic migration；
-* 前端关闭/离开采集箱页面后仍可通过 jobId 轮询 ``GET /api/catalog/enrichment/jobs/{id}``
-  获取进度与建议（只要进程未重启）。
+持久化与恢复语义
+----------------
+* 任务与逐商品状态/审核草稿落在 ``catalog_enrichment_jobs`` /
+  ``catalog_enrichment_job_items``（迁移 ``0044_catalog_enrichment_jobs``），
+  ``persistence="db"``；不再依赖进程内存字典。
+* 进程重启或首次访问时把未完成的 ``pending/running`` 任务与项如实标记为
+  ``interrupted``，不声称仍在运行；可通过 ``POST .../retry`` 重试。
+* 仅保存待审核草稿；真正写回仍必须经 ``POST /api/catalog/enrichment/apply``
+  白名单/校验落库到 ``products`` 并写 ``extra.enrichmentAudit``，不自动发布、
+  不写线上商品。
+* 单商品建议 JSON（含富内容 V03 文档）受 ``MAX_ITEM_SUGGESTIONS_BYTES`` 约束，
+  超限时省略最大项并记录 note，避免无界载荷进入任务表；生成阶段的
+  ``MAX_RICH_SUGGESTION_BYTES`` 仍优先拦截超大富内容。
+* 终态任务（completed/interrupted）按 ``JOB_TTL_SECONDS`` 过期、按
+  ``MAX_JOBS`` 上限在创建新任务时清理。
 """
 from __future__ import annotations
 
-import copy
+import json
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
+
+from sqlalchemy import delete, func, select
 
 from ...core import database as core_database
 from . import content_score
 from . import enrichment_service
 from . import service as catalog_service
+from .models import CatalogEnrichmentJob, CatalogEnrichmentJobItem
 
 MAX_JOBS = 50
 MAX_JOB_ITEMS = 200
 JOB_TTL_SECONDS = 2 * 60 * 60
+MAX_ITEM_SUGGESTIONS_BYTES = 512_000
+
+ACTIVE_STATUSES = ("pending", "running")
+TERMINAL_STATUSES = ("completed", "interrupted")
+
+DEFAULT_JOB_NOTE = (
+    "任务与建议草稿已持久化到数据库；服务重启时未完成任务会标记为中断，可点击重试继续；"
+    "已应用内容写回采集箱商品及审计日志，未自动发布、未写线上商品"
+)
 
 _LOCK = threading.RLock()
-_JOBS: dict[str, dict[str, Any]] = {}
+_ACTIVE_IDS: set[str] = set()
+
+_SUMMARY_KEYS = ("pending", "running", "success", "failed", "skipped", "interrupted")
 
 
-def _now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.isoformat(timespec="seconds")
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
@@ -45,40 +79,23 @@ def normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
         "allowRichContent": bool(raw.get("allowRichContent", True)),
         # allowAi 默认开启；仅用于本地/测试显式关闭 AI 调用（UI 不暴露）
         "allowAi": bool(raw.get("allowAi", True)),
+        # 评分缺口优化可按项开关各类建议；手动丰富信息默认全部开启（保持既有行为）
+        "optimizeTitle": bool(raw.get("optimizeTitle", True)),
+        "optimizeDescription": bool(raw.get("optimizeDescription", True)),
+        "optimizeHashtags": bool(raw.get("optimizeHashtags", True)),
+        "optimizeAttributes": bool(raw.get("optimizeAttributes", True)),
     }
 
 
-def _summarize(job: dict[str, Any]) -> dict[str, int]:
-    summary = {"total": len(job["items"]), "pending": 0, "running": 0, "success": 0, "failed": 0, "skipped": 0}
-    for item in job["items"]:
-        status = item.get("status") or "pending"
-        if status in summary:
-            summary[status] += 1
-    return summary
+def is_job_active(job_id: str) -> bool:
+    with _LOCK:
+        return str(job_id or "") in _ACTIVE_IDS
 
 
-def _prune_locked() -> None:
-    now = datetime.now().timestamp()
-    stale: list[str] = []
-    for job_id, job in _JOBS.items():
-        if job.get("status") != "completed":
-            continue
-        finished = job.get("_finishedTs") or job.get("_createdTs") or now
-        if now - finished > JOB_TTL_SECONDS:
-            stale.append(job_id)
-    for job_id in stale:
-        _JOBS.pop(job_id, None)
-    if len(_JOBS) >= MAX_JOBS:
-        completed = sorted(
-            (job for job in _JOBS.values() if job.get("status") == "completed"),
-            key=lambda job: job.get("_createdTs") or 0,
-        )
-        excess = len(_JOBS) - MAX_JOBS + 1
-        for job in completed[:max(0, excess)]:
-            _JOBS.pop(job["id"], None)
+_is_active = is_job_active
 
 
-def create_job(product_ids: list[str], options: dict[str, Any] | None = None) -> dict[str, Any]:
+def _dedupe_ids(product_ids: list[str] | None) -> list[str]:
     ids: list[str] = []
     seen: set[str] = set()
     for raw in product_ids or []:
@@ -86,6 +103,166 @@ def create_job(product_ids: list[str], options: dict[str, Any] | None = None) ->
         if pid and pid not in seen:
             seen.add(pid)
             ids.append(pid)
+    return ids
+
+
+def _summarize_statuses(statuses: list[str]) -> dict[str, int]:
+    summary = {"total": len(statuses), **{key: 0 for key in _SUMMARY_KEYS}}
+    for status in statuses:
+        key = status if status in _SUMMARY_KEYS else "pending"
+        summary[key] += 1
+    return summary
+
+
+def _summarize(items: list[CatalogEnrichmentJobItem]) -> dict[str, int]:
+    return _summarize_statuses([str(item.status or "pending") for item in items])
+
+
+def _fit_suggestions(suggestions: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], str]:
+    """Bound stored suggestion JSON; drop the largest entries first when oversized."""
+    rows = list(suggestions or [])
+
+    def payload_bytes(seq: list[dict[str, Any]]) -> int:
+        return len(json.dumps(seq, ensure_ascii=False, default=str).encode("utf-8"))
+
+    if payload_bytes(rows) <= MAX_ITEM_SUGGESTIONS_BYTES:
+        return rows, ""
+    sizes = sorted(
+        (
+            (len(json.dumps(row, ensure_ascii=False, default=str).encode("utf-8")), index)
+            for index, row in enumerate(rows)
+        ),
+        reverse=True,
+    )
+    dropped: set[int] = set()
+    for _, index in sizes:
+        remaining = [row for idx, row in enumerate(rows) if idx not in dropped]
+        if payload_bytes(remaining) <= MAX_ITEM_SUGGESTIONS_BYTES:
+            break
+        dropped.add(index)
+    kept = [row for idx, row in enumerate(rows) if idx not in dropped]
+    return kept, (
+        f"建议体积超过 {MAX_ITEM_SUGGESTIONS_BYTES} 字节上限，已省略 {len(dropped)} 项大体积建议"
+        "（可在该商品上重新生成）"
+    )
+
+
+def _load_items(session, job_id: str) -> list[CatalogEnrichmentJobItem]:
+    return list(
+        session.scalars(
+            select(CatalogEnrichmentJobItem)
+            .where(CatalogEnrichmentJobItem.job_id == job_id)
+            .order_by(CatalogEnrichmentJobItem.position, CatalogEnrichmentJobItem.id)
+        )
+    )
+
+
+def _item_dict(item: CatalogEnrichmentJobItem, *, mode: str) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "productId": item.product_id,
+        "status": item.status,
+        "reason": item.reason or "",
+        "error": item.error or "",
+        "suggestions": item.suggestions or [],
+        "notes": item.notes or [],
+        "baseHash": item.base_hash or "",
+        "scoreBefore": item.score_before,
+        "scoreAfterEstimate": item.score_after_estimate,
+        "estimatedGain": item.estimated_gain or 0,
+    }
+    if item.error_code:
+        data["errorCode"] = item.error_code
+    if item.title:
+        data["title"] = item.title
+    if item.schema_status:
+        data["schemaStatus"] = item.schema_status
+        data["schemaNote"] = item.schema_note or ""
+    if item.enrich_version:
+        data["enrichVersion"] = item.enrich_version
+    if item.started_at is not None:
+        data["startedAt"] = _iso(item.started_at)
+    if item.finished_at is not None:
+        data["finishedAt"] = _iso(item.finished_at)
+    if mode == "score_optimize":
+        data["actions"] = list(item.actions or [])
+        if item.item_options:
+            data["itemOptions"] = item.item_options
+    return data
+
+
+def _public_job(session, job: CatalogEnrichmentJob) -> dict[str, Any]:
+    items = _load_items(session, job.id)
+    mode = job.mode or "manual"
+    payload: dict[str, Any] = {
+        "id": job.id,
+        "createdAt": _iso(job.created_at),
+        "updatedAt": _iso(job.updated_at),
+        "startedAt": _iso(job.started_at),
+        "finishedAt": _iso(job.finished_at),
+        "status": job.status,
+        "mode": mode,
+        "options": job.options or {},
+        "items": [_item_dict(item, mode=mode) for item in items],
+        "summary": _summarize(items),
+        "enrichVersion": job.enrich_version or enrichment_service.ENRICH_VERSION,
+        "previewVersion": job.preview_version or content_score.PREVIEW_VERSION,
+        "persistence": "db",
+        "note": job.note or DEFAULT_JOB_NOTE,
+        "expectedGain": job.expected_gain or 0,
+    }
+    return payload
+
+
+def _delete_jobs(session, job_ids: list[str]) -> None:
+    if not job_ids:
+        return
+    session.execute(
+        delete(CatalogEnrichmentJobItem).where(CatalogEnrichmentJobItem.job_id.in_(job_ids))
+    )
+    session.execute(
+        delete(CatalogEnrichmentJob).where(CatalogEnrichmentJob.id.in_(job_ids))
+    )
+
+
+def _prune(session, now: datetime) -> None:
+    """Drop expired terminal jobs, then keep total job count under MAX_JOBS."""
+    cutoff = now - timedelta(seconds=int(JOB_TTL_SECONDS))
+    terminal = list(
+        session.scalars(
+            select(CatalogEnrichmentJob)
+            .where(CatalogEnrichmentJob.status.in_(TERMINAL_STATUSES))
+            .order_by(CatalogEnrichmentJob.created_at.asc())
+        )
+    )
+    stale_ids: list[str] = []
+    for job in terminal:
+        finished = job.finished_at or job.created_at
+        if finished is not None and finished < cutoff:
+            stale_ids.append(job.id)
+    _delete_jobs(session, stale_ids)
+    session.flush()
+    total = int(session.scalar(select(func.count()).select_from(CatalogEnrichmentJob)) or 0)
+    if total >= MAX_JOBS:
+        excess = total - MAX_JOBS + 1
+        candidates = [
+            job
+            for job in terminal
+            if job.id not in set(stale_ids)
+        ][: max(0, excess)]
+        _delete_jobs(session, [job.id for job in candidates])
+        session.flush()
+
+
+def create_job(
+    product_ids: list[str],
+    options: dict[str, Any] | None = None,
+    *,
+    mode: str = "manual",
+    item_plans: list[dict[str, Any]] | None = None,
+    expected_gain: float = 0.0,
+    note: str = "",
+) -> dict[str, Any]:
+    ids = _dedupe_ids(product_ids)
     if not ids:
         raise enrichment_service.EnrichmentError("请选择至少一个采集箱商品", code="empty_product_ids")
     if len(ids) > MAX_JOB_ITEMS:
@@ -93,117 +270,166 @@ def create_job(product_ids: list[str], options: dict[str, Any] | None = None) ->
             f"单次最多处理 {MAX_JOB_ITEMS} 个商品，请分批提交", code="too_many_products"
         )
     opts = normalize_options(options)
+    mode_value = str(mode or "manual")
+    plans_by_id: dict[str, dict[str, Any]] = {}
+    for plan in item_plans or []:
+        if not isinstance(plan, dict):
+            continue
+        pid = str(plan.get("productId") or "").strip()
+        if pid:
+            plans_by_id[pid] = plan
     job_id = f"enr_{uuid.uuid4().hex[:16]}"
-    now = _now_iso()
-    job: dict[str, Any] = {
-        "id": job_id,
-        "createdAt": now,
-        "updatedAt": now,
-        "startedAt": None,
-        "finishedAt": None,
-        "status": "pending",
-        "options": opts,
-        "items": [
-            {
-                "productId": pid,
-                "status": "pending",
-                "reason": "",
-                "error": "",
-                "suggestions": [],
-                "notes": [],
-                "baseHash": "",
-                "scoreBefore": None,
-                "scoreAfterEstimate": None,
-                "estimatedGain": 0,
-            }
-            for pid in ids
-        ],
-        "summary": {"total": len(ids), "pending": len(ids), "running": 0, "success": 0, "failed": 0, "skipped": 0},
-        "enrichVersion": enrichment_service.ENRICH_VERSION,
-        "previewVersion": content_score.PREVIEW_VERSION,
-        "persistence": "memory",
-        "note": "任务状态保存在当前进程内存，进程重启会丢失未应用的草稿；已应用内容持久化在采集箱商品及审计日志中",
-        "_createdTs": datetime.now().timestamp(),
-        "_finishedTs": None,
-    }
-    with _LOCK:
-        _prune_locked()
-        _JOBS[job_id] = job
-    return get_job(job_id) or copy.deepcopy(job)
+    now = _now()
+    with core_database.session_scope() as session:
+        _prune(session, now)
+        job = CatalogEnrichmentJob(
+            id=job_id,
+            status="pending",
+            mode=mode_value,
+            options=opts,
+            enrich_version=enrichment_service.ENRICH_VERSION,
+            preview_version=content_score.PREVIEW_VERSION,
+            expected_gain=float(expected_gain or 0.0),
+            note=str(note or ""),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        session.flush()
+        for position, pid in enumerate(ids):
+            plan = plans_by_id.get(pid) or {}
+            item_opts = plan.get("itemOptions") if isinstance(plan.get("itemOptions"), dict) else None
+            pre_skipped = bool(plan.get("skipped"))
+            score_before = _opt_float(plan.get("scoreBefore"))
+            item = CatalogEnrichmentJobItem(
+                job_id=job_id,
+                position=position,
+                product_id=pid,
+                status="skipped" if pre_skipped else "pending",
+                reason=str(plan.get("reason") or "") if pre_skipped else "",
+                title=str(plan.get("title") or ""),
+                score_before=score_before,
+                score_after_estimate=score_before if pre_skipped else None,
+                estimated_gain=0.0,
+                actions=list(plan.get("actions") or []),
+                item_options=item_opts,
+                suggestions=[],
+                notes=[],
+            )
+            session.add(item)
+        session.flush()
+        return _public_job(session, job)
 
 
-def _public_job_locked(job: dict[str, Any]) -> dict[str, Any]:
-    public = {key: copy.deepcopy(value) for key, value in job.items() if not key.startswith("_")}
-    public["summary"] = _summarize(job)
-    return public
+def _mark_interrupted_row(session, job: CatalogEnrichmentJob, now: datetime | None = None) -> int:
+    now = now or _now()
+    job.status = "interrupted"
+    job.finished_at = now
+    job.updated_at = now
+    changed = 0
+    for item in _load_items(session, job.id):
+        if item.status in ACTIVE_STATUSES:
+            item.status = "interrupted"
+            if not item.reason:
+                item.reason = "服务重启时任务未完成，已标记为中断；可点击重试继续"
+            item.finished_at = now
+            changed += 1
+    return changed
+
+
+def mark_interrupted(factory) -> int:
+    """Mark jobs left active by a previous process as interrupted; never claim they resumed."""
+    changed_jobs = 0
+    changed_items = 0
+    now = _now()
+    with factory() as db:
+        jobs = list(
+            db.scalars(
+                select(CatalogEnrichmentJob).where(CatalogEnrichmentJob.status.in_(ACTIVE_STATUSES))
+            )
+        )
+        changed_ids: list[str] = []
+        for job in jobs:
+            changed_items += _mark_interrupted_row(db, job, now)
+            changed_jobs += 1
+            changed_ids.append(job.id)
+        if changed_jobs:
+            db.commit()
+        else:
+            db.rollback()
+    if changed_jobs:
+        with _LOCK:
+            for job_id in changed_ids:
+                _ACTIVE_IDS.discard(job_id)
+    return changed_jobs
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:
-    with _LOCK:
-        job = _JOBS.get(str(job_id or ""))
+    key = str(job_id or "")
+    if not key:
+        return None
+    with core_database.session_scope() as session:
+        job = session.get(CatalogEnrichmentJob, key)
         if not job:
             return None
-        return _public_job_locked(job)
-
-
-def _update_item(job_id: str, index: int, **fields: Any) -> None:
-    with _LOCK:
-        job = _JOBS.get(job_id)
-        if not job or index < 0 or index >= len(job["items"]):
-            return
-        job["items"][index].update(fields)
-        job["updatedAt"] = _now_iso()
-        job["summary"] = _summarize(job)
-
-
-def _finish_job(job_id: str) -> None:
-    with _LOCK:
-        job = _JOBS.get(job_id)
-        if not job:
-            return
-        job["status"] = "completed"
-        job["finishedAt"] = _now_iso()
-        job["updatedAt"] = job["finishedAt"]
-        job["summary"] = _summarize(job)
-        job["_finishedTs"] = datetime.now().timestamp()
+        # 首次访问核对：数据库仍是活动状态但本进程没有执行线程 → 如实标记中断
+        if job.status in ACTIVE_STATUSES and not _is_active(key):
+            _mark_interrupted_row(session, job)
+            session.flush()
+        return _public_job(session, job)
 
 
 def run_job(job_id: str) -> None:
-    """同步执行一个 job（后台线程入口；测试可同步调用或替换 spawn_job_thread）。"""
+    """执行一个持久化 job（后台线程入口；测试可同步调用或替换 spawn_job_thread）。"""
+    key = str(job_id or "")
     with _LOCK:
-        job = _JOBS.get(job_id)
-        if not job:
-            return
-        if job.get("status") == "running":
-            return
-        job["status"] = "running"
-        job["startedAt"] = job.get("startedAt") or _now_iso()
-        job["updatedAt"] = job["startedAt"]
-        job["finishedAt"] = None
-        options = dict(job.get("options") or {})
-        job["summary"] = _summarize(job)
-    schema_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        _ACTIVE_IDS.add(key)
+    claimed = False
     try:
-        while True:
-            with _LOCK:
-                job = _JOBS.get(job_id)
-                if not job:
-                    return
-                pending_indexes = [
-                    index for index, item in enumerate(job["items"])
-                    if item.get("status") == "pending"
-                ]
-            if not pending_indexes:
+        with core_database.session_scope() as session:
+            job = session.get(CatalogEnrichmentJob, key)
+            if not job or job.status != "pending":
+                return
+            now = _now()
+            job.status = "running"
+            job.started_at = job.started_at or now
+            job.finished_at = None
+            job.updated_at = now
+            claimed = True
+        schema_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        while claimed:
+            with core_database.session_scope() as session:
+                pending_ids = list(
+                    session.scalars(
+                        select(CatalogEnrichmentJobItem.id)
+                        .where(
+                            CatalogEnrichmentJobItem.job_id == key,
+                            CatalogEnrichmentJobItem.status == "pending",
+                        )
+                        .order_by(CatalogEnrichmentJobItem.position)
+                    )
+                )
+            if not pending_ids:
                 break
-            for index in pending_indexes:
-                with _LOCK:
-                    job = _JOBS.get(job_id)
-                    if not job or job["items"][index].get("status") != "pending":
+            for item_db_id in pending_ids:
+                with core_database.session_scope() as session:
+                    item = session.get(CatalogEnrichmentJobItem, item_db_id)
+                    job = session.get(CatalogEnrichmentJob, key)
+                    if not item or not job or item.status != "pending":
                         continue
-                    product_id = job["items"][index]["productId"]
-                _update_item(job_id, index, status="running", startedAt=_now_iso())
+                    work_options = normalize_options(
+                        {**(job.options or {}), **(item.item_options or {})}
+                    )
+                    product_id = item.product_id
+                    item.status = "running"
+                    item.started_at = _now()
+                    job.updated_at = item.started_at
                 try:
                     with core_database.session_scope() as session:
+                        item = session.get(CatalogEnrichmentJobItem, item_db_id)
+                        if not item or item.status != "running":
+                            continue
+                        job = session.get(CatalogEnrichmentJob, key)
                         product = catalog_service.find_by_id(session, product_id)
                         if not product:
                             raise enrichment_service.EnrichmentError(
@@ -212,98 +438,143 @@ def run_job(job_id: str) -> None:
                         outcome = enrichment_service.generate_suggestions(
                             session,
                             product,
-                            options=options,
+                            options=work_options,
                             schema_cache=schema_cache,
-                            allow_ai=bool(options.get("allowAi", True)),
+                            allow_ai=bool(work_options.get("allowAi", True)),
                         )
-                    suggestions = outcome.get("suggestions") or []
-                    item_status = "success" if suggestions else "skipped"
-                    _update_item(
-                        job_id,
-                        index,
-                        status=item_status,
-                        reason=outcome.get("reason") or ("" if suggestions else "未发现可安全补全的内容"),
-                        error="",
-                        title=outcome.get("title") or product.get("title") or "",
-                        suggestions=suggestions,
-                        notes=outcome.get("notes") or [],
-                        baseHash=outcome.get("baseHash") or "",
-                        scoreBefore=outcome.get("scoreBefore"),
-                        scoreAfterEstimate=outcome.get("scoreAfterEstimate"),
-                        estimatedGain=outcome.get("estimatedGain", 0),
-                        schemaStatus=outcome.get("schemaStatus"),
-                        schemaNote=outcome.get("schemaNote"),
-                        enrichVersion=outcome.get("enrichVersion"),
-                        finishedAt=_now_iso(),
-                    )
+                        suggestions = outcome.get("suggestions") or []
+                        fitted, trim_note = _fit_suggestions(suggestions)
+                        notes = list(outcome.get("notes") or [])
+                        if trim_note:
+                            notes.append({"scope": "suggestions", "reason": trim_note})
+                        item_status = "success" if fitted else "skipped"
+                        item.status = item_status
+                        item.reason = outcome.get("reason") or (
+                            "" if fitted else "未发现可安全补全的内容"
+                        )
+                        item.error = ""
+                        item.error_code = ""
+                        item.title = outcome.get("title") or product.get("title") or ""
+                        item.suggestions = fitted
+                        item.notes = notes
+                        item.base_hash = outcome.get("baseHash") or ""
+                        item.score_before = outcome.get("scoreBefore")
+                        item.score_after_estimate = outcome.get("scoreAfterEstimate")
+                        item.estimated_gain = outcome.get("estimatedGain", 0) or 0
+                        item.schema_status = outcome.get("schemaStatus") or ""
+                        item.schema_note = outcome.get("schemaNote") or ""
+                        item.enrich_version = (
+                            outcome.get("enrichVersion") or enrichment_service.ENRICH_VERSION
+                        )
+                        item.finished_at = _now()
+                        if job:
+                            job.updated_at = item.finished_at
                 except enrichment_service.EnrichmentError as exc:
-                    _update_item(
-                        job_id,
-                        index,
-                        status="failed",
-                        reason=exc.message,
-                        error=exc.message,
-                        errorCode=exc.code,
-                        finishedAt=_now_iso(),
-                    )
+                    with core_database.session_scope() as session:
+                        item = session.get(CatalogEnrichmentJobItem, item_db_id)
+                        if item:
+                            item.status = "failed"
+                            item.reason = exc.message
+                            item.error = exc.message
+                            item.error_code = exc.code
+                            item.finished_at = _now()
+                            job = session.get(CatalogEnrichmentJob, key)
+                            if job:
+                                job.updated_at = item.finished_at
                 except Exception as exc:  # noqa: BLE001 - 单商品异常不拖垮整批
-                    _update_item(
-                        job_id,
-                        index,
-                        status="failed",
-                        reason=f"生成失败：{type(exc).__name__}: {str(exc)[:160]}",
-                        error=f"{type(exc).__name__}: {str(exc)[:200]}",
-                        errorCode="internal_error",
-                        finishedAt=_now_iso(),
-                    )
+                    with core_database.session_scope() as session:
+                        item = session.get(CatalogEnrichmentJobItem, item_db_id)
+                        if item:
+                            item.status = "failed"
+                            item.reason = f"生成失败：{type(exc).__name__}: {str(exc)[:160]}"
+                            item.error = f"{type(exc).__name__}: {str(exc)[:200]}"
+                            item.error_code = "internal_error"
+                            item.finished_at = _now()
+                            job = session.get(CatalogEnrichmentJob, key)
+                            if job:
+                                job.updated_at = item.finished_at
+        with core_database.session_scope() as session:
+            job = session.get(CatalogEnrichmentJob, key)
+            if job and job.status == "running":
+                now = _now()
+                job.status = "completed"
+                job.finished_at = now
+                job.updated_at = now
     finally:
-        _finish_job(job_id)
+        with _LOCK:
+            _ACTIVE_IDS.discard(key)
 
 
 def spawn_job_thread(job_id: str) -> threading.Thread:
-    thread = threading.Thread(target=run_job, args=(job_id,), name=f"collect-enrich-{job_id}", daemon=True)
+    key = str(job_id or "")
+    with _LOCK:
+        _ACTIVE_IDS.add(key)
+
+    def _entry() -> None:
+        try:
+            run_job(key)
+        finally:
+            with _LOCK:
+                _ACTIVE_IDS.discard(key)
+
+    thread = threading.Thread(target=_entry, name=f"collect-enrich-{key}", daemon=True)
     thread.start()
     return thread
 
 
 def retry_job(job_id: str, include_skipped: bool = False) -> dict[str, Any]:
-    """重试失败项（可选包含已跳过项）；已成功项保留。"""
-    target_ids = {"failed"}
+    """重试失败/中断项（可选包含已跳过项）；已成功项保留。"""
+    key = str(job_id or "")
+    target_ids = {"failed", "interrupted"}
     if include_skipped:
         target_ids.add("skipped")
-    with _LOCK:
-        job = _JOBS.get(str(job_id or ""))
+    with core_database.session_scope() as session:
+        job = session.get(CatalogEnrichmentJob, key)
         if not job:
-            raise enrichment_service.EnrichmentError("任务不存在或进程已重启丢失，请重新发起", status_code=404, code="job_not_found")
-        if job.get("status") == "running":
-            raise enrichment_service.EnrichmentError("任务正在运行中，无法重试", status_code=409, code="job_running")
+            raise enrichment_service.EnrichmentError(
+                "任务不存在", status_code=404, code="job_not_found"
+            )
+        if job.status == "running" and _is_active(key):
+            raise enrichment_service.EnrichmentError(
+                "任务正在运行中，无法重试", status_code=409, code="job_running"
+            )
+        # 数据库仍标记活动但本进程已无执行线程 → 先核对为中断再允许重试
+        if job.status in ACTIVE_STATUSES and not _is_active(key):
+            _mark_interrupted_row(session, job)
+            session.flush()
         reset_count = 0
-        for item in job["items"]:
-            if item.get("status") in target_ids:
-                item.update({
-                    "status": "pending",
-                    "reason": "",
-                    "error": "",
-                    "suggestions": [],
-                    "notes": [],
-                    "baseHash": "",
-                    "scoreBefore": None,
-                    "scoreAfterEstimate": None,
-                    "estimatedGain": 0,
-                })
+        for item in _load_items(session, key):
+            if item.status in target_ids:
+                item.status = "pending"
+                item.reason = ""
+                item.error = ""
+                item.error_code = ""
+                item.suggestions = []
+                item.notes = []
+                item.base_hash = ""
+                item.score_before = None
+                item.score_after_estimate = None
+                item.estimated_gain = 0
+                item.schema_status = ""
+                item.schema_note = ""
+                item.started_at = None
+                item.finished_at = None
                 reset_count += 1
         if reset_count == 0:
-            raise enrichment_service.EnrichmentError("没有可重试的失败/跳过项", status_code=400, code="nothing_to_retry")
-        job["status"] = "pending"
-        job["finishedAt"] = None
-        job["updatedAt"] = _now_iso()
-        job["summary"] = _summarize(job)
-        snapshot = _public_job_locked(job)
-    spawn_job_thread(job_id)
+            raise enrichment_service.EnrichmentError(
+                "没有可重试的失败/跳过/中断项", status_code=400, code="nothing_to_retry"
+            )
+        now = _now()
+        job.status = "pending"
+        job.finished_at = None
+        job.updated_at = now
+        session.flush()
+        snapshot = _public_job(session, job)
+    spawn_job_thread(key)
     return snapshot
 
 
 def reset_registry_for_tests() -> None:
-    """仅测试使用：清空内存任务表。"""
+    """仅测试使用：清空进程内活动任务标记（任务数据保存在测试隔离库中）。"""
     with _LOCK:
-        _JOBS.clear()
+        _ACTIVE_IDS.clear()

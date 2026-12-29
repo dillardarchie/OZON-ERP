@@ -14,26 +14,36 @@ import {
   enrichmentSourceLabel,
   formatCollectScore,
   richLayoutLabel,
+  scoreOptimizeActionLabel,
   type EnrichmentApplyResult,
   type EnrichmentJob,
   type EnrichmentJobItem,
   type EnrichmentSuggestion,
+  type ScoreOptimizePlan,
 } from '../utils/contentScore'
 
 const props = withDefaults(defineProps<{
   visible: boolean
   productIds: string[]
+  mode?: 'manual' | 'score'
 }>(), {
   productIds: () => [],
+  mode: 'manual',
 })
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'applied'): void
 }>()
 
-type Phase = 'setup' | 'running' | 'review'
+type Phase = 'setup' | 'preflight' | 'running' | 'review'
 
 const phase = ref<Phase>('setup')
+const isScoreMode = computed(() => props.mode === 'score')
+const dialogTitle = computed(() => (isScoreMode.value ? '一键优化评分缺口' : 'AI 丰富信息'))
+const plan = ref<ScoreOptimizePlan | null>(null)
+const planLoading = ref(false)
+const notice = ref('')
+let planSeq = 0
 const allowRewriteTitle = ref(false)
 const allowRewriteDescription = ref(false)
 const allowRichContent = ref(true)
@@ -54,6 +64,7 @@ const STATUS_LABELS: Record<string, string> = {
   success: '已生成',
   failed: '失败',
   skipped: '已跳过',
+  interrupted: '已中断',
 }
 
 function clearTimer() {
@@ -69,7 +80,8 @@ function stopPolling() {
 
 function resetForOpen() {
   stopPolling()
-  phase.value = 'setup'
+  planSeq++
+  phase.value = isScoreMode.value ? 'preflight' : 'setup'
   allowRewriteTitle.value = false
   allowRewriteDescription.value = false
   allowRichContent.value = true
@@ -78,8 +90,42 @@ function resetForOpen() {
   starting.value = false
   applying.value = false
   error.value = ''
+  notice.value = ''
+  plan.value = null
+  planLoading.value = false
   applyResults.value = null
   selection.value = {}
+  if (isScoreMode.value) void loadScorePlan()
+}
+
+async function loadScorePlan() {
+  const ids = [...new Set(props.productIds.filter(Boolean))]
+  if (!ids.length) {
+    plan.value = null
+    return
+  }
+  const seq = ++planSeq
+  planLoading.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const response = await http.post<ScoreOptimizePlan>('/api/catalog/score-optimize', {
+      productIds: ids,
+      dryRun: true,
+    })
+    if (seq !== planSeq) return
+    const data = response.data
+    if (!data || typeof data !== 'object' || !Array.isArray(data.items)) {
+      throw new Error('评分缺口优化预估响应格式无效')
+    }
+    plan.value = data
+    if (!data.runnable && data.reason) notice.value = data.reason
+  } catch (e) {
+    if (seq !== planSeq) return
+    error.value = `计算评分缺口失败：${(e as Error).message}`
+  } finally {
+    if (seq === planSeq) planLoading.value = false
+  }
 }
 
 watch(
@@ -149,7 +195,7 @@ async function pollJob() {
     job.value = data
     error.value = ''
     syncSelection(data)
-    if (data.status === 'completed') {
+    if (data.status === 'completed' || data.status === 'interrupted') {
       clearTimer()
       phase.value = 'review'
       return
@@ -163,14 +209,53 @@ async function pollJob() {
   }
 }
 
+async function startScoreOptimize(ids: string[]) {
+  starting.value = true
+  error.value = ''
+  notice.value = ''
+  applyResults.value = null
+  try {
+    const response = await http.post<ScoreOptimizePlan>('/api/catalog/score-optimize', {
+      productIds: ids,
+      dryRun: false,
+    })
+    const data = response.data
+    if (!data || typeof data !== 'object') throw new Error('后端未返回任务信息')
+    plan.value = data
+    if (!data.started || !(data.jobId || data.job?.id)) {
+      phase.value = 'preflight'
+      job.value = null
+      jobId.value = ''
+      notice.value = data.reason || '所选商品已达标或暂无可自动执行的评分缺口'
+      return
+    }
+    jobId.value = data.jobId || data.job?.id || ''
+    job.value = data.job || null
+    syncSelection(job.value)
+    phase.value = 'running'
+    await pollJob()
+  } catch (e) {
+    error.value = `创建评分优化任务失败：${(e as Error).message}`
+    phase.value = 'preflight'
+    job.value = null
+    jobId.value = ''
+  } finally {
+    starting.value = false
+  }
+}
+
 async function start() {
   if (starting.value) return
   const ids = [...new Set(props.productIds.filter(Boolean))]
   if (!ids.length) {
-    toast('请先选择要丰富信息的商品', 'info')
+    toast(isScoreMode.value ? '请先选择要优化评分的商品' : '请先选择要丰富信息的商品', 'info')
     return
   }
   stopPolling()
+  if (isScoreMode.value) {
+    await startScoreOptimize(ids)
+    return
+  }
   starting.value = true
   error.value = ''
   applyResults.value = null
@@ -317,6 +402,23 @@ function scoreBefore(item: EnrichmentJobItem): string {
 function scoreAfter(item: EnrichmentJobItem): string {
   return formatCollectScore(item.scoreAfterEstimate)
 }
+const canRetry = computed(() => {
+  const current = job.value
+  if (!current) return false
+  const summary = current.summary || ({} as EnrichmentJob['summary'])
+  return Boolean(
+    (summary.failed || 0) > 0
+    || (summary.interrupted || 0) > 0
+    || current.status === 'interrupted'
+    || current.items.some(item => item.status === 'interrupted' || item.status === 'failed'),
+  )
+})
+function jobStatusText(status: string): string {
+  if (status === 'completed') return '生成完成'
+  if (status === 'running') return '正在生成…'
+  if (status === 'interrupted') return '已中断（可重试）'
+  return '排队中'
+}
 function close() {
   stopPolling()
   emit('close')
@@ -334,13 +436,16 @@ function close() {
       class="enrichment-dialog"
       role="dialog"
       aria-modal="true"
-      aria-label="AI 丰富信息"
+      :aria-label="dialogTitle"
       tabindex="-1"
     >
       <header class="dialog-head">
         <div class="head-text">
-          <h2>AI 丰富信息</h2>
-          <p class="dialog-sub">
+          <h2>{{ dialogTitle }}</h2>
+          <p v-if="isScoreMode" class="dialog-sub">
+            已选 {{ productCount }} 个采集箱商品 · 按评分缺口生成对应草稿 · 审核后才写入，不自动应用、不发布
+          </p>
+          <p v-else class="dialog-sub">
             已选 {{ productCount }} 个采集箱商品 · 默认仅补全缺失项 · 审核后才写入，不自动发布、不写线上商品
           </p>
         </div>
@@ -357,6 +462,70 @@ function close() {
             @click="pollJob"
           >重试查询</button>
         </div>
+
+        <section v-if="phase === 'preflight' && !job" class="score-plan" aria-label="评分缺口优化预估">
+          <div v-if="planLoading" class="plan-loading">正在计算评分缺口与预计增益…</div>
+          <template v-else-if="plan">
+            <div class="option-note">
+              {{ plan.note || '预计增益按采集箱内容评分规则本地估算（未上架预估，非 Ozon 官方评分）；生成后需人工审核应用。' }}
+            </div>
+            <div class="plan-summary">
+              <span>预计总增益 <strong class="plan-gain">+{{ formatCollectScore(plan.expectedGain) }} 分</strong></span>
+              <span>可优化 {{ plan.runnable }} / {{ plan.total }} 个商品</span>
+              <span v-if="plan.skippedCount">跳过 {{ plan.skippedCount }}</span>
+              <span v-if="plan.blockedCount">阻断/需人工 {{ plan.blockedCount }} 项</span>
+              <span class="plan-official">officialScoring: false（未上架预估）</span>
+            </div>
+            <div v-if="!plan.runnable" class="plan-empty" role="status">
+              <strong>{{ plan.reason || '所选商品已达标或暂无可自动执行的评分缺口' }}</strong>
+              <span>本次不会调用 AI、不会写库；阻断项与手工缺口见下方说明。</span>
+            </div>
+            <div v-if="notice" class="plan-notice" role="status">{{ notice }}</div>
+            <div v-if="plan.missingIds && plan.missingIds.length" class="plan-missing">
+              未找到商品：{{ plan.missingIds.join('、') }}
+            </div>
+            <article
+              v-for="item in plan.items"
+              :key="item.productId"
+              class="plan-item"
+              :data-product-id="item.productId"
+              :data-skipped="item.skipped ? 'true' : 'false'"
+            >
+              <div class="item-head">
+                <span class="status-badge" :class="item.skipped ? 'status-skipped' : 'status-success'">
+                  {{ item.skipped ? '已跳过' : '可优化' }}
+                </span>
+                <span class="item-title" :title="item.title || item.productId">{{ item.title || item.productId }}</span>
+                <span class="item-id">{{ item.productId }}</span>
+                <span class="item-score">
+                  预估分 {{ formatCollectScore(item.scoreBefore) }} → {{ formatCollectScore(item.scoreAfterEstimate) }}
+                  <em v-if="Number(item.plannedGain) > 0" class="gain">+{{ formatCollectScore(item.plannedGain) }}</em>
+                </span>
+              </div>
+              <div v-if="item.actions.length" class="plan-actions">
+                <span v-for="action in item.actions" :key="action" class="action-chip">{{ scoreOptimizeActionLabel(action) }}</span>
+              </div>
+              <div v-if="item.skipped" class="item-reason">
+                已跳过：{{ item.reason || '暂无可自动执行的评分缺口' }}
+              </div>
+              <details
+                v-if="(item.blocked && item.blocked.length) || (item.blockers && item.blockers.length)"
+                class="plan-blocked"
+                open
+              >
+                <summary>阻断 / 需人工项（{{ (item.blocked?.length || 0) + (item.blockers?.length || 0) }}）</summary>
+                <ul>
+                  <li v-for="(reason, idx) in item.blockers || []" :key="`blocker-${idx}`">{{ reason }}</li>
+                  <li v-for="gap in item.blocked || []" :key="gap.id">
+                    {{ gap.label || gap.id }}
+                    <span v-if="Number(gap.deltaPoints) > 0">（+{{ formatCollectScore(gap.deltaPoints) }} 分）</span>
+                    — {{ gap.reason }}
+                  </li>
+                </ul>
+              </details>
+            </article>
+          </template>
+        </section>
 
         <section v-if="phase === 'setup' && !job" class="enrich-options">
           <div class="option-note">
@@ -395,18 +564,15 @@ function close() {
           <section class="job-progress" aria-label="任务进度">
             <div class="progress-head">
               <span class="job-status" :class="`job-${job.status}`">
-                {{ job.status === 'completed' ? '生成完成' : job.status === 'running' ? '正在生成…' : '排队中' }}
+                {{ jobStatusText(job.status) }}
               </span>
-              <span class="progress-text">
-                共 {{ job.summary.total }} 项：成功 {{ job.summary.success }} · 跳过 {{ job.summary.skipped }} · 失败 {{ job.summary.failed }}
-                <template v-if="job.summary.pending || job.summary.running"> · 处理中 {{ job.summary.pending + job.summary.running }}</template>
-              </span>
+              <span class="progress-text">共 {{ job.summary.total }} 项：成功 {{ job.summary.success }} · 跳过 {{ job.summary.skipped }} · 失败 {{ job.summary.failed }}<template v-if="(job.summary.interrupted || 0) > 0"> · 中断 {{ job.summary.interrupted }}</template><template v-if="job.summary.pending || job.summary.running"> · 处理中 {{ job.summary.pending + job.summary.running }}</template></span>
               <button
-                v-if="phase === 'review' && job.summary.failed > 0"
+                v-if="phase === 'review' && canRetry"
                 type="button"
                 class="mini-btn enrich-retry"
                 @click="retryItems"
-              >重试失败/跳过项</button>
+              >重试失败/中断项</button>
             </div>
             <div class="progress-bar">
               <span
@@ -414,7 +580,10 @@ function close() {
                 :style="{ width: Math.round(((job.summary.total - job.summary.pending - job.summary.running) / Math.max(1, job.summary.total)) * 100) + '%' }"
               ></span>
             </div>
-            <div v-if="job.persistence === 'memory'" class="progress-hint">
+            <div v-if="job.persistence === 'db'" class="progress-hint">
+              任务与建议草稿已持久化到数据库；服务重启时未完成任务会如实标记为中断，可点击重试继续；已应用内容写回采集箱商品，未自动发布。
+            </div>
+            <div v-else-if="job.persistence === 'memory'" class="progress-hint">
               任务与草稿保存在当前服务进程内存，服务重启会丢失；离开本页后任务仍会在后台继续，重新打开可再次生成。
             </div>
           </section>
@@ -431,6 +600,7 @@ function close() {
                 <span class="status-badge" :class="`status-${item.status}`">{{ statusLabel(item.status) }}</span>
                 <span class="item-title" :title="item.title || item.productId">{{ item.title || item.productId }}</span>
                 <span class="item-id">{{ item.productId }}</span>
+                <span v-for="action in item.actions || []" :key="action" class="action-chip">{{ scoreOptimizeActionLabel(action) }}</span>
                 <span v-if="item.status === 'success' && phase === 'review'" class="item-score">
                   预估分 {{ scoreBefore(item) }} → {{ scoreAfter(item) }}
                   <em v-if="Number(item.estimatedGain) > 0" class="gain">+{{ formatCollectScore(item.estimatedGain) }}</em>
@@ -442,6 +612,9 @@ function close() {
               </div>
               <div v-else-if="item.status === 'skipped'" class="item-reason">
                 已跳过：{{ item.reason || '未发现可安全补全的内容' }}
+              </div>
+              <div v-else-if="item.status === 'interrupted'" class="item-reason warn">
+                已中断：{{ item.reason || '任务执行中断，可点击重试继续' }}
               </div>
               <div v-else-if="item.status === 'pending' || item.status === 'running'" class="item-reason">
                 正在分析商品数据并生成建议…
@@ -592,7 +765,17 @@ function close() {
       </div>
 
       <footer class="dialog-foot">
-        <template v-if="phase === 'setup' && !job">
+        <template v-if="phase === 'preflight'">
+          <span class="foot-hint">预估只读，不调用 AI、不写库；开始后生成草稿，仍需审核确认应用</span>
+          <button type="button" class="btn" @click="close">取消</button>
+          <button
+            type="button"
+            class="btn primary enrich-start"
+            :disabled="starting || planLoading || !plan || !plan.runnable"
+            @click="start"
+          >{{ starting ? '正在创建任务…' : plan && plan.runnable ? `开始生成（+${formatCollectScore(plan.expectedGain)} 分预估）` : '开始生成' }}</button>
+        </template>
+        <template v-else-if="phase === 'setup' && !job">
           <button type="button" class="btn" @click="close">取消</button>
           <button
             type="button"
@@ -727,4 +910,23 @@ function close() {
 .btn:disabled{opacity:.5;cursor:default}
 .btn.primary{background:#1a73e8;border-color:#1a73e8;color:#fff}
 .btn.primary:hover:not(:disabled){background:#1558b0;border-color:#1558b0;color:#fff}
+
+.score-plan{display:flex;flex-direction:column;gap:10px}
+.plan-loading{padding:26px 10px;text-align:center;color:#8492a6;font-size:13px}
+.plan-summary{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:9px 12px;border:1px solid #e4e8ee;border-radius:6px;background:#fafbfc;font-size:12.5px;color:#5a6a7d}
+.plan-gain{color:#16803c;font-variant-numeric:tabular-nums}
+.plan-official{margin-left:auto;font-size:11px;color:#94a3b8}
+.plan-empty{padding:12px;border-radius:6px;background:#fdf6ec;border:1px solid #faecd8;color:#9a5b00;font-size:12.5px;line-height:1.6;display:flex;flex-direction:column;gap:4px}
+.plan-notice{padding:9px 12px;border-radius:6px;background:#f4f8ff;border:1px solid #e1ecff;color:#365a8f;font-size:12.5px;line-height:1.6}
+.plan-missing{font-size:12px;color:#8492a6}
+.plan-item{border:1px solid #e4e8ee;border-radius:8px;padding:11px 12px;background:#fff}
+.plan-item[data-skipped="true"]{background:#fafbfc}
+.plan-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.action-chip{display:inline-flex;align-items:center;padding:1px 8px;border-radius:9px;font-size:11px;font-weight:600;background:#eef4fe;color:#365a8f;border:1px solid #dbe7f7}
+.plan-blocked{margin-top:8px;font-size:11.5px;color:#8492a6}
+.plan-blocked summary{cursor:pointer;color:#6b7a8d;padding:2px 0}
+.plan-blocked ul{margin:4px 0 0;padding-left:18px;line-height:1.65}
+.item-reason.warn{color:#9a5b00}
+.status-interrupted{background:#fdf6ec;color:#b36b00}
+.job-interrupted{color:#b36b00}
 </style>

@@ -614,8 +614,8 @@ def test_enrichment_job_api_review_apply_and_refresh_score(db_session, api_clien
 
     job = api_client.get(f"/api/catalog/enrichment/jobs/{job_id}").json()
     assert job["status"] == "completed"
-    assert job["persistence"] == "memory"
-    assert job["summary"] == {"total": 3, "pending": 0, "running": 0, "success": 1, "failed": 1, "skipped": 1}
+    assert job["persistence"] == "db"
+    assert job["summary"] == {"total": 3, "pending": 0, "running": 0, "success": 1, "failed": 1, "skipped": 1, "interrupted": 0}
     by_pid = {item["productId"]: item for item in job["items"]}
     assert by_pid["p_job_ok"]["status"] == "success"
     assert by_pid["p_job_missing"]["status"] == "failed"

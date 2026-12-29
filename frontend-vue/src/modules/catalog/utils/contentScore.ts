@@ -139,7 +139,7 @@ export interface EnrichmentNote {
 
 export interface EnrichmentJobItem {
   productId: string
-  status: 'pending' | 'running' | 'success' | 'failed' | 'skipped' | string
+  status: 'pending' | 'running' | 'success' | 'failed' | 'skipped' | 'interrupted' | string
   reason?: string
   error?: string
   errorCode?: string
@@ -152,18 +152,97 @@ export interface EnrichmentJobItem {
   estimatedGain?: number
   schemaStatus?: string
   schemaNote?: string
+  actions?: string[]
+  itemOptions?: Record<string, boolean> | null
 }
 
 export interface EnrichmentJob {
   id: string
-  status: 'pending' | 'running' | 'completed' | string
+  status: 'pending' | 'running' | 'completed' | 'interrupted' | string
+  mode?: 'manual' | 'score_optimize' | string
   createdAt?: string
   finishedAt?: string | null
-  options?: { allowRewriteTitle?: boolean; allowRewriteDescription?: boolean; allowRichContent?: boolean; allowAi?: boolean }
+  options?: {
+    allowRewriteTitle?: boolean
+    allowRewriteDescription?: boolean
+    allowRichContent?: boolean
+    allowAi?: boolean
+    optimizeTitle?: boolean
+    optimizeDescription?: boolean
+    optimizeHashtags?: boolean
+    optimizeAttributes?: boolean
+  }
   items: EnrichmentJobItem[]
-  summary: { total: number; pending: number; running: number; success: number; failed: number; skipped: number }
+  summary: {
+    total: number
+    pending: number
+    running: number
+    success: number
+    failed: number
+    skipped: number
+    interrupted?: number
+  }
   persistence?: string
   note?: string
+  expectedGain?: number
+}
+
+export interface ScoreOptimizeActionDetail {
+  kind: string
+  option?: string
+  gapId?: string
+  module?: string
+  action?: string
+  label?: string
+  deltaPoints?: number
+}
+
+export interface ScoreOptimizeBlockedGap {
+  id: string
+  module?: string
+  code?: string
+  action?: string
+  label?: string
+  deltaPoints?: number
+  auto?: boolean
+  reason?: string
+}
+
+export interface ScoreOptimizePlanItem {
+  productId: string
+  title?: string
+  scoreBefore: number
+  plannedGain: number
+  scoreAfterEstimate: number
+  estimatedGain?: number
+  actions: string[]
+  actionDetails?: ScoreOptimizeActionDetail[]
+  blocked?: ScoreOptimizeBlockedGap[]
+  blockers?: string[]
+  skipped: boolean
+  reason?: string
+  itemOptions?: Record<string, boolean> | null
+  grade?: { level?: string; label?: string; color?: string } | null
+}
+
+export interface ScoreOptimizePlan {
+  dryRun: boolean
+  started: boolean
+  jobId?: string | null
+  job?: EnrichmentJob | null
+  reason?: string
+  total: number
+  runnable: number
+  skippedCount?: number
+  blockedCount?: number
+  expectedGain: number
+  officialScoring?: boolean
+  note?: string
+  modules?: string[]
+  items: ScoreOptimizePlanItem[]
+  missingIds?: string[]
+  previewVersion?: string
+  recheck?: { endpoint: string; productIds: string[] } | null
 }
 
 export interface EnrichmentApplyResult {
@@ -200,6 +279,14 @@ export function formatCollectScore(score: number | null | undefined): string {
   const n = Number(score)
   if (!Number.isFinite(n)) return '—'
   return Number.isInteger(n) ? String(n) : n.toFixed(1)
+}
+
+export function scoreOptimizeActionLabel(kind: string): string {
+  return ({
+    extend_description: '优化描述（extend_description）',
+    add_rich_content: '生成富内容（add_rich_content）',
+    fill_attributes: '补全属性（fill_attributes）',
+  } as Record<string, string>)[kind] || kind
 }
 
 export function enrichmentSourceLabel(source: string): string {
