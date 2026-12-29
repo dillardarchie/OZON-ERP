@@ -63,6 +63,7 @@ import {
   trimOrNull,
 } from '../utils'
 import { toast } from '@/shared/toast'
+import { refreshTaskMonitor } from '@/app/shell/taskSources'
 import '../patrol.css'
 import BatchSearchInput from '../components/BatchSearchInput.vue'
 import ComplaintDialog from '../components/ComplaintDialog.vue'
@@ -74,7 +75,6 @@ import PatrolProgressDialog from '../components/PatrolProgressDialog.vue'
 import PriceDialog from '../components/PriceDialog.vue'
 import ShopSelect from '../components/ShopSelect.vue'
 import SyncGoodsDialog from '../components/SyncGoodsDialog.vue'
-import TaskMonitor from '../components/TaskMonitor.vue'
 
 /* ----------------------------- 基础数据 ----------------------------- */
 
@@ -468,7 +468,6 @@ async function dispense(row: PatrolProductRow) {
 
 /* ----------------------------- 导出 ----------------------------- */
 
-const monitorRef = ref<InstanceType<typeof TaskMonitor> | null>(null)
 const refreshTimers: Array<ReturnType<typeof setTimeout>> = []
 
 function scheduleMonitorRefresh(delay: number) {
@@ -479,7 +478,7 @@ function scheduleMonitorRefresh(delay: number) {
 }
 
 function refreshMonitor() {
-  monitorRef.value?.refresh()
+  refreshTaskMonitor()
 }
 
 async function exportSelected() {
@@ -1319,6 +1318,5 @@ onBeforeUnmount(() => {
       :exchange-rate="exchangeRate"
       @update:visible="kickVisible = $event"
     />
-    <TaskMonitor ref="monitorRef" />
   </div>
 </template>
