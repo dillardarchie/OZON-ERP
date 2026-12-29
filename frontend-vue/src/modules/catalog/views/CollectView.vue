@@ -63,6 +63,7 @@ const scoreCards = ref<Record<string, CollectScoreCard>>({})
 const activeScoreProduct = ref<Product | null>(null)
 const enrichmentVisible = ref(false)
 const enrichmentProductIds = ref<string[]>([])
+const enrichmentMode = ref<'manual' | 'score'>('manual')
 const activeScoreCard = computed(() => (
   activeScoreProduct.value ? scoreCards.value[activeScoreProduct.value.id] || null : null
 ))
@@ -229,14 +230,20 @@ function openScoreEnrichment(productId: string) {
   activeScoreProduct.value = null
   openEnrichment([productId])
 }
-function openEnrichment(ids: string[]) {
+function openEnrichment(ids: string[], mode: 'manual' | 'score' = 'manual') {
   const unique = [...new Set(ids.filter(Boolean))]
   if (!unique.length) { toast('请先选择商品', 'info'); return }
+  enrichmentMode.value = mode
   enrichmentProductIds.value = unique
   enrichmentVisible.value = true
 }
 function openRowEnrichment(item: Product) { openEnrichment([item.id]) }
 function openBatchEnrichment() { openEnrichment([...selected.value]) }
+function openBatchScoreOptimize() { openEnrichment([...selected.value], 'score') }
+function openScoreOptimize(productId: string) {
+  activeScoreProduct.value = null
+  openEnrichment([productId], 'score')
+}
 function closeEnrichment() { enrichmentVisible.value = false }
 async function handleEnrichmentApplied() {
   await load()
@@ -430,6 +437,7 @@ onBeforeUnmount(() => {
       <div class="footer-left">
         <span>已选 <strong>{{ selected.size }}</strong> 条</span>
         <button class="btn sm" :disabled="busy || !selected.size" @click="openBatchEnrichment">AI 丰富信息</button>
+        <button class="btn sm score-optimize-entry" :disabled="busy || !selected.size" @click="openBatchScoreOptimize">一键优化评分缺口</button>
         <button class="btn sm" :disabled="busy || !selected.size" @click="batchPublish">批量发布</button>
         <button class="btn sm danger" :disabled="busy || !selected.size" @click="batchDelete"><Trash2 :size="12" /> 批量删除</button>
       </div>
@@ -442,10 +450,12 @@ onBeforeUnmount(() => {
       :card="activeScoreCard"
       @close="closeScore"
       @open-enrichment="openScoreEnrichment"
+      @optimize-score="openScoreOptimize"
     />
     <EnrichmentDialog
       :visible="enrichmentVisible"
       :product-ids="enrichmentProductIds"
+      :mode="enrichmentMode"
       @close="closeEnrichment"
       @applied="handleEnrichmentApplied"
     />

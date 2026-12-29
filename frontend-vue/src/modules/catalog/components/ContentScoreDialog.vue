@@ -25,6 +25,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'open-enrichment', productId: string): void
+  (e: 'optimize-score', productId: string): void
 }>()
 
 const tone = computed(() => collectScoreTone(props.card?.score))
@@ -51,6 +52,10 @@ const showMidRangeTextNote = computed(() => {
 function openRichEnrichment() {
   if (!props.product) return
   emit('open-enrichment', props.product.id)
+}
+function openScoreOptimize() {
+  if (!props.product) return
+  emit('optimize-score', props.product.id)
 }
 
 function groupGaps(key: string): CollectScoreGap[] {
@@ -220,6 +225,12 @@ function gapClass(gap: CollectScoreGap): string[] {
 
       <footer class="dialog-foot">
         <button type="button" class="btn" @click="emit('close')">关闭</button>
+        <button
+          v-if="product"
+          type="button"
+          class="btn primary score-optimize-btn"
+          @click="openScoreOptimize"
+        >一键优化评分缺口</button>
       </footer>
     </section>
   </div>
@@ -291,4 +302,6 @@ function gapClass(gap: CollectScoreGap): string[] {
 .dialog-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid #ebeef5;background:#fafbfc}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dcdfe6;background:#fff;border-radius:4px;padding:7px 14px;font-size:13px;color:#5a6a7d;cursor:pointer}
 .btn:hover:not(:disabled){color:#1a73e8;border-color:#b9d4f5}
+.btn.primary{background:#1a73e8;border-color:#1a73e8;color:#fff}
+.btn.primary:hover:not(:disabled){background:#1558b0;border-color:#1558b0;color:#fff}
 </style>
