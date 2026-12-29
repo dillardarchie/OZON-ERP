@@ -170,14 +170,82 @@ export function buildLegacyApi(): Record<string, AnyFn> {
           }
         })
         .catch((e) => fail(e, { tree: [] })),
-    matchCategory: (category: string, platform = 'ozon', title = '') =>
+    // 编辑页统一匹配入口：/api/categories/match（本地全路径匹配优先 + AI 兜底）。
+    // 第 4 个参数扩展传递完整类目路径/描述/商品 ID/图片，老 3 参数调用保持兼容。
+    matchCategory: (
+      category: string,
+      platform = 'ozon',
+      title = '',
+      options: {
+        categoryPath?: string
+        title?: string
+        description?: string
+        productId?: string
+        images?: string[]
+      } = {},
+    ) =>
       http
-        .post('/api/categories/match', { category, platform, title })
+        .post(
+          '/api/categories/match',
+          {
+            category,
+            categoryPath: options.categoryPath ?? category,
+            platform,
+            title: options.title ?? title,
+            description: options.description ?? '',
+            productId: options.productId ?? '',
+            images: Array.isArray(options.images) ? options.images : [],
+          },
+          { timeout: 90000 },
+        )
         .then(wrap)
         .catch((e) => fail(e)),
-    aiMatchCategory: (category: string, title = '', description = '') =>
+    aiMatchCategory: (
+      category: string,
+      title = '',
+      description = '',
+      options: { categoryPath?: string; platform?: string; productId?: string; images?: string[] } = {},
+    ) =>
       http
-        .post('/api/categories/ai-match', { category, title, description }, { timeout: 90000 })
+        .post(
+          '/api/categories/ai-match',
+          {
+            category,
+            categoryPath: options.categoryPath ?? category,
+            platform: options.platform ?? 'ozon',
+            title,
+            description,
+            productId: options.productId ?? '',
+            images: Array.isArray(options.images) ? options.images : [],
+          },
+          { timeout: 90000 },
+        )
+        .then(wrap)
+        .catch((e) => fail(e)),
+    // ===== 采集箱类目自动同步（P1-3 持久化 job） =====
+    categorySyncEnsure: (payload: { trigger?: string; productIds?: string[] } = {}) =>
+      http
+        .post('/api/catalog/category-sync/ensure', {
+          trigger: payload.trigger || 'collect_page',
+          productIds: payload.productIds || [],
+        })
+        .then(wrap)
+        .catch((e) => fail(e)),
+    categorySyncStatus: () =>
+      http.get('/api/catalog/category-sync/status').then(wrap).catch((e) => fail(e)),
+    categorySyncJobs: (limit = 20, activeOnly = false) =>
+      http
+        .get('/api/catalog/category-sync/jobs', { params: { limit, activeOnly } })
+        .then(wrap)
+        .catch((e) => fail(e)),
+    categorySyncJob: (jobId: string) =>
+      http.get(`/api/catalog/category-sync/jobs/${jobId}`).then(wrap).catch((e) => fail(e)),
+    categorySyncRematch: (payload: { scope?: string; productIds?: string[] } = {}) =>
+      http
+        .post('/api/catalog/category-sync/rematch', {
+          scope: payload.scope || 'failed',
+          productIds: payload.productIds || [],
+        })
         .then(wrap)
         .catch((e) => fail(e)),
     getCategoryAttributes: (

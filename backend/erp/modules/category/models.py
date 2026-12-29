@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ...core.database import Base
@@ -45,6 +45,12 @@ class CategoryMapping(Base):
     matched: Mapped[int] = mapped_column(Integer, default=0)
     manual: Mapped[int] = mapped_column(Integer, default=0)
     hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    # P0-2：缓存版本与可信标记。历史行（迁移 0046）标记为 legacy/False，
+    # 代码读取时直接忽略但不删除，避免把未校验的旧缓存当作可信结果。
+    cache_version: Mapped[str] = mapped_column(String(16), default="legacy")
+    trusted: Mapped[bool] = mapped_column(Boolean, default=False)
+    source_platform: Mapped[str] = mapped_column(String(32), default="")
+    layer: Mapped[str] = mapped_column(String(32), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

@@ -154,38 +154,147 @@ def run_sync(body: dict[str, Any] | None = None, session: Session = Depends(get_
 
 class MatchRequest(BaseModel):
     category: str = ""
+    categoryPath: str = ""
     platform: str = "ozon"
     title: str = ""
     description: str = ""
+    productId: str = ""
+    images: list[str] = []
 
 
-@router.post("/match", summary="自动匹配 Ozon 类目")
+def _product_match_context(session: Session, product_id: str) -> dict[str, Any]:
+    """按 productId 补齐完整商品字段（标题/描述/平台/主图/类目路径）。"""
+    key = str(product_id or "").strip()
+    if not key:
+        return {}
+    try:
+        from ..catalog import service as catalog_service
+
+        product = catalog_service.find_by_id(session, key)
+    except Exception:  # noqa: BLE001 - 读取失败时回退请求体参数
+        product = None
+    if not product:
+        return {}
+    images = product.get("images") or []
+    if not isinstance(images, list):
+        images = []
+    return {
+        "category": str(product.get("categoryPath") or product.get("category") or "").strip(),
+        "platform": str(product.get("platform") or "").strip(),
+        "title": str(product.get("title") or "").strip(),
+        "description": str(product.get("description") or "").strip(),
+        "images": [str(url) for url in images if str(url or "").strip()][:4],
+        "brand": str(product.get("brand") or "").strip(),
+        "trustedCategory": str(product.get("categoryTrusted") or "").strip(),
+    }
+
+
+def _resolved_match_inputs(body: MatchRequest, session: Session) -> dict[str, Any]:
+    ctx = _product_match_context(session, body.productId)
+    category = (
+        str(body.category or "").strip()
+        or str(body.categoryPath or "").strip()
+        or ctx.get("category", "")
+    )
+    platform = str(body.platform or "").strip() or ctx.get("platform", "") or "ozon"
+    title = str(body.title or "").strip() or ctx.get("title", "")
+    description = str(body.description or "").strip() or ctx.get("description", "")
+    images = [str(url).strip() for url in (body.images or []) if str(url or "").strip()]
+    if not images:
+        images = list(ctx.get("images") or [])
+    return {
+        "category": category,
+        "platform": platform,
+        "title": title,
+        "description": description,
+        "images": images,
+        "brand": ctx.get("brand", ""),
+        "trusted_category": ctx.get("trustedCategory", ""),
+    }
+
+
+def _validated_match_response(
+    session: Session, source_category: str, platform: str, result: dict[str, Any]
+) -> dict[str, Any]:
+    """业务层接受 + 双 ID 校验，通过后才写缓存；未通过返回 matched=false。"""
+    result = dict(result or {})
+    if not result.get("matched"):
+        return result
+    desc_id = result.get("description_category_id")
+    type_id = result.get("type_id")
+    validation = service.validate_category_pair(session, desc_id, type_id)
+    pair_ok = validation.get("valid") or validation.get("code") == "category_db_empty"
+    accepted = matcher.is_accepted_match(result, platform) and pair_ok
+    if not accepted:
+        reason = "类目 ID 对未通过本地类目库校验" if not pair_ok else (result.get("reason") or "类目匹配置信度不足")
+        return {
+            "matched": False,
+            "confidence": result.get("confidence", "low"),
+            "candidates": result.get("candidates") or [
+                {
+                    "description_category_id": desc_id,
+                    "type_id": type_id,
+                    "label": validation.get("label") or result.get("label", ""),
+                }
+            ],
+            "reason": reason,
+            "error_code": "invalid_candidate" if not pair_ok else "low_confidence",
+            "needs_review": True,
+            "_source": result.get("_source", "no_match"),
+        }
+    if validation.get("valid") and validation.get("label"):
+        result["label"] = validation["label"]
+    matcher.cache_accepted_result(session, source_category, platform, result)
+    return result
+
+
+@router.post("/match", summary="自动匹配 Ozon 类目（本地优先 + AI 兜底）")
 def match_category_endpoint(body: MatchRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
     # 老版采集编辑器在未填来源类目时也会调用本接口做兜底匹配（按标题推断），
-    # 因此不再 400 拒绝：无来源类目时交给 matcher 走标题/关键词打分。
-    return matcher.match_category(
+    # 因此不再 400 拒绝：无来源类目时交给 matcher 走标题/关键词/AI。
+    inputs = _resolved_match_inputs(body, session)
+    result = matcher.match_category(
         session,
-        source_category=body.category,
-        source_platform=body.platform,
-        title=body.title,
-        description=body.description,
+        source_category=inputs["category"],
+        source_platform=inputs["platform"],
+        title=inputs["title"],
+        description=inputs["description"],
+        use_ai=True,
+        images=inputs["images"],
+        trusted_category=inputs["trusted_category"],
+        brand=inputs["brand"],
+    )
+    return _validated_match_response(
+        session, inputs["category"], inputs["platform"], result
     )
 
 
-@router.post("/ai-match", summary="强制 AI 重新匹配类目")
+@router.post("/ai-match", summary="强制 AI 重新匹配类目（共用清洗/候选/校验/AI 通道）")
 def ai_match_category_endpoint(body: MatchRequest, session: Session = Depends(get_session)) -> dict[str, Any]:
+    inputs = _resolved_match_inputs(body, session)
     try:
         tree = category_sync.get_category_tree_bilingual(session, use_cache=True)
     except OzonAPIError as exc:
-        return {"matched": False, "candidates": [], "reason": f"加载类目树失败: {exc.message}"}
+        return {
+            "matched": False,
+            "candidates": [],
+            "reason": f"加载类目树失败: {exc.message}",
+            "error_code": "no_candidate",
+            "retryable": True,
+        }
     from .ai_matcher import ai_match_category
 
-    return ai_match_category(
+    result = ai_match_category(
         session,
-        source_category=body.category,
-        title=body.title,
-        description=body.description,
+        source_category=inputs["category"],
+        title=inputs["title"],
+        description=inputs["description"],
         tree=tree,
+        images=inputs["images"],
+        platform=inputs["platform"],
+    )
+    return _validated_match_response(
+        session, inputs["category"], inputs["platform"], result
     )
 
 

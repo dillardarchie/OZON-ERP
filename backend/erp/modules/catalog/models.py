@@ -197,6 +197,75 @@ class CatalogEnrichmentJobItem(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class CatalogCategorySyncJob(Base):
+    """采集箱类目自动同步持久化任务（P1-3）。
+
+    同一时间只允许一个活动任务；重复进入采集箱/导入只会复用活动任务并追加
+    需要同步的商品，不重复创建任务，也不触碰已可信匹配或人工锁定商品。
+    """
+
+    __tablename__ = "catalog_category_sync_jobs"
+    __table_args__ = (
+        Index("ix_catalog_category_sync_jobs_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    # pending/running/completed/interrupted
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    # import / selection / collect_page / manual
+    trigger: Mapped[str] = mapped_column(String(24), nullable=False, default="collect_page")
+    total_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    processed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    matched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    needs_review_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ai_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    options: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class CatalogCategorySyncJobItem(Base):
+    """类目同步任务逐商品状态与审计信息。"""
+
+    __tablename__ = "catalog_category_sync_job_items"
+    __table_args__ = (
+        UniqueConstraint("job_id", "position", name="uq_catalog_category_sync_job_item_position"),
+        Index("ix_catalog_category_sync_job_items_job", "job_id", "position"),
+        Index("ix_catalog_category_sync_job_items_product", "product_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("catalog_category_sync_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    product_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # pending/running/matched/needs_review/failed/skipped/locked
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    # local / ai_text / ai_vision / existing_valid / manual
+    layer: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    description_category_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    type_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    model: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    prompt_version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    error_code: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    retryable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    candidates: Mapped[list[Any]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class CatalogRichTemplate(Base):
     """采集箱副内容（richContent）生成模板（自定义；内置模板在代码常量中）。
 

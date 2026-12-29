@@ -115,6 +115,22 @@ def _isolate_media_hosting(monkeypatch):
     monkeypatch.setattr(core_config, "OBJECT_STORAGE_TYPE", "local", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _disable_category_sync_auto_spawn(monkeypatch):
+    """隔离后台线程：单测默认不自动启动类目同步线程（避免 SQLite StaticPool 并发）。
+
+    需要验证自动任务/线程行为的用例自行显式调用 ensure/run_job 或 monkeypatch
+    spawn_job_thread / AUTO_SPAWN。
+    """
+    try:
+        from erp.modules.catalog import category_sync_jobs
+
+        monkeypatch.setattr(category_sync_jobs, "AUTO_SPAWN", False, raising=False)
+        category_sync_jobs.reset_registry_for_tests()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @pytest.fixture()
 def api_env(tmp_path, monkeypatch):
     """内存 SQLite + 依赖覆盖的测试环境（仅单元测试，运行库仍是 PG）。

@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from ...shared.platform_sku import ensure_platform_sku_codes
+from ..category import textnorm as category_textnorm
 
 
 def is_empty_value(value: Any) -> bool:
@@ -25,26 +26,68 @@ def strip_description_heading(value: Any) -> str:
 
 
 def normalize_source_category(product_data: dict[str, Any]) -> str:
+    """结构化清洗来源类目（P0-1，向后兼容返回清洗后路径）。
+
+    - 拆分路径段，剥离尾部品牌/店铺段（如 Ozon 面包屑最后的 ``AUKKA``）；
+    - 保留可信中文类目（``asset.category`` 等）并与来源路径合并为匹配路径；
+    - 原始面包屑写入 ``categorySourceRaw``（由 Product.extra 持久化），
+      供匹配证据/提示展示，不再把品牌段当作类目。
+    """
     platform = str(product_data.get("platform") or "").strip().lower()
     if platform in {"alibaba", "alibaba1688", "1688.com"}:
         platform = "1688"
         product_data["platform"] = platform
 
+    original_category = str(product_data.get("category") or "").strip()
+    trusted_category = (
+        str(product_data.get("categoryTrusted") or "").strip()
+        or (original_category if category_textnorm.has_cjk(original_category) else "")
+    )
     raw_path = (
         product_data.get("categoryPath")
         or product_data.get("category_path")
         or product_data.get("categoryName")
-        or product_data.get("category")
+        or product_data.get("categorySourceRaw")
+        or original_category
         or ""
     )
     if isinstance(raw_path, (list, tuple)):
-        segments = [str(value).strip() for value in raw_path if str(value).strip()]
-    else:
-        segments = [part.strip() for part in re.split(r"[>/、|]+", str(raw_path)) if part.strip()]
+        raw_path = " / ".join(str(value).strip() for value in raw_path if str(value).strip())
 
-    if segments:
-        product_data["categoryPath"] = " / ".join(segments)
-        product_data["category"] = segments[-1]
+    cleaning = category_textnorm.clean_category_path(
+        raw_path,
+        brand=str(product_data.get("brand") or ""),
+        extra_brand_values=(str(product_data.get("seller") or ""),) if isinstance(product_data.get("seller"), str) else (),
+    )
+    raw_path_text = str(raw_path or "").strip()
+
+    if cleaning["cleanedPath"]:
+        if trusted_category:
+            merged_path = category_textnorm.combine_matching_path(
+                cleaning["cleanedSegments"], trusted_category
+            )
+        else:
+            merged_path = cleaning["cleanedPath"]
+        product_data["categoryPath"] = merged_path
+        product_data["category"] = trusted_category or cleaning["leaf"]
+    elif trusted_category:
+        merged_path = trusted_category
+        product_data["categoryPath"] = merged_path
+        product_data["category"] = trusted_category
+    else:
+        merged_path = ""
+
+    if raw_path_text:
+        product_data.setdefault(
+            "categorySourceRaw",
+            str(product_data.get("categoryPathRaw") or raw_path_text).strip(),
+        )
+        if cleaning["strippedSegments"] or raw_path_text != merged_path:
+            product_data["categoryPathRaw"] = raw_path_text
+    if trusted_category:
+        product_data["categoryTrusted"] = trusted_category
+    if cleaning["strippedSegments"]:
+        product_data["categoryStrippedSegments"] = list(cleaning["strippedSegments"])
     if platform == "1688":
         source_id = product_data.get("sourceCategoryId") or product_data.get("categoryId")
         if source_id not in (None, ""):
