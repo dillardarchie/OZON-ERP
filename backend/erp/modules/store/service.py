@@ -439,13 +439,16 @@ def resolve_store(session: Session, store_ref: Any) -> Store | None:
     ref = str(store_ref).strip()
     if not ref:
         return None
-    # 先按 Ozon 店铺 ID（字符串）匹配，这是老前端的语义
-    store = find_by_store_id(session, ref)
-    if store:
-        return store
-    if ref.isdigit():
-        return find_by_id(session, int(ref))
-    return None
+    # Typed local keys are never external references. Numeric strings may be either.
+    if type(store_ref) is int:
+        return find_by_id(session, store_ref)
+    if not isinstance(store_ref, str):
+        raise ValueError('店铺标识格式无效')
+    external = find_by_store_id(session, ref)
+    local = find_by_id(session, int(ref)) if ref.isdecimal() and int(ref) <= 2147483647 else None
+    if local and external and local.id != external.id:
+        raise ValueError('店铺标识有歧义，请使用本地店铺主键')
+    return external or local
 
 
 def find_all(
@@ -663,6 +666,9 @@ def get_store_credentials(session: Session, store_id: Any = None) -> tuple[str |
     """
     if store_id not in (None, ""):
         store = resolve_store(session, store_id)
+        # Legacy callers also pass an external number as int. Publishing supplies a Store.
+        if store is None and type(store_id) is int:
+            store = find_by_store_id(session, store_id)
     else:
         # 绑定即生效：优先 active，无 active 回退到任何配置了 client_id+api_key 的店铺，
         # 不因 auth_status 停留在 pending 而取不到凭证。
@@ -689,6 +695,10 @@ def get_store_credentials(session: Session, store_id: Any = None) -> tuple[str |
     if not store:
         return None, None
 
+    return credentials_for_store(store)
+
+
+def credentials_for_store(store: Store) -> tuple[str | None, str | None]:
     client_id = store.client_id or store.store_id
     api_key = decrypt_secret(store.api_key)
     if not client_id or not api_key:

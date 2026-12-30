@@ -14,8 +14,10 @@ def digest(value):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def freeze(session, product, store_id, *, historical=None):
+def freeze(session, product, store_id, *, historical=None, external_id=None):
     snapshot = {"version": 1, "productId": product["id"], "storeId": store_id}
+    if external_id is not None:
+        snapshot['externalStoreId'] = external_id
     for kind in ("sku", "image", "video"):
         selection = asdict(resolve(session, store_id, kind))
         snapshot[kind] = {**selection, "hash": digest(selection["config"])}

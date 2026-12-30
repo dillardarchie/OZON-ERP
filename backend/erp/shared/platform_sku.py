@@ -95,12 +95,13 @@ def valid_offer(value):
 
 def _variant_key(row):
     source = str(row.get('sourceSku') or row.get('source_sku') or row.get('sku') or '').strip()
-    for key in ('variantId', 'variant_id', 'skuId', 'sku_id', 'id', 'sourceId'):
-        if row.get(key) not in (None, ''):
-            return source, str(row[key])
+    identifier = next((str(row[key]) for key in ('variantId', 'variant_id', 'skuId', 'sku_id', 'id', 'sourceId')
+                       if row.get(key) not in (None, '')), '')
     traits = {key: row[key] for key in ('combo', 'attributes', 'specs', 'color', 'size', 'barcode')
               if row.get(key)}
-    return source, json.dumps(traits, sort_keys=True, separators=(',', ':')) if traits else ''
+    if traits:
+        identifier = json.dumps([identifier, traits], sort_keys=True, separators=(',', ':'))
+    return source, identifier
 
 
 def _offer_token(product, variant, source):
@@ -156,6 +157,10 @@ def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = Non
     used = set()
     # Allocate collision suffixes in canonical order, preserving the caller's display order.
     rows = [(_variant_key(row), row) for row in skus if isinstance(row, dict)]
+    if strict:
+        generated = [key for key, row in rows if not _manual_offer(row)]
+        if len(set(generated)) != len(generated):
+            raise ValueError('变体标识重复，请补充变体 ID、规格或独立手工货号')
     for (source, variant), sku in sorted(rows, key=lambda pair: pair[0]):
         if source and not sku.get("sourceSku"):
             sku["sourceSku"] = source

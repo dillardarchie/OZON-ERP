@@ -1,5 +1,7 @@
 """Guard local store offer ownership before queueing and before Ozon submission."""
-from sqlalchemy import select
+from sqlalchemy import delete, select
+
+from ...shared.platform_sku import valid_offer
 
 from ..online_products.models import OnlineProduct
 from ..store.models import Store
@@ -29,6 +31,10 @@ def historical_offers(progress):
         ids = source.get('offerIds')
         if isinstance(ids, list):
             codes.update(value for value in ids if isinstance(value, str) and value)
+        mapping = source.get('variantOffers')
+        if isinstance(mapping, list):
+            codes.update(row['offerId'] for row in mapping if isinstance(row, dict)
+                         and isinstance(row.get('offerId'), str))
         payload = source.get('payload') or {}
         items = payload.get('items') if isinstance(payload, dict) else payload
         if isinstance(items, list):
@@ -36,19 +42,76 @@ def historical_offers(progress):
     return codes
 
 
-def reserve(session, task, offers):
+def recover_variants(task, product, history):
+    """Only a complete historical mapping can identify multiple variants after edits."""
+    progress = task.progress or {}
+    diagnostics = progress.get('diagnostics') or {}
+    summary = diagnostics.get('summary') or {}
+    error = '历史货号缺失或变体映射不明确，请人工核对原发布记录'
+    counts = []
+    mapping = None
+    for source in (progress, diagnostics, summary):
+        for key in ('erpSkuCount', 'itemCount', 'item_count'):
+            if key in source:
+                value = str(source[key])
+                if not value.isdecimal():
+                    raise ValueError(error)
+                counts.append(int(value))
+        if 'variantOffers' in source:
+            if mapping is not None and mapping != source['variantOffers']:
+                raise ValueError(error)
+            mapping = source['variantOffers']
+    if not history or max(counts, default=0) > len(history) or not all(map(valid_offer, history)):
+        raise ValueError(error)
+    if not mapping:
+        # A merge summary can describe just the first offer, even for many variants.
+        if len(history) > 1 or (task.publish_mode in ('merge', 'variant', 'variants', 'group', 'grouped')
+                                and str(summary.get('erpSkuCount')) not in ('0', '1')):
+            raise ValueError(error)
+        return product
+    if not isinstance(mapping, list) or len(mapping) != len(history):
+        raise ValueError(error)
+    rows = product.get('skus') or product.get('skuList') or product.get('variants') or []
+    by_id = {str(row.get('variantId')): row for row in rows if isinstance(row, dict) and row.get('variantId')}
+    if len(by_id) != len(rows) or len(rows) != len(mapping):
+        raise ValueError(error)
+    restored = []
+    for entry in mapping:
+        if not isinstance(entry, dict):
+            raise ValueError(error)
+        row = by_id.pop(str(entry.get('variantId')), None)
+        code = entry.get('offerId')
+        if row is None or not valid_offer(code):
+            raise ValueError(error)
+        restored.append(dict(row, skuCode=code, offerId=code, offer_id=code))
+        restored[-1].pop('offerProvenance', None)
+    if {row['offerId'] for row in restored} != history:
+        raise ValueError(error)
+    return dict(product, skus=restored)
+
+
+def reserve(session, task, offers, *, external_id=None):
     """Caller commits before crossing the remote submission boundary."""
     if not task.store_id or not offers:
         raise ValueError('缺少店铺或货号，请核对发布记录')
-    check_store_offers(session, task.store_id, task.product_id, offers, queue=True)
+    check_store_offers(session, task.store_id, task.product_id, offers, queue=True, external_id=external_id)
     existing = set(session.scalars(select(OfferReservation.offer_id).where(
         OfferReservation.store_id == task.store_id, OfferReservation.offer_id.in_(offers))))
+    for code in offers & existing:
+        reservation = session.get(OfferReservation, (task.store_id, code))
+        reservation.task_id = task.id
     session.add_all(OfferReservation(store_id=task.store_id, offer_id=code,
                                      product_id=task.product_id, task_id=task.id)
                     for code in offers - existing)
 
 
-def check_store_offers(session, store_id, product_id, offers, *, queue=False):
+def release_never_submitted(session, task):
+    """Release only this task's offers after the caller proves no request was sent."""
+    session.execute(delete(OfferReservation).where(
+        OfferReservation.store_id == task.store_id, OfferReservation.task_id == task.id))
+
+
+def check_store_offers(session, store_id, product_id, offers, *, queue=False, external_id=None):
     if not session or not store_id or not offers:
         return
     if isinstance(store_id, str):
@@ -59,8 +122,9 @@ def check_store_offers(session, store_id, product_id, offers, *, queue=False):
         store_id = store.id
     if queue:
         # Serialize competing queue/retry decisions until the task snapshot is committed.
-        if session.scalar(select(Store.id).where(Store.id == store_id).with_for_update()) is None:
-            raise ValueError('目标店铺不存在')
+        actual = session.scalar(select(Store.store_id).where(Store.id == store_id).with_for_update())
+        if actual is None or (external_id is not None and external_id != actual):
+            raise ValueError('目标店铺不存在或店铺标识已变更')
 
     conflict = session.scalar(select(OfferReservation).where(
         OfferReservation.store_id == store_id, OfferReservation.offer_id.in_(offers),

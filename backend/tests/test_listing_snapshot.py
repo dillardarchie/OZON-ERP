@@ -275,6 +275,10 @@ def test_offer_reservation_migration_round_trip():
         revision.upgrade()
         assert inspect(conn).get_pk_constraint('offer_reservations')['constrained_columns'] == ['store_id', 'offer_id']
         sql("INSERT INTO offer_reservations(store_id,offer_id,product_id,task_id) VALUES (1,'123','p','old')")
+        with pytest.raises(RuntimeError, match='non-empty'):
+            revision.downgrade()
+        assert sql('SELECT offer_id FROM offer_reservations').scalar() == '123'
+        sql('DELETE FROM offer_reservations')
         revision.downgrade()
         assert not inspect(conn).has_table('offer_reservations')
         assert sql('SELECT id, progress FROM publish_tasks').one() == ('old', '{}')

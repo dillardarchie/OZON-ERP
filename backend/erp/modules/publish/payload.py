@@ -2970,11 +2970,12 @@ def _get_store_currency(session, store_id=None):
     """
     if session is None:
         return None
+    if store_id:
+        store = (store_service.find_by_id(session, store_id) if type(store_id) is int
+                 else store_service.resolve_store(session, store_id))
+        if store and store.currency:
+            return store.currency
     try:
-        if store_id:
-            store = store_service.resolve_store(session, store_id)
-            if store and store.currency:
-                return store.currency
         return store_service.get_default_currency(session)
     except Exception as e:
         _log(f'[币种] 查询店铺币种失败: {e}')
@@ -3579,6 +3580,11 @@ def build_items(product, price_offset=0, store_id=None, publish_mode=None, schem
     if schema is None and session is not None:
         schema = CategorySchema(session)
     from ..template.listing import offer_rule
+    if session and isinstance(store_id, str):
+        store = store_service.resolve_store(session, store_id)
+        if not store:
+            raise ValueError('目标店铺不存在')
+        store_id = store.id
     rule = offer_rule(session, store_id)
     product = copy.deepcopy(product)
     variants = prepare_store_offers(product, rule)

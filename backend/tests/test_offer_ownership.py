@@ -87,6 +87,7 @@ def test_same_store_conflict_before_queue_and_submit(db_session, offline):
     one, two = [catalog.create_product(db_session, dict(draft(pk), skus=[{'offerId': 'manual'}]))
                 for pk in ('first', 'second')]
     task, _ = service.create_task(db_session, one['id'], 1)
+    assert db_session.get(OfferReservation, (1, 'manual')).task_id == task.id
     with pytest.raises(ValueError, match='同店货号冲突'):
         service.create_task(db_session, two['id'], 1)
     with pytest.raises(ValueError, match='同店货号冲突'):
@@ -121,6 +122,7 @@ def test_offer_permutation_invariance(config):
     for rows in [
         [{'sourceSku': 'ABC123'}, {'sourceSku': 'XYZ456'}],
         [{'sourceSku': 'ABC123', 'variantId': v} for v in 'cab'],
+        [{'sourceSku': 'ABC123', 'sourceId': 'parent', 'combo': {'size': v}} for v in 'SML'],
         [{'sourceSku': '124', 'combo': {'size': size}} for size in 'SML'],
         [{'combo': {'size': size}} for size in 'SML'],
         [{'sku': '红12', 'id': n} for n in (4, 2, 7)],
@@ -235,3 +237,130 @@ def test_legacy_execute_takes_payload_before_draft(db_session, offline):
     assert task.listing_snapshot['singleOfferId'] == 'OLD'
     assert [item['offer_id'] for item in offline[1]] == ['OLD']
     assert db_session.get(OfferReservation, (1, 'OLD')).product_id == product['id']
+
+
+@pytest.mark.parametrize('ref, pk, external, currency', [('demo', 1, 'demo', 'CNY'), (1, 1, 'demo', 'CNY'), (2, 2, '1', 'RUB')])
+def test_canonical_store_through_submission(db_session, monkeypatch, ref, pk, external, currency):
+    queue, sent = [], []
+    monkeypatch.setattr(service.jobs, 'submit', lambda *args: queue.append(args[-1]))
+    monkeypatch.setattr(service.store_service, 'decrypt_secret', lambda value: value)
+
+    def submit(items, client_id, api_key):
+        sent.append((client_id, api_key, items[0]['currency_code'], items[0]['offer_id']))
+        return {'task_id': 'mock'}
+
+    monkeypatch.setattr(service.ozon_client, 'import_products', submit)
+    for i, name, cur in [(1, 'demo', 'CNY'), (2, '1', 'RUB')]:
+        rule = SkuRule(name=name, config={'mode': 'custom_prefix', 'prefix': f'S{i}'})
+        db_session.add_all([Store(id=i, store_id=name, alias=name, currency=cur,
+                                  client_id=f'client{i}', api_key=f'fake{i}'), rule])
+        db_session.flush()
+        db_session.add(StoreBinding(store_id=i, sku_id=rule.id))
+    catalog.create_product(db_session, draft('id_1234'))
+    db_session.commit()
+    with pytest.raises(ValueError, match='歧义'):
+        service.create_task(db_session, 'id_1234', '1')
+    task, record = service.create_task(db_session, 'id_1234', ref)
+    assert task.store_id == record.store_id == task.listing_snapshot['storeId'] == pk
+    assert task.listing_snapshot['externalStoreId'] == record.store_name == external
+    queue.pop()()
+    assert sent == [(f'client{pk}', f'fake{pk}', currency, f'S{pk}-OZ1234')]
+    assert db_session.get(OfferReservation, (pk, f'S{pk}-OZ1234')).task_id == task.id
+    assert db_session.get(OfferReservation, (3 - pk, f'S{pk}-OZ1234')) is None
+
+
+def test_store_reassigned_after_queue(db_session, offline):
+    product = catalog.create_product(db_session, draft('owner'))
+    task, _ = service.create_task(db_session, product['id'], 1)
+    db_session.get(Store, 1).store_id = 'other'
+    db_session.commit()
+    offline[0].pop()()
+    db_session.refresh(task)
+    assert '店铺标识已变更' in task.error and not offline[1]
+
+
+@pytest.mark.parametrize('failure', ['credentials', 'assembly', 'adapter'])
+def test_never_submitted_release_after_retries(db_session, offline, monkeypatch, failure):
+    for pk in ('owner', 'next'):
+        catalog.create_product(db_session, dict(draft(pk), skus=[{'offerId': '123'}]))
+    task, _ = service.create_task(db_session, 'owner', 1)
+    assert db_session.get(OfferReservation, (1, '123')).task_id == task.id
+
+    def fail(*args, **kwargs):
+        raise ValueError('pre-submit failure')
+
+    if failure == 'credentials':
+        monkeypatch.setattr(service, '_store_creds', lambda *_: ('', '', ''))
+    else:
+        monkeypatch.setattr(service, 'get_adapter' if failure == 'adapter' else '_prepare_product_for_publish', fail)
+    for attempt in range(3):
+        if attempt:
+            service.retry_task(db_session, task.id)
+            assert db_session.get(OfferReservation, (1, '123')).task_id == task.id
+        with pytest.raises(ValueError, match='同店货号冲突'):
+            service.create_task(db_session, 'next', 1)
+        offline[0].pop()()
+        db_session.refresh(task)
+        assert task.status == 'failed' and task.progress['neverSubmitted'] is True
+        assert db_session.get(OfferReservation, (1, '123')) is None
+    assert not offline[1]
+    assert service.create_task(db_session, 'next', 1)[0].status == 'pending'
+    db_session.delete(task)
+    db_session.commit()
+    assert db_session.get(OfferReservation, (1, '123')) is None
+
+
+@pytest.mark.parametrize('current', [[], ['s'], ['m', 's']])
+@pytest.mark.parametrize('payload', [False, True])
+def test_incomplete_legacy_merge_is_blocked(db_session, offline, current, payload):
+    rows = [{'variantId': variant, 'offerId': 'new-' + variant} for variant in current]
+    catalog.create_product(db_session, dict(draft('owner'), skus=rows))
+    progress = {'diagnostics': {'summary': {'offerIds': ['OLD'], 'erpSkuCount': 2, 'itemCount': 1}}}
+    if payload:
+        progress['payload'] = {'items': [{'offer_id': 'OLD', 'sources': [{'offer_id': 'OLD'}, {'offer_id': 'SECOND'}]}]}
+    task = PublishTask(id='old', product_id='owner', store_id=1, publish_mode='merge',
+                       status='published_with_errors', progress=progress)
+    db_session.add(task)
+    db_session.commit()
+    with pytest.raises(ValueError, match='人工核对'):
+        service.retry_task(db_session, task.id)
+    assert task.progress == progress and task.listing_snapshot is None and not offline[0]
+    for code in (['OLD', 'SECOND'] if payload else ['OLD']):
+        assert db_session.get(OfferReservation, (1, code)) is None
+        catalog.create_product(db_session, dict(draft(code), skus=[{'offerId': code}]))
+        with pytest.raises(ValueError, match='同店货号冲突'):
+            service.create_task(db_session, code, 1)
+
+
+def test_complete_historical_variant_mapping_reordered(db_session, offline):
+    rows = [{'variantId': v, 'offerId': 'new-' + v} for v in 'ms']
+    catalog.create_product(db_session, dict(draft('owner'), skus=rows))
+    mapping = [{'variantId': v, 'offerId': 'old-' + v} for v in 'sm']
+    task = PublishTask(id='old', product_id='owner', store_id=1, publish_mode='merge', status='failed',
+                       progress={'diagnostics': {'summary': {'variantOffers': mapping, 'erpSkuCount': 2}}})
+    db_session.add(task)
+    db_session.commit()
+    service.retry_task(db_session, task.id)
+    assert [(row['variantId'], row['offerId']) for row in task.listing_snapshot['variants']] == [('s', 'old-s'), ('m', 'old-m')]
+    assert all(db_session.get(OfferReservation, (1, row['offerId'])) for row in mapping)
+    offline[0].pop()()
+    assert {row['offer_id'] for row in offline[1][0]['sources']} == {'old-s', 'old-m'}
+
+
+def test_shared_parent_snapshot_and_payload_permutation(db_session, offline):
+    db_session.add(SkuRule(name='rule', is_default=True, config={'mode': 'custom_prefix', 'prefix': 'B'}))
+    db_session.flush()
+    expected = None
+    for order in permutations('SM'):
+        rows = [{'sourceSku': 'ABC123', 'sourceId': 'parent', 'combo': {'size': v}} for v in order]
+        product = dict(draft('owner'), skus=rows)
+        snapshot = listing_snapshot.freeze(db_session, product, 1)
+        offers = [row['offerId'] for row in snapshot['variants']]
+        assert [item['offer_id'] for item in service.build_items(product, session=db_session, store_id=1)] == offers
+        actual = dict(zip(order, offers))
+        assert len(set(offers)) == 2
+        if expected is None:
+            expected = actual
+        assert actual == expected
+    with pytest.raises(ValueError, match='变体标识重复'):
+        listing_snapshot.freeze(db_session, dict(product, skus=[rows[0], deepcopy(rows[0])]), 1)

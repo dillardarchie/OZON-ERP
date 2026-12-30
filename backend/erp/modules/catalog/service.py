@@ -111,8 +111,9 @@ def create_product(session: Session, data: dict[str, Any]) -> dict[str, Any]:
     return _product_to_dict(row)
 
 
-def find_by_id(session: Session, product_id: str) -> dict[str, Any] | None:
-    row = session.get(Product, str(product_id))
+def find_by_id(session: Session, product_id: str, *, for_update=False) -> dict[str, Any] | None:
+    # Publishing locks the product before taking the store's offer lock.
+    row = session.get(Product, str(product_id), with_for_update=for_update, populate_existing=for_update)
     return _product_to_dict(row) if row else None
 
 

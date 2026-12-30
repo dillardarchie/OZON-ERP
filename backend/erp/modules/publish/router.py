@@ -157,6 +157,17 @@ def update_record(record_id: int, body: dict[str,Any], session: Session=Depends(
     row=session.get(PublishRecord,record_id)
     if not row: raise HTTPException(status_code=404, detail='发布记录不存在')
     field_map={'productId':'product_id','storeId':'store_id','storeName':'store_name','sourceUrl':'source_url','sourceName':'source_name','sourceId':'source_id','publishTaskId':'publish_task_id','ozonProductId':'ozon_product_id','ozonTaskId':'ozon_task_id'}
+    for key in ('storeId', 'store_id'):
+        if key in body:
+            try:
+                store = service.store_service.resolve_store(session, body[key])
+            except ValueError as exc:
+                _error(exc)
+            if not store or (row.publish_task_id and store.id != row.store_id):
+                _error(ValueError('店铺不存在或与发布任务冲突'))
+            body[key] = store.id
+    if 'storeId' in body and 'store_id' in body and body['storeId'] != body['store_id']:
+        _error(ValueError('店铺标识冲突'))
     for key,value in body.items():
         col=field_map.get(key,key)
         if col in {'id','created_at','updated_at'}: continue
