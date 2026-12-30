@@ -240,4 +240,4 @@ def test_online_products_integration_migration_chain_is_linear_single_head():
     assert all_revs["0047_store_templates"] == "0046_catalog_category_sync"
     assert all_revs["0048_publish_listing_snapshot"] == "0047_store_templates"
     assert all_revs["0049_offer_reservations"] == "0048_publish_listing_snapshot"
-    assert heads == ["0049_offer_reservations"]
+    assert heads == ["0050_offer_reservation_claims"]

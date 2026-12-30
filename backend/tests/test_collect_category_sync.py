@@ -899,7 +899,7 @@ def test_category_sync_migration_0046_single_head():
     assert revisions["0047_store_templates"] == "0046_catalog_category_sync"
     assert revisions["0048_publish_listing_snapshot"] == "0047_store_templates"
     assert revisions["0049_offer_reservations"] == "0048_publish_listing_snapshot"
-    assert heads == ["0049_offer_reservations"]
+    assert heads == ["0050_offer_reservation_claims"]
 
 
 def test_selection_assets_to_catalog_triggers_category_sync(db_session, monkeypatch):

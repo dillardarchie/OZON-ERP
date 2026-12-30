@@ -284,3 +284,26 @@ def test_offer_reservation_migration_round_trip():
         assert sql('SELECT id, progress FROM publish_tasks').one() == ('old', '{}')
         revision.upgrade()
         assert inspect(conn).has_table('offer_reservations')
+
+
+def test_offer_reservation_claim_migration_preserves_multiple_owners():
+    path = Path(__file__).parents[1] / 'alembic/versions/0050_offer_reservation_claims.py'
+    spec = spec_from_file_location('reservation_claim_revision', path)
+    revision = module_from_spec(spec)
+    spec.loader.exec_module(revision)
+    with create_engine('sqlite://').begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        sql = conn.exec_driver_sql
+        sql('CREATE TABLE offer_reservations (store_id INTEGER, offer_id TEXT, product_id TEXT, task_id TEXT, PRIMARY KEY (store_id, offer_id))')
+        sql("INSERT INTO offer_reservations VALUES (1,'X','p','first')")
+        revision.upgrade()
+        assert sql('SELECT task_id FROM offer_reservation_claims').scalar() == 'first'
+        sql("INSERT INTO offer_reservation_claims(store_id,offer_id,task_id) VALUES (1,'X','second')")
+        with pytest.raises(RuntimeError, match='additional owners'):
+            revision.downgrade()
+        assert sql('SELECT count(*) FROM offer_reservation_claims').scalar() == 2
+        sql("DELETE FROM offer_reservation_claims WHERE task_id='second'")
+        revision.downgrade()
+        assert not inspect(conn).has_table('offer_reservation_claims')
+        assert sql('SELECT task_id FROM offer_reservations').scalar() == 'first'
+        revision.upgrade()
+        assert sql('SELECT task_id FROM offer_reservation_claims').scalar() == 'first'

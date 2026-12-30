@@ -5,7 +5,7 @@ from ...shared.platform_sku import valid_offer
 
 from ..online_products.models import OnlineProduct
 from ..store.models import Store
-from .models import OfferReservation, PublishTask
+from .models import OfferReservation, OfferReservationClaim, PublishTask
 
 
 def snapshot_offers(snapshot):
@@ -100,12 +100,24 @@ def reserve(session, task, offers, *, external_id=None):
     session.add_all(OfferReservation(store_id=task.store_id, offer_id=code,
                                      product_id=task.product_id, task_id=task.id)
                     for code in offers - existing)
+    existing_claims = set(session.scalars(select(OfferReservationClaim.offer_id).where(
+        OfferReservationClaim.store_id == task.store_id,
+        OfferReservationClaim.offer_id.in_(offers),
+        OfferReservationClaim.task_id == task.id)))
+    session.add_all(OfferReservationClaim(store_id=task.store_id, offer_id=code, task_id=task.id)
+                    for code in offers - existing_claims)
 
 
 def release_never_submitted(session, task):
-    """Release offers only when this task created their durable reservation."""
+    """Release this task's claim and preserve offers still claimed by other tasks."""
+    session.execute(delete(OfferReservationClaim).where(
+        OfferReservationClaim.store_id == task.store_id, OfferReservationClaim.task_id == task.id))
+    remaining = select(OfferReservationClaim.offer_id).where(
+        OfferReservationClaim.store_id == task.store_id,
+        OfferReservationClaim.offer_id == OfferReservation.offer_id).exists()
     session.execute(delete(OfferReservation).where(
-        OfferReservation.store_id == task.store_id, OfferReservation.task_id == task.id))
+        OfferReservation.store_id == task.store_id,
+        ~remaining))
 
 
 def lock_store(session, store_id, *, external_id=None):

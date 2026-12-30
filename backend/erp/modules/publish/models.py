@@ -62,3 +62,12 @@ class OfferReservation(Base):
     product_id: Mapped[str] = mapped_column(String(32))
     task_id: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class OfferReservationClaim(Base):
+    """One durable claim per queued task, including ambiguous submissions."""
+    __tablename__ = 'offer_reservation_claims'
+    store_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    offer_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

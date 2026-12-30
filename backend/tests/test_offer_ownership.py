@@ -6,7 +6,7 @@ import pytest
 from erp.modules.catalog import normalize, service as catalog
 from erp.modules.online_products.models import OnlineProduct
 from erp.modules.publish import listing_snapshot, service
-from erp.modules.publish.models import OfferReservation, PublishTask
+from erp.modules.publish.models import OfferReservation, OfferReservationClaim, PublishTask
 from erp.shared.platform_sku import OfferRule, prepare_store_offers, valid_offer
 from erp.modules.store.models import Store
 from erp.modules.template.models import SkuRule, StoreBinding
@@ -346,6 +346,36 @@ def test_ambiguous_submission_reservation_survives_task_replacement_and_retry(db
     assert db_session.get(OfferReservation, (1, '123')).task_id == original_id
     with pytest.raises(ValueError, match='同店货号冲突'):
         service.create_task(db_session, 'next', 1)
+
+
+def test_never_submitted_cleanup_preserves_another_queued_tasks_claim(db_session, offline, monkeypatch):
+    for pk in ('shared', 'other'):
+        catalog.create_product(db_session, dict(draft(pk), skus=[{'offerId': 'X'}]))
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError('submission outcome unknown')
+
+    monkeypatch.setattr(service.ozon_client, 'import_products', timeout)
+    first, _ = service.create_task(db_session, 'shared', 1)
+    second, _ = service.create_task(db_session, 'shared', 1)
+    assert db_session.query(OfferReservationClaim).filter_by(store_id=1, offer_id='X').count() == 2
+
+    offline[0][1]()
+    db_session.refresh(second)
+    assert second.progress['neverSubmitted'] is False
+    db_session.delete(second)
+    db_session.commit()
+
+    monkeypatch.setattr(service, '_store_creds', lambda *_: ('', '', ''))
+    offline[0][0]()
+    db_session.refresh(first)
+    assert first.progress['neverSubmitted'] is True
+    reservation = db_session.get(OfferReservation, (1, 'X'))
+    assert reservation is not None and reservation.task_id == first.id
+    claim = db_session.get(OfferReservationClaim, (1, 'X', second.id))
+    assert claim is not None
+    with pytest.raises(ValueError, match='同店货号冲突'):
+        service.create_task(db_session, 'other', 1)
 
 
 @pytest.mark.parametrize('current', [[], ['s'], ['m', 's']])
