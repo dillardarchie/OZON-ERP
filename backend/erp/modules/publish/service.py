@@ -286,12 +286,13 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     必填预填 →（预填后再匹配一次字典值）→ 组装 → 校验。
     """
     from ..template.listing import offer_rule
-    from ...shared.platform_sku import prepare_store_offers
+    from ...shared.platform_sku import prepare_store_offers, single_offer_id
     from ..media import images as media_images
 
     rule = None
     if snapshot is not None:
         listing_snapshot.verify(snapshot, product["id"], store_id)
+        single_offer = snapshot.get("singleOfferId")
         image = snapshot["image"]
         tpl_config = copy.deepcopy(image["config"]) if image["apply"] else None
         tpl_name = image["name"] if tpl_config else ""
@@ -305,7 +306,8 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
         rule = offer_rule(session, store_id)
         if tpl_config or rule:
             product = copy.deepcopy(product)
-        prepare_store_offers(product, rule)
+        variants = prepare_store_offers(product, rule)
+        single_offer = None if variants else single_offer_id(product, rule)
 
     # 自动信息补全：如果商品仅有单张主图、缺少描述或标签，自动拉取买家前台全量多模态数据
     cur_images = product.get('images') or []
@@ -461,7 +463,7 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     product['_characteristicsPrepared'] = True
 
     items = payload_assembly.build_ozon_product_items(
-        product, store_id=store_id, publish_mode=publish_mode, schema=schema
+        product, store_id=store_id, publish_mode=publish_mode, schema=schema, single_offer=single_offer
     )
     # 回写最终归一化属性与 characteristics，修复“上架后编辑页为空”
     try:

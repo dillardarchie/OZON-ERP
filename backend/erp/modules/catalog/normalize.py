@@ -166,7 +166,7 @@ def clean_marketplace_product(product_data: dict[str, Any]) -> dict[str, Any]:
         sku["images"] = list(dict.fromkeys(str(url).strip() for url in sku_images if str(url).strip().startswith(("http://", "https://"))))
         clean_skus.append(sku)
     product_data["skus"] = clean_skus
-    ensure_platform_sku_codes(product_data, strict=True)
+    ensure_platform_sku_codes(product_data, strict=True, marketplace=True)
     clean_skus = product_data["skus"]
     product_data["skuList"] = json.loads(json.dumps(clean_skus, ensure_ascii=False))
     product_data["variants"] = json.loads(json.dumps(clean_skus, ensure_ascii=False))

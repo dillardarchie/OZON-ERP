@@ -22,7 +22,7 @@ from typing import Any
 
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
-from ...shared.platform_sku import ensure_platform_sku_codes, make_platform_offer_id, prepare_store_offers, valid_offer
+from ...shared.platform_sku import ensure_platform_sku_codes, make_platform_offer_id, prepare_store_offers, single_offer_id, valid_offer
 from ..catalog import tags as catalog_tags
 from ..category import service as category_service
 from ..store import service as store_service
@@ -3028,7 +3028,7 @@ def _characteristic_is_represented(title, attrs):
     return False
 
 
-def build_ozon_product_item(product, store_id=None, schema=None, currency_code=None):
+def build_ozon_product_item(product, store_id=None, schema=None, currency_code=None, *, single_offer=None):
     """将本地商品数据组装为 Ozon /v3/product/import 要求的 item 格式（旧 1964-2054）。"""
     schema = _resolve_schema(schema)
     _normalize_product_category_ids(product)
@@ -3187,9 +3187,7 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
     attribute_conflicts: list[dict[str, Any]] = []
     item = {
         'name': cleaned_title,
-        'offer_id': first_sku_code or make_platform_offer_id(
-            product.get('sku') or product.get('sourceSku') or product.get('id') or 'ITEM'
-        ),
+        'offer_id': first_sku_code or single_offer or single_offer_id(product),
         'description_category_id': product.get('descriptionCategoryId'),
         'type_id': product.get('typeId'),
         'price': price_str,
@@ -3354,7 +3352,7 @@ def _merge_source_attrs_to_item(item):
     return item
 
 
-def build_ozon_product_items(product, store_id=None, publish_mode=None, schema=None, currency_code=None):
+def build_ozon_product_items(product, store_id=None, publish_mode=None, schema=None, currency_code=None, *, single_offer=None):
     """Build one or many Ozon import items from one ERP product（旧 2173-2205）。"""
     schema = _resolve_schema(schema)
     if isinstance(product, dict) and product.get('characteristics') and not product.get('_characteristicsPrepared'):
@@ -3372,7 +3370,8 @@ def build_ozon_product_items(product, store_id=None, publish_mode=None, schema=N
     ensure_platform_sku_codes(product)
     skus = _valid_skus(product)
     if not skus or not _should_split_sku_items(product, publish_mode):
-        item = build_ozon_product_item(product, store_id=store_id, schema=schema, currency_code=currency_code)
+        item = build_ozon_product_item(product, store_id=store_id, schema=schema, currency_code=currency_code,
+                                       single_offer=single_offer)
         _merge_source_attrs_to_item(item)
         return [item]
 
@@ -3582,11 +3581,12 @@ def build_items(product, price_offset=0, store_id=None, publish_mode=None, schem
     from ..template.listing import offer_rule
     rule = offer_rule(session, store_id)
     product = copy.deepcopy(product)
-    prepare_store_offers(product, rule)
+    variants = prepare_store_offers(product, rule)
     _apply_price_offset(product, price_offset)
     return build_ozon_product_items(
         product,
         store_id=store_id,
         publish_mode=publish_mode,
         schema=schema,
+        single_offer=None if variants else single_offer_id(product, rule),
     )

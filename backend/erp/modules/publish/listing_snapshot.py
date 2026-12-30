@@ -4,7 +4,7 @@ from dataclasses import asdict
 import hashlib
 import json
 
-from ...shared.platform_sku import OfferRule, is_generated, prepare_store_offers
+from ...shared.platform_sku import OfferRule, is_generated, prepare_store_offers, single_offer_id
 from ..media import images
 from ..template.listing import resolve
 
@@ -26,6 +26,8 @@ def freeze(session, product, store_id):
     rule = OfferRule.model_validate(config) if config else None
     variants = prepare_store_offers(deepcopy(product), rule)
     snapshot["variants"] = variants
+    if not variants:
+        snapshot["singleOfferId"] = single_offer_id(product, rule)
     snapshot["warnings"] = [
         f"变体 {index} 保留手工或来源未知的历史货号"
         for index, row in enumerate(variants, 1) if isinstance(row, dict) and not is_generated(row)

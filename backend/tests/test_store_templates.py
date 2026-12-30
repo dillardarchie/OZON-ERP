@@ -91,10 +91,10 @@ def test_collection_bound_rule_preserves_manual(client):
     product = {'platform': '1688', 'title': 'test', 'storeId': 1,
                'skus': [{'sku': 'A1'}, {'sku': 'A2', 'skuCode': 'manual'}]}
     data = client.post('/api/products/collect', json=product).json()
-    assert [x['offerId'] for x in data['skus']] == ['OZ1', 'manual']
+    assert [x['offerId'] for x in data['skus']] == ['A1', 'manual']
     assert client.delete(ROOT + '/stores/1/sku').is_success
     saved = client.put('/api/products/' + data['id'], json={'title': 'updated'}).json()
-    assert [x['skuCode'] for x in saved['skus']] == ['OZ1', 'manual']
+    assert [x['skuCode'] for x in saved['skus']] == ['A1', 'manual']
 
 
 def test_image_slot_and_legacy_global(client, db_session, monkeypatch):

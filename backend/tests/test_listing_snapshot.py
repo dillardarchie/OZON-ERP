@@ -33,13 +33,13 @@ def test_frozen_settings_replay_and_cross_store(api_client, db_session, monkeypa
         'images': ['https://img.example/a.jpg'], 'descriptionCategoryId': 17028741, 'typeId': 92851,
         'skus': [{'sku': 'R12', 'price': 1200, 'stock': 2}],
     }).json()
-    assert product['skus'][0]['offerProvenance'] == {'origin': 'generated', 'value': 'OZ12'}
+    assert product['skus'][0]['offerProvenance'] == {'origin': 'generated', 'value': 'R12'}
     # The legacy Collect editor submits a fresh row without the internal provenance.
     edited = dict(product['skus'][0], stock=3)
     del edited['offerProvenance']
     product = api_client.put('/api/products/' + product['id'], json={'skus': [edited]}).json()
-    assert product['skus'][0]['offerProvenance']['value'] == 'OZ12'
-    for store_id, expected in [(1, 'OZ12'), (2, 'B-R12')]:
+    assert product['skus'][0]['offerProvenance']['value'] == 'R12'
+    for store_id, expected in [(1, 'R12'), (2, 'B-R12')]:
         items = service.build_items(product, session=session, store_id=store_id)
         assert items[0]['offer_id'] == expected
     queue, submitted, applied = [], [], []
@@ -85,7 +85,7 @@ def test_frozen_settings_replay_and_cross_store(api_client, db_session, monkeypa
     assert task.ozon_task_id == 'mock'
     assert submitted == ['B-R12', 'B-R12'] and applied == [('frozen', 'mark')] * 2
     assert task.listing_snapshot == frozen
-    assert catalog.find_by_id(session, product['id'])['skus'][0]['offerId'] == 'OZ12'
+    assert catalog.find_by_id(session, product['id'])['skus'][0]['offerId'] == 'R12'
     frozen['image']['config'] = None
     with pytest.raises(ValueError, match='快照'):
         listing_snapshot.verify(frozen, product['id'], 2)
@@ -177,3 +177,86 @@ def test_snapshot_migration_round_trip():
         assert [col['name'] for col in inspect(conn).get_columns('publish_tasks')] == ['id', 'progress']
         assert sql('SELECT id, progress FROM publish_tasks').one() == ('old', '{}')
         revision.upgrade()
+
+
+@pytest.mark.parametrize('direct', [True, False], ids=['selection-direct', 'ordinary'])
+def test_top_level_sku_frozen_through_submit(db_session, monkeypatch, direct):
+    from datetime import datetime, timezone
+    from erp.modules.selection import service as selection
+    from erp.modules.selection.models import SelectionAsset
+
+    session = db_session
+    rule = SkuRule(name='shop B', config={'mode': 'custom_prefix_source_sku', 'prefix': 'B'})
+    session.add_all([Store(id=1, store_id='A'), Store(id=2, store_id='B'), rule])
+    session.flush()
+    binding = StoreBinding(store_id=2, sku_id=rule.id)
+    session.add(binding)
+    queue, submitted = [], []
+    monkeypatch.setattr(service.jobs, 'submit', lambda *args: queue.append(args[-1]))
+    monkeypatch.setattr(service, '_store_creds', lambda *_: ('test', 'test', 'B'))
+    monkeypatch.setattr('erp.shared.ozon_enricher.fetch_product_full_detail', lambda *_: {})
+
+    def submit(items, **kwargs):
+        submitted.extend(items)
+        return {'task_id': 'mock'}
+
+    monkeypatch.setattr(service.ozon_client, 'import_products', submit)
+    url = 'https://img.example/r12.jpg'
+    if direct:
+        session.add(SelectionAsset(id='a', task_name='direct', competitor_sku='R12', title='Single',
+                                   image_url=url, current_price_rub=1200, observed_at=datetime.now(timezone.utc)))
+        session.flush()
+        result = selection.assets_publish(session, ['a'], store_id=2, enrich=False)
+        assert result['errors'] == []
+        task = session.get(service.PublishTask, result['taskIds'][0])
+    else:
+        product = catalog.create_product(session, {'title': 'Single', 'sku': 'R12', 'price': 1200, 'images': [url]})
+        task, _ = service.create_task(session, product['id'], 2)
+    shared = catalog.find_by_id(session, task.product_id)
+    assert not shared['skus'] and task.listing_snapshot['singleOfferId'] == 'B-R12'
+    assert service.build_items(shared, session=session, store_id=1)[0]['offer_id'] == 'OZ12'
+    assert service.build_items(shared, session=session, store_id=2)[0]['offer_id'] == 'B-R12'
+    binding.sku_id = None
+    catalog.update_product(session, task.product_id, {'descriptionCategoryId': 17028741, 'typeId': 92851})
+    session.commit()
+    queue.pop()()
+    session.expire_all()
+    assert task.ozon_task_id == 'mock', task.error
+    assert [item['offer_id'] for item in submitted] == ['B-R12']
+    assert 'sources' not in submitted[0]
+    saved = catalog.find_by_id(session, task.product_id)
+    assert saved['sku'] == 'R12' and saved['offerId'] == shared['offerId'] and not saved['skus']
+
+
+@pytest.mark.parametrize('key', ['sku', 'sourceSku'])
+def test_marketplace_legacy_unbound_independent_products(db_session, key):
+    # v1.6.20 (1c7053b2) used the 1688 sku itself before falling back to OZ + digits.
+    from erp.modules.catalog import normalize
+
+    offers = []
+    for source in ('R12', 'B12'):
+        draft = {'platform': '1688', 'title': source, 'skus': [{key: source}]}
+        for _ in range(2):
+            normalize.clean_marketplace_product(draft)
+            assert draft['skus'][0]['offerId'] == source
+        product = catalog.create_product(db_session, draft)
+        for _ in range(2):
+            frozen = listing_snapshot.freeze(db_session, product, 1)
+            assert frozen['variants'][0]['offerId'] == source
+            offers.append(service.build_items(product, session=db_session, store_id=1)[0]['offer_id'])
+    assert offers == ['R12', 'R12', 'B12', 'B12']
+
+
+def test_unbound_no_source_preserves_code_generated_before_id(db_session):
+    from erp.modules.catalog import normalize
+
+    product = {'title': 'example', 'skus': [{}]}
+    normalize.normalize_publish_fields(product)
+    expected = 'OZ8432559198018176091'
+    assert product['skus'][0]['offerId'] == expected
+    product['id'] = 'id_1234'
+    for _ in range(2):
+        normalize.normalize_publish_fields(product)
+        assert listing_snapshot.freeze(db_session, product, 1)['variants'][0]['offerId'] == expected
+        assert service.build_items(product, session=db_session, store_id=1)[0]['offer_id'] == expected
+        assert product['skus'][0]['skuCode'] == expected

@@ -87,18 +87,25 @@ def valid_offer(value):
             and value.isascii() and value.isprintable())
 
 
+def single_offer_id(product, rule=None):
+    """Selection imports use top-level sku. Their offerId is a sourcing reference."""
+    source = str(product.get("sku") or product.get("sourceSku") or "").strip()
+    base = make_platform_offer_id(source or product.get("id") or "ITEM")
+    return rule.format_code(base, source, 1) if rule and source else base
+
+
 def prepare_store_offers(product, rule):
     """Apply rules only on a publication copy, reserving manual and unmarked legacy IDs."""
     rows = product.get("skus") or product.get("skuList") or product.get("variants") or []
     for sku in rows:
-        if isinstance(sku, dict) and is_generated(sku):
+        if rule and isinstance(sku, dict) and is_generated(sku):
             for key in OFFER_KEYS:
                 if key in sku:
                     sku[key] = ""
     return ensure_platform_sku_codes(product, rule=rule, strict=True)
 
 
-def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = None, strict=False):
+def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = None, strict=False, marketplace=False):
     """Reserve later manual codes before filling gaps. Keep now for legacy callers."""
     skus = product.get("skus") or product.get("skuList") or product.get("variants") or []
     if not isinstance(skus, list):
@@ -134,6 +141,11 @@ def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = Non
             base = make_platform_offer_id(source or sku.get("skuCode") or sku.get("offerId") or str(int(fallback, 16)))
             custom = rule and rule.mode != "system_default"
             code = rule.format_code(base, source, 1) if custom else base
+            # Marketplace collection historically used the raw SKU as the initial offer.
+            if marketplace:
+                legacy = str(sku.get("sku") or source).strip()
+                if valid_offer(legacy) and legacy not in reserved and legacy not in used:
+                    code = legacy
             suffix = 1
             while code in reserved or code in used:
                 suffix += 1
