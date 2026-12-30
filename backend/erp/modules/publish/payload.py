@@ -2832,6 +2832,12 @@ def build_ozon_skus(skus, sku_attrs, product=None, schema=None):
         if old_price:
             source['old_price'] = str(old_price)
 
+        min_price = sku.get('minPrice')
+        if min_price in (None, ''):
+            min_price = sku.get('min_price')
+        if min_price not in (None, ''):
+            source['min_price'] = str(min_price)
+
         barcode = sku.get('barcode', '')
         if barcode:
             source['barcode'] = barcode

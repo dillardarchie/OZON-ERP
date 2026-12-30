@@ -17,6 +17,7 @@ from services.publish_service import (
     prefill_required_attributes,
     validate_ozon_product_items,
 )
+from erp.modules.publish.payload import build_ozon_skus as build_erp_ozon_skus
 
 
 def _product(skus):
@@ -41,6 +42,20 @@ def _product(skus):
 
 
 class PublishPayloadTests(unittest.TestCase):
+    def test_variant_barcode_and_minimum_price_map_to_the_same_ozon_source(self):
+        sources = build_erp_ozon_skus([
+            {
+                'skuCode': 'OZ204152133',
+                'barcode': '490000000001',
+                'minPrice': 12.5,
+                'price': 20,
+            },
+        ], [], {})
+
+        self.assertEqual('OZ204152133', sources[0]['offer_id'])
+        self.assertEqual('490000000001', sources[0]['barcode'])
+        self.assertEqual('12.5', sources[0]['min_price'])
+
     def test_video_cover_and_description_videos_are_assembled_for_every_sku_item(self):
         product = _product([
             {'skuCode': 'VIDEO-1', 'price': 100},

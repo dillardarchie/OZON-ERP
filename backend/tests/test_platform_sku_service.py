@@ -49,7 +49,59 @@ class PlatformSkuServiceTests(unittest.TestCase):
 
         self.assertEqual('204152133', skus[0]['sourceSku'])
         self.assertTrue(skus[0]['skuCode'].isalnum())
-        self.assertTrue(skus[0]['skuCode'].startswith('SKU204152133'))
+        self.assertTrue(skus[0]['skuCode'].startswith('OZ204152133'))
+
+
+    def test_generates_ascii_letter_digit_codes_and_preserves_numeric_source_body(self):
+        product = {
+            'id': 'product-1',
+            'sourceName': '中文标题',
+            'skus': [
+                {'sourceSku': '竞品-204152133'},
+                {'sourceSku': '竞品-204152133'},
+                {'sourceSku': 'SKU-A'},
+                {},
+            ],
+        }
+
+        skus = ensure_platform_sku_codes(product, now=datetime(2026, 7, 12, 9, 30))
+
+        codes = [sku['skuCode'] for sku in skus]
+        self.assertEqual(4, len(set(codes)))
+        self.assertEqual('OZ204152133', codes[0])
+        self.assertTrue(all(code.isascii() and code.isalnum() for code in codes))
+        self.assertTrue(all(code.startswith('OZ') for code in codes))
+        self.assertEqual([code for code in codes], [sku['offerId'] for sku in skus])
+
+    def test_preserves_existing_user_offer_id_barcode_and_source_sku(self):
+        product = {
+            'skus': [{
+                'skuCode': 'Manual-Offer-01',
+                'offerId': 'Manual-Offer-01',
+                'sourceSku': 'SOURCE-200',
+                'sku': 'OZON-SKU-999',
+                'barcode': '490000000001',
+            }],
+        }
+
+        ensure_platform_sku_codes(product)
+
+        self.assertEqual('Manual-Offer-01', product['skus'][0]['skuCode'])
+        self.assertEqual('Manual-Offer-01', product['skus'][0]['offerId'])
+        self.assertEqual('OZON-SKU-999', product['skus'][0]['sku'])
+        self.assertEqual('SOURCE-200', product['skus'][0]['sourceSku'])
+        self.assertEqual('490000000001', product['skus'][0]['barcode'])
+
+
+    def test_reserves_manual_codes_and_bounds_numeric_suffixes(self):
+        product = {'skus': [{'sku': '7' * 48}, {'sku': '7' * 48}, {'skuCode': 'OZ' + '7' * 48},
+                            {'sku': '8' * 60}, {'sku': '１２３'}]}
+        rows = ensure_platform_sku_codes(product)
+        codes = [row['offerId'] for row in rows]
+        self.assertEqual(codes[2], 'OZ' + '7' * 48)
+        self.assertEqual(len(set(codes)), 5)
+        self.assertTrue(all(code.isascii() and len(code) <= 50 for code in codes))
+        self.assertEqual(codes, [row['offerId'] for row in ensure_platform_sku_codes(product)])
 
 
 if __name__ == '__main__':

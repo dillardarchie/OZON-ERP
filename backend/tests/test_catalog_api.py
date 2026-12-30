@@ -49,6 +49,42 @@ def test_product_list_stats_update_and_batch(api_client):
     assert api_client.post("/api/products/batch/delete", json={"ids": ids[:2]}).json()["deleted"] == 2
 
 
+def test_sku_offer_barcode_and_min_price_round_trip_independently(api_client):
+    product = api_client.post("/api/products/collect", json={
+        "title": "Variant fields",
+        "platform": "ozon",
+        "skus": [{
+            "sourceSku": "source-204152133",
+            "sku": "ozon-sku-55",
+            "barcode": "490000000001",
+            "minPrice": 12.5,
+            "price": 20,
+            "combo": {},
+        }],
+    }).json()
+    sku = product["skus"][0]
+    assert sku["skuCode"] == "OZ204152133"
+    assert sku["sku"] == "ozon-sku-55"
+
+    updated = api_client.put(f"/api/products/{product['id']}", json={
+        "skus": [
+            sku,
+            {
+                "skuCode": "OZ2041521332",
+                "offerId": "OZ2041521332",
+                "barcode": "490000000002",
+                "minPrice": 8.25,
+                "price": 15,
+                "combo": {},
+            },
+        ],
+    }).json()
+    reloaded = api_client.get(f"/api/products/{product['id']}").json()["skus"]
+    assert [row["barcode"] for row in reloaded] == ["490000000001", "490000000002"]
+    assert [row["minPrice"] for row in reloaded] == [12.5, 8.25]
+    assert [row["offerId"] for row in reloaded] == ["OZ204152133", "OZ2041521332"]
+
+
 def test_rich_content_synchronized_with_attribute(api_client):
     rich = {"content": [{"widgetName": "raTextBlock", "text": {"items": [{"content": "正文"}]}}]}
     product = api_client.post("/api/products/collect", json={"title": "富内容商品", "platform": "ozon", "contentEvidence": {"mode": "rich_content"}, "richContent": rich}).json()

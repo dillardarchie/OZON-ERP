@@ -7,10 +7,14 @@ interface SkuRow {
   sourcePrice: number
   price: number
   oldPrice: number
+  barcode?: string
+  minPrice?: number | string
+  skuCode?: string
 }
 
 interface LegacyCollectApi {
   generateSkuTable: () => void
+  addSkuVariantRow: () => void
   collectSkuTableData: () => SkuRow[]
   collectEditFormToProduct: (product: Record<string, unknown>, opts?: { skipValidation?: boolean }) => void
 }
@@ -40,7 +44,7 @@ function loadLegacyCollect(): LegacyCollectApi {
     'Router',
     'console',
     'calcPriceFromSource',
-    `${code}\n;return { generateSkuTable, collectSkuTableData, collectEditFormToProduct };`,
+    `${code}\n;return { generateSkuTable, addSkuVariantRow, collectSkuTableData, collectEditFormToProduct };`,
   )
   return factory(
     window,
@@ -91,6 +95,7 @@ const REPORTED_PRODUCT = {
 
 beforeAll(() => {
   legacy = loadLegacyCollect()
+
 })
 
 beforeEach(() => {
@@ -178,5 +183,30 @@ describe('legacy collect.js 编辑器售价默认值（列表=编辑=发布一�
 
     expect(inputValue('#skuTableWrap input[data-sku-price="0"]')).toBe('59.06')
     expect(inputValue('#skuTableWrap input[data-sku-old-price="0"]')).toBe('')
+  })
+  it('preserves barcode and minimum price per SKU and adds an editor row', () => {
+    const product: Record<string, unknown> = {
+      ...REPORTED_PRODUCT,
+      skus: [{ combo: {}, skuCode: 'OZ1001', sku: 'external', sourceSku: 'original', barcode: '490000000001', minPrice: 12.5, price: 20 }],
+      skuAttrs: [],
+    }
+    renderForProduct(product)
+
+    expect(inputValue('#skuTableWrap input[data-sku-barcode="0"]')).toBe('490000000001')
+    expect(inputValue('#skuTableWrap input[data-sku-min-price="0"]')).toBe('12.5')
+    legacy.addSkuVariantRow()
+
+    const minimumInputs = Array.from(document.querySelectorAll<HTMLInputElement>('#skuTableWrap input[data-sku-min-price]'))
+    const barcodeInputs = Array.from(document.querySelectorAll<HTMLInputElement>('#skuTableWrap input[data-sku-barcode]'))
+    expect(minimumInputs).toHaveLength(2)
+    expect(barcodeInputs).toHaveLength(2)
+    minimumInputs[1].value = '8.25'
+    barcodeInputs[1].value = '490000000002'
+
+    const saved = legacy.collectSkuTableData()
+    expect(saved).toHaveLength(2)
+    expect(saved.map(row => row.barcode)).toEqual(['490000000001', '490000000002'])
+    expect(saved.map(row => row.minPrice)).toEqual([12.5, 8.25])
+    expect(saved[0]).toMatchObject({ skuCode: 'OZ1001', offerId: 'OZ1001', sku: 'external', sourceSku: 'original' })
   })
 })

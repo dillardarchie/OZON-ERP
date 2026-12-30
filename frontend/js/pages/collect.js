@@ -1136,7 +1136,7 @@ async function editProduct(id, opts = {}) {
               <div class="maoz-section-header flex items-center justify-between">
                 <div class="flex items-center gap-3">
                   <h2 class="maoz-section-title">变体设置</h2>
-                  <button type="button" class="maoz-btn-primary-outline-sm" onclick="showAddSkuAttrDialog()">
+                  <button type="button" class="maoz-btn-primary-outline-sm" onclick="addSkuVariantRow()">
                     <i data-lucide="plus" style="width:13px;height:13px;"></i> 添加变体
                   </button>
                 </div>
@@ -1968,6 +1968,19 @@ function onSkuTemplateChange(value) {
 function addSkuAttr(defaultName) {
   window._skuAttrs.push({ name: defaultName || '', values: [] });
   renderSkuAttrs();
+}
+
+function addSkuVariantRow() {
+  const product = window._editingProduct;
+  if (!product) return;
+  product.skus = collectSkuTableData();
+  product.skus.push({
+    title: product.title || `SKU ${product.skus.length + 1}`, combo: {},
+    sourcePrice: '', price: '', oldPrice: '', stock: '', weight: '',
+    length: '', width: '', height: '', skuCode: '', barcode: '', minPrice: '',
+    isManualVariant: true, images: [],
+  });
+  generateSkuTable();
 }
 
 /** 删除销售属性 */
@@ -2891,7 +2904,7 @@ function generateSkuTable() {
   // Ozon collection already provides authoritative SKU combinations. Rebuilding
   // those rows as a Cartesian product creates variants that never existed.
   const savedOzonSkus = window._editingProduct?.platform === 'ozon' && Array.isArray(window._editingProduct?.skus)
-    ? window._editingProduct.skus : [];
+    ? window._editingProduct.skus.filter(sku => !sku?.isManualVariant) : [];
   const savedOzonCombos = savedOzonSkus
     .map(sku => sku?.combo && typeof sku.combo === 'object' ? { ...sku.combo } : null)
     .filter(combo => combo && Object.keys(combo).length > 0);
@@ -2904,6 +2917,9 @@ function generateSkuTable() {
       return true;
     });
   }
+
+  const manualSkuRows = (window._editingProduct?.skus || []).filter(sku => sku?.isManualVariant);
+  manualSkuRows.forEach(sku => combos.push(sku.combo && typeof sku.combo === 'object' ? { ...sku.combo } : {}));
 
   // 限制最多 50 个 SKU
   if (combos.length > 50) {
@@ -3061,7 +3077,9 @@ function generateSkuTable() {
     { name: '库存', batch: true, field: 'stock', unit: '' },
     { name: '包裹重量', batch: true, field: 'weight', unit: 'g' },
     { name: '包裹尺寸', batch: true, field: 'dims', unit: 'cm' },
-    { name: '平台SKU', batch: false, auto: true },
+    { name: '货号 / Offer ID', batch: false, auto: true },
+    { name: '条形码', batch: false },
+    { name: '最低价', batch: true, field: 'min-price', unit: currencySymbol },
     { name: '操作', batch: false },
   ];
 
@@ -3094,7 +3112,15 @@ function generateSkuTable() {
           const comboFallbackKey = pairs.map(p => p.split(':')[1]).join('||');
           // Ozon 类目属性会异步重载，颜色名称可能由销售属性变为信息属性，
           // 导致组合指纹变化。行数一致时按原始 Ozon SKU 顺序回退，避免价格/库存丢失。
-          const savedSku = savedSkuMap[comboKey]
+          const indexedSavedSku = savedSkus[i];
+          const indexedCombo = indexedSavedSku?.combo || {};
+          const indexedPairs = Object.keys(indexedCombo)
+            .filter(k => indexedCombo[k] !== '' && indexedCombo[k] !== null && indexedCombo[k] !== undefined)
+            .map(k => `${k}:${indexedCombo[k]}`)
+            .sort();
+          const indexedComboKey = indexedPairs.join('||') || '__single__';
+          const savedSku = (indexedComboKey === comboKey ? indexedSavedSku : undefined)
+            || savedSkuMap[comboKey]
             || (comboFallbackKey ? savedSkuFallbackMap[comboFallbackKey] : undefined)
             || (savedSkus.length === combos.length ? savedSkus[i] : undefined)
             || {};
@@ -3123,6 +3149,8 @@ function generateSkuTable() {
           const width = savedSku.width || window._editingProduct?.width || '';
           const height = savedSku.height || window._editingProduct?.height || '';
           const skuCode = savedSku.skuCode || savedSku.offerId || savedSku.offer_id || '';
+          const barcode = savedSku.barcode || '';
+          const minPrice = savedSku.minPrice ?? savedSku.min_price ?? '';
           // 动态生成SKU属性列：销售属性=显示单元格，SKU信息属性=输入框
           const skuAttrCells = tableAttrs.map(attr => {
             if (attr.attrCategory === 'info') {
@@ -3191,7 +3219,13 @@ function generateSkuTable() {
               </div>
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
-              <input type="text" class="form-input" data-sku-code="${i}" value="${skuCode}" placeholder="自动生成" style="width:110px;padding:4px 8px;font-size:12px;">
+              <input type="text" class="form-input" data-sku-code="${i}" value="${escapeAttr(String(skuCode))}" placeholder="自动生成" style="width:110px;padding:4px 8px;font-size:12px;">
+            </td>
+            <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
+              <input type="text" class="form-input" data-sku-barcode="${i}" value="${escapeAttr(String(barcode))}" placeholder="条形码" style="width:120px;padding:4px 8px;font-size:12px;">
+            </td>
+            <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
+              <input type="number" class="form-input" data-sku-min-price="${i}" value="${escapeAttr(String(minPrice))}" placeholder="可选" style="width:80px;padding:4px 8px;font-size:12px;">
             </td>
             <td class="sku-table__sticky-col sku-table__sticky-right" style="position:sticky;right:0;padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;background:#fff;">
               <div style="display:flex;gap:4px;align-items:center;">
@@ -3942,65 +3976,27 @@ async function deleteSkuRow(index) {
   }
 }
 
-/**
- * 自动生成平台SKU（来源平台-时间-商品颜色 格式）
- * 拼接来源平台、时间戳和颜色属性值。
- * 示例：1688-08081230-红色、1688-08081230-蓝色；无颜色属性时格式：1688-08081230
- */
+/** 自动补齐空货号，预留所有手填货号。 */
 function autoGenerateSkuCodes() {
-  console.log('[autoGenerateSkuCodes] 开始执行');
-  const rows = document.querySelectorAll('#skuTableWrap tr[data-sku-index]');
-  console.log('[autoGenerateSkuCodes] 找到SKU行:', rows.length);
-  if (!rows.length) {
-    Toast.show('无SKU行可生成', 'warning');
-    return;
-  }
-
-  // 查找颜色属性在 cartesianAttrs 中的索引（与 generateSkuTable 的表格列顺序一致）
-  // 仅销售属性（attrCategory='sales'）和兼容旧数据（无 attrCategory）参与笛卡尔积并在表格中显示为列
-  const attrs = (Array.isArray(window._skuAttrs) ? window._skuAttrs : [])
-    .map(a => ({ ...a, values: (a.values || []).filter(v => v !== '') }))
-    .filter(a => a.name && a.values.length > 0 &&
-      (a.attrCategory === 'sales' || !a.attrCategory));
-  console.log('[autoGenerateSkuCodes] 过滤后的attrs:', attrs.length, attrs.map(a => ({ name: a.name, skuType: a.skuType })));
-  const colorAttrIdx = attrs.findIndex(a => a.skuType === 'color');
-  console.log('[autoGenerateSkuCodes] 颜色属性索引:', colorAttrIdx);
-
-  // 生成时间戳 MMDDHHMM（月日时分）
-  const now = new Date();
-  const timestamp = `${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
-
-  // 获取来源平台名称（从商品数据中提取）
-  const sourceName = window._editingProduct?.sourceName || '';
-  // 提取平台名（去掉"分销"等后缀）
-  const platform = sourceName.replace(/分销|代理|直供|批发/g, '').trim() || '';
-
+  const inputs = Array.from(document.querySelectorAll('#skuTableWrap input[data-sku-code]'));
+  const used = new Set(inputs.map(input => input.value.trim()));
+  const timestamp = Date.now();
   let generated = 0;
-  rows.forEach((row, i) => {
-    let colorName = '';
-    if (colorAttrIdx >= 0) {
-      // SKU 属性列从第 2 个 td 开始（第 1 个是 SKU 标题）
-      const cells = row.querySelectorAll('td');
-      const colorCell = cells[colorAttrIdx + 1];
-      if (colorCell) {
-        colorName = colorCell.getAttribute('data-original') || '';
-        if (colorName === '-' || colorName === '') colorName = '';
-      }
+  inputs.forEach(input => {
+    if (input.value.trim()) return;
+    const index = Number(input.dataset.skuCode);
+    const sku = window._editingProduct?.skus?.[index] || {};
+    const digits = String(sku.sourceSku || sku.source_sku || sku.sku || '').replace(/[^0-9]/g, '');
+    const base = 'OZ' + (digits && digits.length <= 48 ? digits : String(timestamp) + (index + 1));
+    let code = base;
+    let suffix = 1;
+    while (used.has(code)) {
+      suffix++;
+      code = base.slice(0, 50 - String(suffix).length) + suffix;
     }
-
-    // 格式：平台-时间-商品颜色（平台名可能为空）
-    const code = platform
-      ? (colorName ? `${platform}-${timestamp}-${colorName}` : `${platform}-${timestamp}`)
-      : (colorName ? `${timestamp}-${colorName}` : timestamp);
-
-    // 用 data-sku-index 属性定位 input（删除行后 forEach 序号可能与 data-sku-code 不一致）
-    const skuIdx = row.getAttribute('data-sku-index');
-    const input = row.querySelector(`input[data-sku-code="${skuIdx}"]`);
-    console.log('[autoGenerateSkuCodes] 行', i, 'skuIdx:', skuIdx, '找到input:', !!input, 'code:', code);
-    if (input) {
-      input.value = code;
-      generated++;
-    }
+    input.value = code;
+    used.add(code);
+    generated++;
   });
 
   Toast.show(`已生成 ${generated} 条平台SKU`, 'success');
@@ -4977,6 +4973,8 @@ function collectEditFormToProduct(product, opts = {}) {
         skuId: s.skuCode || '',
         price: s.sourcePrice || s.price || 0,
         stock: s.stock || 0,
+        barcode: s.barcode || '',
+        minPrice: s.minPrice ?? s.min_price ?? '',
       };
     });
     product.variants = JSON.parse(JSON.stringify(product.skus));
@@ -5141,7 +5139,11 @@ function collectSkuTableData() {
       }
     }
     console.log('[collectSkuTableData] SKU行', skuIndex, 'combo:', JSON.stringify(skuAttrValues));
+    const original = window._editingProduct?.skus?.[skuIndex] || {};
     skuList.push({
+      sku: original.sku,
+      sourceSku: original.sourceSku || original.source_sku,
+      offerId: getText('code'),
       title: getText('title'),
       combo: skuAttrValues,
       sourcePrice: getPrice('source-price'),
@@ -5153,6 +5155,9 @@ function collectSkuTableData() {
       width: getPrice('width'),
       height: getPrice('height'),
       skuCode: getText('code'),
+      barcode: row.querySelector('input[data-sku-barcode]')?.value || '',
+      minPrice: getText('min-price') === '' ? '' : getPrice('min-price'),
+      isManualVariant: Boolean(window._editingProduct?.skus?.[skuIndex]?.isManualVariant),
       images: window._skuImages[skuIndex] || [],
     });
   });

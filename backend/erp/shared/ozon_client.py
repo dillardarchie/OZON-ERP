@@ -606,6 +606,11 @@ def update_prices(prices_items, client_id=None, api_key=None):
         item_entry = {'offer_id': offer, 'price': p_val, 'currency_code': curr}
         if op_val:
             item_entry['old_price'] = op_val
+        min_price = it.get('min_price')
+        if min_price is None and isinstance(p, dict):
+            min_price = p.get('min_price')
+        if min_price not in (None, ''):
+            item_entry['min_price'] = str(min_price)
         normalized_prices.append(item_entry)
     return _call_ozon_api("/v1/product/import/prices", {"prices": normalized_prices}, client_id, api_key)
 

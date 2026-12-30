@@ -11,6 +11,28 @@ import requests
 from erp.shared import concurrency, ozon_client
 
 
+def test_price_import_preserves_per_offer_min_price(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ozon_client, "_call_ozon_api", lambda *args, **kwargs: calls.append((args, kwargs)) or {})
+
+    ozon_client.update_prices([{
+        "offer_id": "OZ1001",
+        "price": "20.00",
+        "old_price": "25.00",
+        "min_price": "12.50",
+        "currency_code": "CNY",
+    }], client_id="client", api_key="key")
+
+    assert calls[0][0][0] == "/v1/product/import/prices"
+    assert calls[0][0][1] == {"prices": [{
+        "offer_id": "OZ1001",
+        "price": "20.00",
+        "currency_code": "CNY",
+        "old_price": "25.00",
+        "min_price": "12.50",
+    }]}
+
+
 class _FakeResponse:
     def __init__(self, status_code=200, payload=None, headers=None, text=""):
         self.status_code = status_code
