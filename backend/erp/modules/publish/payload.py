@@ -3386,7 +3386,11 @@ def build_ozon_product_items(product, store_id=None, publish_mode=None, schema=N
 
         offer_id = str(item.get('offer_id') or '').strip()
         if not offer_id or offer_id in seen_offer_ids:
-            offer_id = f'{product.get("id", "sku")}-{index}'
+            sequence = index
+            offer_id = make_platform_offer_id(sequence)
+            while offer_id in seen_offer_ids:
+                sequence += 1
+                offer_id = make_platform_offer_id(sequence)
             item['offer_id'] = offer_id
             if item.get('sources'):
                 item['sources'][0]['offer_id'] = offer_id
@@ -3576,6 +3580,11 @@ def build_items(product, price_offset=0, store_id=None, publish_mode=None, schem
         raise ValueError('商品不存在')
     if schema is None and session is not None:
         schema = CategorySchema(session)
+    from ..template.listing import offer_rule
+    rule = offer_rule(session, store_id)
+    if rule:
+        product = copy.deepcopy(product)
+        ensure_platform_sku_codes(product, rule=rule)
     _apply_price_offset(product, price_offset)
     return build_ozon_product_items(
         product,

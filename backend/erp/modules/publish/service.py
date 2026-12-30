@@ -171,34 +171,18 @@ def build_items(product: dict[str,Any], price_offset: float=0, store_id=None, pu
         session=session,
     )
 
-def _resolve_image_template(session):
-    """取默认改图模板配置；没有则返回 (None, '')。
+def _resolve_image_template(session, store_id=None):
+    from ..media import images
+    from ..template.listing import resolve
 
-    ⚠️ 只有配置了公网图片托管时才自动套模板：改图会把图片重新生成为本地文件，
-    Ozon 必须能公网拉取（IMAGE_BASE_URL / 对象存储），否则上架会因
-    "图片为 localhost URL" 失败。未配置托管时返回 None → 直接用原 CDN 图。
-    """
-    try:
-        from ..media import images as media_images
-        if not media_images.has_public_hosting():
-            return None, ''
-    except Exception:
+    if session is None:
         return None, ''
-    try:
-        from ..media import service as media_service
-        rows = media_service.list_templates(session, kind="retouch")
-        if not rows:
-            # 没有专用改图模板时，退回到水印模板（同样带 enableWatermark + watermarkOptions）
-            rows = media_service.list_templates(session, kind="watermark")
-    except Exception:
+    selection = resolve(session, store_id, "image")
+    if not images.has_public_hosting():
+        if selection.source == "store":
+            raise ValueError("店铺已绑定图片模板，请先配置公网素材托管或解绑")
         return None, ''
-    for row in rows or []:
-        is_default = bool(getattr(row, 'is_default', None))
-        name = getattr(row, 'name', '') or ''
-        config = getattr(row, 'config', None) or {}
-        if is_default:
-            return dict(config), str(name)
-    return None, ''
+    return selection.config, selection.name
 
 
 def _store_creds(session, store_id):
@@ -298,6 +282,16 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     顺序与原版一致：买家多模态详情按需自动补全 → 类目 id 归一化 → 价格偏移 → 图片转存 → 属性名匹配 →
     必填预填 →（预填后再匹配一次字典值）→ 组装 → 校验。
     """
+    from ..template.listing import offer_rule
+    from ...shared.platform_sku import ensure_platform_sku_codes
+
+    tpl_config, tpl_name = _resolve_image_template(session, store_id)
+    rule = offer_rule(session, store_id)
+    if tpl_config or rule:
+        product = copy.deepcopy(product)
+    if rule:
+        ensure_platform_sku_codes(product, rule=rule)
+
     # 自动信息补全：如果商品仅有单张主图、缺少描述或标签，自动拉取买家前台全量多模态数据
     cur_images = product.get('images') or []
     cur_desc = product.get('description') or product.get('ai_description') or ''
@@ -387,6 +381,8 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
                 updates['characteristics'] = product.get('characteristics')
             updated = catalog_service.update_product(session, product['id'], updates)
             if updated:
+                if rule:
+                    updated['skus'] = product.get('skus', [])
                 product.clear()
                 product.update(updated)
         except Exception as writeback_err:  # noqa: BLE001 - 草稿写回失败不阻断 Ozon 提交
@@ -403,8 +399,8 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     except Exception as promote_err:  # noqa: BLE001 - 提升失败不阻断发布
         print(f'[发布] SKU 组合提升失败（非致命）: {promote_err}')
 
-    tpl_config, tpl_name = _resolve_image_template(session)
     if tpl_config:
+        product = copy.deepcopy(product)
         print(f'[发布] 套用改图模板「{tpl_name or "默认"}」')
     img_ok, img_errors = preprocess_images_for_publish(product, template_config=tpl_config, template_name=tpl_name)
     if not img_ok:

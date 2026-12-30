@@ -273,6 +273,15 @@ def update_watermark_template(
     template_id: int, body: WatermarkTemplateUpdate, session: Session = Depends(get_session)
 ) -> dict[str, object]:
     try:
+        from ..template.listing import is_bound, validated_config
+        from .models import WatermarkTemplate
+        if body.config is not None:
+            session.get(WatermarkTemplate, template_id, with_for_update=True)
+            if is_bound(session, "image", template_id):
+                try:
+                    validated_config("image", body.config)
+                except ValueError as exc:
+                    raise HTTPException(409, f"已绑定店铺，请先解绑。{exc}") from exc
         template = service.update_template(
             session, template_id, name=body.name, config=body.config, is_default=body.isDefault
         )
@@ -286,6 +295,11 @@ def delete_watermark_template(
     template_id: int, session: Session = Depends(get_session)
 ) -> dict[str, str]:
     try:
+        from ..template.listing import is_bound
+        from .models import WatermarkTemplate
+        session.get(WatermarkTemplate, template_id, with_for_update=True)
+        if is_bound(session, "image", template_id):
+            raise HTTPException(409, "请先解除店铺绑定")
         service.delete_template(session, template_id)
     except service.MediaError as exc:
         _handle_media_error(exc)

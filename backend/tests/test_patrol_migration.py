@@ -107,4 +107,5 @@ def test_patrol_migration_is_single_head():
     assert revisions["0046_catalog_category_sync"] == "0045_catalog_rich_templates"
     referenced = set(revisions.values()) - {None}
     heads = [rev for rev in revisions if rev not in referenced]
-    assert heads == ["0046_catalog_category_sync"]
+    assert revisions["0047_store_templates"] == "0046_catalog_category_sync"
+    assert heads == ["0047_store_templates"]

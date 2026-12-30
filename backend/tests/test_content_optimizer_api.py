@@ -622,7 +622,10 @@ def test_vision_is_opt_in_and_only_accepts_public_platform_images(monkeypatch):
         "https://ir.ozone.ru.evil.invalid/demo.png", "https://ir.ozone.ru/demo.jpg?key=hidden"]) == ["https://ir.ozone.ru/demo.jpg"]
 
 
-def test_mixed_media_batch_waits_for_content_then_records_official_scores(api_env, monkeypatch, two_products):
+@pytest.mark.parametrize("bound_video", [False, True])
+def test_mixed_media_batch_waits_for_content_then_records_official_scores(
+    api_env, monkeypatch, two_products, db_session, bound_video
+):
     """Real code through batch/history; only partner gateways and media bytes are fixtures."""
     from copy import deepcopy
     from erp.capabilities.contracts import CapabilityHealth
@@ -666,8 +669,16 @@ def test_mixed_media_batch_waits_for_content_then_records_official_scores(api_en
         plan.update(status="generated", generatedCount=1, message="fixture")
         return [added]
 
-    def render(source):
-        assert source == gallery
+    if bound_video:
+        from erp.modules.template.models import StoreBinding, VideoTemplate
+        config = {"preset": "16:9", "durationSec": 12, "maxImages": 3}
+        db_session.add(VideoTemplate(name="slides", id=1, config=config))
+        db_session.add(StoreBinding(store_id=1, video_id=1))
+        db_session.commit()
+
+    def render(source, **options):
+        assert source == (gallery[:3] if bound_video else gallery)
+        assert options == ({"preset": "16:9", "duration": 12} if bound_video else {})
         return b"fixture mp4"
 
     def import_card(items, **kw):

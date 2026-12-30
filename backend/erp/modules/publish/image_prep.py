@@ -122,10 +122,12 @@ def _apply_template(url: str, base_url: str, template_config: dict[str, Any] | N
         return None, ''
     raw = media_images.fetch_image_bytes(url)
     if not raw:
-        return None, ''
+        return None, '改图原图读取失败'
     try:
         processed = image_engine.process_image_bytes(
-            raw, template_config, logo_asset=_template_logo_bytes(template_config)
+            raw, template_config, logo_asset=_template_logo_bytes(template_config),
+            border_asset=(media_images.fetch_image_bytes(template_config["customBorderUrl"])
+                          if template_config.get("enableBorder") and template_config.get("customBorderUrl") else None)
         )
     except Exception as exc:  # noqa: BLE001 - 处理失败则回退原图
         return None, f'改图失败: {type(exc).__name__}: {str(exc)[:80]}'

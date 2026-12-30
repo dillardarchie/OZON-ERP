@@ -124,6 +124,7 @@ export const navigationGroups: Array<{
         children: [
           { label: '商品模板', path: '/templates', icon: 'layout-template', order: 0 },
           { label: '水印模板', path: '/watermark-templates', icon: 'stamp', order: 1 },
+          { label: '店铺上架设置', path: '/store-templates', icon: 'store', order: 2 },
         ],
       },
     ],

@@ -35,6 +35,7 @@ from erp.modules.category.router import router as category_router  # noqa: E402
 from erp.modules.media import service as media_service  # noqa: E402
 from erp.modules.media.router import router as media_router  # noqa: E402
 from erp.modules.pricing.router import router as pricing_router  # noqa: E402
+from erp.modules.template.router import router as template_router
 from erp.modules.store.router import router as store_router  # noqa: E402
 from erp.modules.online_products.router import router as online_products_router  # noqa: E402
 from erp.modules.patrol.router import router as patrol_router  # noqa: E402
@@ -194,6 +195,7 @@ def api_env(tmp_path, monkeypatch):
     app.include_router(media_module.router)
     app.include_router(pricing_module.router)
     app.include_router(category_router)
+    app.include_router(template_router)
     app.include_router(store_router)
     app.include_router(online_products_router)
     app.include_router(patrol_router)

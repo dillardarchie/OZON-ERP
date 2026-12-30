@@ -8,6 +8,7 @@ export const templateModule: AppModule = {
   group: '系统设置',
   groupOrder: 30,
   order: 3,
-  routes: [{ path: '/templates', name: 'product-templates', component: TemplateView }],
+  routes: [{ path: '/templates', name: 'product-templates', component: TemplateView },
+    { path: '/store-templates', name: 'store-templates', component: () => import('./views/StoreTemplates.vue') }],
   navigation: [{ label: '商品模板', path: '/templates', icon: 'layout-template', order: 3 }],
 }

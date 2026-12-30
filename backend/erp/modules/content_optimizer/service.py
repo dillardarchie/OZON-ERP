@@ -1716,7 +1716,17 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         try:
             if not images_service.has_public_hosting():
                 raise video_builder.VideoBuildError("缺少公网素材托管配置。")
-            new_video = video_builder.upload_video_to_ozon(video_builder.build_slideshow_video(gallery))
+            from ..template.listing import resolve
+            selection = resolve(session, record.store_id, "video")
+            config = selection.config
+            if config:
+                media["video"].update(templateId=selection.template_id, templateSource=selection.source)
+                clip = video_builder.build_slideshow_video(
+                    gallery[:config["maxImages"]], preset=config["preset"], duration=config["durationSec"]
+                )
+            else:
+                clip = video_builder.build_slideshow_video(gallery)
+            new_video = video_builder.upload_video_to_ozon(clip)
             media["video"].update(status="generated", message="已生成并托管 MP4。")
         except (OSError, ValueError) as exc:
             message = f"视频生成未完成：{exc}"

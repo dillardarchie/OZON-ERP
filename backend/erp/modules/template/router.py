@@ -9,8 +9,10 @@ from sqlalchemy.orm import Session
 
 from ...core.database import get_session
 from . import service
+from .listing_router import router as listing_router
 
 router = APIRouter(prefix="/api/templates", tags=["templates"])
+router.include_router(listing_router)
 
 
 class TemplateBody(BaseModel):
