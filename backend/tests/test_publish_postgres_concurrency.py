@@ -250,9 +250,11 @@ def test_offer_reservation_claim_migration_on_postgres(isolated_postgres_session
             store_id=1, offer_id='X', product_id='sibling', task_id='second'))
         connection.execute(PublishTask.__table__.insert(), [
             {'id': 'first', 'product_id': 'sibling', 'store_id': 1, 'status': 'pending',
-             'progress': {'step': 'queued'}},
+             'progress': {'step': 'queued'},
+             'listing_snapshot': {'variants': [{'offerId': 'X'}]}},
             {'id': 'second', 'product_id': 'sibling', 'store_id': 1, 'status': 'failed',
-             'progress': {'neverSubmitted': False}},
+             'progress': {'neverSubmitted': False},
+             'listing_snapshot': {'variants': [{'offerId': 'X'}]}},
         ])
         with Operations.context(MigrationContext.configure(connection)):
             revision.upgrade()
@@ -294,3 +296,79 @@ def test_offer_reservation_claim_migration_on_postgres(isolated_postgres_session
         with Operations.context(MigrationContext.configure(connection)):
             revision.upgrade()
         assert connection.scalar(text('SELECT task_id FROM offer_reservation_claims')) == 'second'
+
+
+def test_migration_backfills_only_each_tasks_exact_offer(isolated_postgres_sessions, monkeypatch):
+    engine = isolated_postgres_sessions.kw['bind']
+    schema = engine.get_execution_options()['schema_translate_map'][None]
+    revision = _reservation_claim_revision()
+    monkeypatch.setattr(publish_service.jobs, 'submit', lambda *args: None)
+    with isolated_postgres_sessions() as session:
+        session.add(Store(id=1, store_id='store-a'))
+        for product_id, offer in (('other-y', 'Y'), ('other-z', 'Z')):
+            catalog_service.create_product(session, {
+                'id': product_id, 'title': product_id, 'skus': [{'offerId': offer}],
+            })
+        session.commit()
+    with engine.begin() as connection:
+        connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        connection.execute(text('DROP TABLE offer_reservation_claims'))
+        connection.execute(OfferReservation.__table__.insert(), [
+            {'store_id': 1, 'offer_id': 'Y', 'product_id': 'sibling', 'task_id': 'first'},
+            {'store_id': 1, 'offer_id': 'Z', 'product_id': 'sibling', 'task_id': 'second'},
+        ])
+        connection.execute(PublishTask.__table__.insert(), [
+            {'id': 'first', 'product_id': 'sibling', 'store_id': 1, 'status': 'pending',
+             'progress': {'step': 'queued'}, 'listing_snapshot': {'variants': [{'offerId': 'Y'}]}},
+            {'id': 'second', 'product_id': 'sibling', 'store_id': 1, 'status': 'failed',
+             'progress': {'neverSubmitted': False}, 'listing_snapshot': {'variants': [{'offerId': 'Z'}]}},
+        ])
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.upgrade()
+        claims = set(connection.execute(text(
+            'SELECT offer_id, task_id FROM offer_reservation_claims'
+        )))
+        assert claims == {('Y', 'first'), ('Z', 'second')}
+        connection.execute(text("DELETE FROM publish_tasks WHERE id = 'second'"))
+
+    with isolated_postgres_sessions() as session:
+        first = session.get(PublishTask, 'first')
+        first.status = 'failed'
+        first.progress = {'neverSubmitted': True}
+        offer_guard.release_never_submitted(session, first)
+        session.commit()
+        assert session.get(OfferReservation, (1, 'Y')) is None
+        assert session.get(OfferReservation, (1, 'Z')) is not None
+        assert session.get(OfferReservationClaim, (1, 'Z', 'second')) is not None
+        queued_y, _ = publish_service.create_task(session, 'other-y', 1)
+        assert queued_y.status == 'pending'
+        with pytest.raises(ValueError, match='同店货号冲突'):
+            publish_service.create_task(session, 'other-z', 1)
+
+
+def test_migration_refuses_ambiguous_legacy_sibling_claim(isolated_postgres_sessions):
+    engine = isolated_postgres_sessions.kw['bind']
+    schema = engine.get_execution_options()['schema_translate_map'][None]
+    revision = _reservation_claim_revision()
+    with engine.begin() as connection:
+        connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        connection.execute(text('DROP TABLE offer_reservation_claims'))
+        connection.execute(OfferReservation.__table__.insert().values(
+            store_id=1, offer_id='X', product_id='sibling', task_id='second'))
+        connection.execute(PublishTask.__table__.insert(), [
+            {'id': 'first', 'product_id': 'sibling', 'store_id': 1, 'status': 'pending',
+             'progress': {'step': 'queued'}},
+            {'id': 'second', 'product_id': 'sibling', 'store_id': 1, 'status': 'failed',
+             'progress': {'neverSubmitted': False}},
+        ])
+
+    with pytest.raises(RuntimeError, match='ambiguous legacy offer owner'):
+        with engine.begin() as connection:
+            connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            with Operations.context(MigrationContext.configure(connection)):
+                revision.upgrade()
+
+    with engine.begin() as connection:
+        connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        assert connection.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
+        assert connection.scalar(text('SELECT count(*) FROM offer_reservations')) == 1
