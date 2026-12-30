@@ -96,7 +96,7 @@ def normalize_source_category(product_data: dict[str, Any]) -> str:
     return product_data.get("categoryPath") or product_data.get("category") or ""
 
 
-def clean_marketplace_product(product_data: dict[str, Any], *, rule=None) -> dict[str, Any]:
+def clean_marketplace_product(product_data: dict[str, Any]) -> dict[str, Any]:
     """清洗 1688/淘宝/拼多多等扩展采集 payload（旧 _clean_marketplace_product）。"""
     platform = str(product_data.get("platform") or "").strip().lower()
     if platform not in {"1688", "alibaba", "alibaba1688", "taobao", "tmall", "pdd", "jd", "aliexpress", "amazon", "wb"}:
@@ -152,7 +152,7 @@ def clean_marketplace_product(product_data: dict[str, Any], *, rule=None) -> dic
             raw = {"title": clean_text(raw)}
         sku = dict(raw)
         source_price = number(sku.get("sourcePrice") or sku.get("price"))
-        sku_code = clean_text(sku.get("skuCode") or sku.get("offerId") or sku.get("offer_id") or (sku.get("sku") if not rule else ""))
+        sku_code = clean_text(sku.get("skuCode") or sku.get("offerId") or sku.get("offer_id"))
         sku["skuCode"] = sku_code
         sku["offerId"] = clean_text(sku.get("offerId") or sku.get("offer_id") or sku_code)
         sku["sourcePrice"] = source_price
@@ -166,7 +166,7 @@ def clean_marketplace_product(product_data: dict[str, Any], *, rule=None) -> dic
         sku["images"] = list(dict.fromkeys(str(url).strip() for url in sku_images if str(url).strip().startswith(("http://", "https://"))))
         clean_skus.append(sku)
     product_data["skus"] = clean_skus
-    ensure_platform_sku_codes(product_data, rule=rule)
+    ensure_platform_sku_codes(product_data, strict=True)
     clean_skus = product_data["skus"]
     product_data["skuList"] = json.loads(json.dumps(clean_skus, ensure_ascii=False))
     product_data["variants"] = json.loads(json.dumps(clean_skus, ensure_ascii=False))
@@ -420,7 +420,7 @@ def merge_scanner_skus(existing_value: Any, incoming_value: Any):
         if not isinstance(item, dict): return ""
         return str(item.get("sourceSku") or item.get("source_sku") or item.get("sourceId") or item.get("sku") or item.get("id") or "").strip()
     by_source = {source_identity(item): item for item in existing if source_identity(item)}
-    managed = {"skuCode", "offerId", "offer_id", "price", "oldPrice", "stock", "weight", "length", "width", "height", "barcode", "custom_barcode"}
+    managed = {"offerProvenance", "skuCode", "offerId", "offer_id", "price", "oldPrice", "stock", "weight", "length", "width", "height", "barcode", "custom_barcode"}
     refreshed = []
     for raw in incoming:
         if not isinstance(raw, dict): continue
@@ -428,6 +428,7 @@ def merge_scanner_skus(existing_value: Any, incoming_value: Any):
         if source_sku: item["sourceSku"] = source_sku
         saved = by_source.get(source_sku)
         if saved:
+            item.pop("offerProvenance", None)
             for field in managed:
                 if not is_empty_value(saved.get(field)): item[field] = saved[field]
         refreshed.append(item)
@@ -551,7 +552,7 @@ def classify_ozon_content(product_data: dict[str, Any]) -> str:
     mode = "plain_description" if str(product_data.get("description") or "").strip() else "none"; product_data["contentType"] = mode; return mode
 
 
-def normalize_publish_fields(product_data: dict[str, Any], *, rule=None) -> dict[str, Any]:
+def normalize_publish_fields(product_data: dict[str, Any], *, normalize_offers=True) -> dict[str, Any]:
     attrs = product_data.get("attributes")
     if isinstance(attrs, list):
         normalized = []
@@ -569,7 +570,12 @@ def normalize_publish_fields(product_data: dict[str, Any], *, rule=None) -> dict
                 if isinstance(value_ids, list): attr["dictionary_value_ids"] = value_ids
             normalized.append(attr)
         product_data["attributes"] = normalized
-    normalize_collected_images(product_data); normalize_collected_dimensions(product_data); normalize_product_video_fields(product_data); ensure_platform_sku_codes(product_data, rule=rule)
+    normalize_collected_images(product_data)
+    normalize_collected_dimensions(product_data)
+    normalize_product_video_fields(product_data)
+    if not normalize_offers:
+        return product_data
+    ensure_platform_sku_codes(product_data, strict=True)
     skus = product_data.get("skus")
     if isinstance(skus, list) and skus:
         product_data["skuList"] = json.loads(json.dumps(skus, ensure_ascii=False)); product_data["variants"] = json.loads(json.dumps(skus, ensure_ascii=False))

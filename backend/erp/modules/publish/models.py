@@ -21,6 +21,7 @@ class PublishTask(Base):
     stock_status: Mapped[str] = mapped_column(String(24), default='')
     ozon_task_id: Mapped[str|None] = mapped_column(String(64), nullable=True)
     ozon_product_ids: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    listing_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     progress: Mapped[dict[str,Any]] = mapped_column(JSON, default=dict)
     error: Mapped[str|None] = mapped_column(Text, nullable=True)
     errors: Mapped[list[Any]] = mapped_column(JSON, default=list)

@@ -238,4 +238,5 @@ def test_online_products_integration_migration_chain_is_linear_single_head():
     referenced = {down for down in all_revs.values() if down}
     heads = sorted(rev for rev in all_revs if rev not in referenced)
     assert all_revs["0047_store_templates"] == "0046_catalog_category_sync"
-    assert heads == ["0047_store_templates"]
+    assert all_revs["0048_publish_listing_snapshot"] == "0047_store_templates"
+    assert heads == ["0048_publish_listing_snapshot"]

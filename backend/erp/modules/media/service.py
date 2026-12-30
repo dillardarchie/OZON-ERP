@@ -63,6 +63,7 @@ def template_dict(template: WatermarkTemplate) -> dict[str, Any]:
         "id": template.id,
         "name": template.name,
         "config": dict(template.config or {}),
+        "kind": template_kind(template.config),
         "isDefault": bool(template.is_default),
         "createdAt": _iso(template.created_at),
         "updatedAt": _iso(template.updated_at),

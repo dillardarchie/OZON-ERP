@@ -8,7 +8,7 @@ const labels = { sku: '货号规则', image: '水印与改图', video: '视频�
 type Kind = keyof typeof labels
 interface Shop { id: number; name: string; bindings: Record<Kind, number | null> }
 interface Row {
-  id: number; name: string; isDefault: boolean; enabled?: boolean
+  id: number; name: string; kind?: string; isDefault: boolean; enabled?: boolean
   config: { mode?: string; prefix?: string; suffix?: string; separator?: string; preset?: string
     durationSec?: number; maxImages?: number; enabled?: boolean; kind?: string }
 }
@@ -22,7 +22,12 @@ const rows = ref<Row[]>([])
 const busy = ref(false)
 const error = ref('')
 const library = computed(() => root + '/library/' + kind.value)
-const fallback = computed(() => rows.value.find(row => row.isDefault)?.name ?? '系统默认')
+const fallback = computed(() => {
+  const enabled = rows.value.filter(row => row.enabled !== false && row.config.enabled !== false)
+  const retouch = enabled.filter(row => (row.kind ?? row.config.kind) === 'retouch')
+  const pool = kind.value === 'image' && retouch.length ? retouch : enabled
+  return pool.find(row => row.isDefault)?.name ?? '系统默认'
+})
 const editing = ref(false)
 const preview = ref('')
 const form = ref(draft())
@@ -102,7 +107,7 @@ function change(shop: Shop, event: Event) {
 }
 function summary(row: Row) {
   const cfg = row.config
-  if (kind.value === 'image') return cfg.kind === 'retouch' ? '改图' : '水印'
+  if (kind.value === 'image') return (row.kind ?? cfg.kind) === 'retouch' ? '改图' : '水印'
   if (kind.value === 'video') return cfg.preset + ' · ' + cfg.durationSec + ' 秒 · 最多 ' + cfg.maxImages + ' 张'
   return [modes[cfg.mode ?? ''], cfg.prefix || cfg.suffix].filter(Boolean).join(' · ')
 }
@@ -114,7 +119,7 @@ onMounted(() => run(load))
     <header><h1>店铺上架设置</h1><button :disabled="busy" @click="run(load)">刷新</button></header>
     <nav><button v-for="(label, key) in labels" :key="key" :class="{ primary: key === kind }"
       :disabled="busy" @click="select(key)">{{ label }}</button></nav>
-    <p v-if="kind === 'sku'">按变体补齐空货号，保留已有货号。生成结果为 ASCII，最多 50 个字符。来源 SKU 为空时使用系统货号。</p>
+    <p v-if="kind === 'sku'">上架时按店铺为每个变体生成货号，保留手工及来源未知的历史货号。生成结果为 ASCII，最多 50 个字符。来源 SKU 为空时使用系统货号。</p>
     <p v-else-if="kind === 'video'">仅在评分优化勾选生成视频且商品缺少视频时使用。系统默认使用 9:16、10 秒、最多 8 张原图。</p>
     <p v-else>每店可绑定一个水印或改图模板。上架时需要公网素材托管，绑定失效会阻止发布。</p>
     <p v-if="error" role="alert">{{ error }}</p>

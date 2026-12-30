@@ -22,7 +22,7 @@ from typing import Any
 
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
-from ...shared.platform_sku import ensure_platform_sku_codes, make_platform_offer_id
+from ...shared.platform_sku import ensure_platform_sku_codes, make_platform_offer_id, prepare_store_offers, valid_offer
 from ..catalog import tags as catalog_tags
 from ..category import service as category_service
 from ..store import service as store_service
@@ -1860,15 +1860,14 @@ def validate_ozon_product_items(product, items, schema=None):
     for index, item in enumerate(items or [], start=1):
         prefix = f'item[{index}]'
         offer_id = str(item.get('offer_id') or '').strip()
-        if offer_id and len(offer_id) > 50:
-            hard_errors.append(f'{prefix} offer_id 长度超过 Ozon 50 字符上限（当前 {len(offer_id)}）')
+        if "offer_id" in item and not valid_offer(item.get("offer_id")):
+            hard_errors.append(f'{prefix} offer_id 必须为可打印 ASCII 且最多 50 字符（当前 {len(offer_id)}）')
         image_count = len(item.get('images') or []) + (1 if item.get('primary_image') else 0)
         if image_count > 30:
             hard_errors.append(f'{prefix} 图片数量超过 30 张上限（当前 {image_count} 张）')
         for source_index, source in enumerate(item.get('sources') or [], start=1):
-            source_offer = str(source.get('offer_id') or '').strip()
-            if source_offer and len(source_offer) > 50:
-                hard_errors.append(f'{prefix}.sources[{source_index}] offer_id 长度超过 Ozon 50 字符上限')
+            if "offer_id" in source and not valid_offer(source.get("offer_id")):
+                hard_errors.append(f'{prefix}.sources[{source_index}] offer_id 必须为可打印 ASCII 且最多 50 字符')
     if hard_errors:
         return {'valid': False, 'errors': hard_errors, 'warnings': warnings, 'schemaPending': True}
 
@@ -3582,9 +3581,8 @@ def build_items(product, price_offset=0, store_id=None, publish_mode=None, schem
         schema = CategorySchema(session)
     from ..template.listing import offer_rule
     rule = offer_rule(session, store_id)
-    if rule:
-        product = copy.deepcopy(product)
-        ensure_platform_sku_codes(product, rule=rule)
+    product = copy.deepcopy(product)
+    prepare_store_offers(product, rule)
     _apply_price_offset(product, price_offset)
     return build_ozon_product_items(
         product,

@@ -17,6 +17,7 @@ from ...shared.ozon_error_translator import translate_error_items, translate_ozo
 from ..catalog import service as catalog_service
 from ..catalog import tags as catalog_tags
 from ..store import service as store_service
+from . import listing_snapshot
 from . import payload as payload_assembly
 from .adapter import get_adapter
 from .image_prep import preprocess_images_for_publish
@@ -115,6 +116,7 @@ def task_dict(row):
         'ozonTaskId': row.ozon_task_id,
         'ozonProductIds': ids,
         'progress': row.progress or {},
+        'listingSnapshot': listing_snapshot.summary(row.listing_snapshot),
         'error': err,
         'errors': errors,
         'message': message,
@@ -239,7 +241,8 @@ def create_task(session, product_id, store_id, publish_mode='split', price_offse
     # 统一落库为本地主键：老前端传 Ozon 店铺 ID 字符串，Vue 传主键
     store = store_service.resolve_store(session, store_id)
     if not store: raise ValueError('目标店铺不存在')
-    task=PublishTask(id=uuid.uuid4().hex,product_id=product_id,store_id=store.id,publish_mode=publish_mode,price_offset=float(price_offset or 0),status='pending',progress={'step':'queued'},
+    snapshot = listing_snapshot.freeze(session, product, store.id)
+    task=PublishTask(id=uuid.uuid4().hex,listing_snapshot=snapshot,product_id=product_id,store_id=store.id,publish_mode=publish_mode,price_offset=float(price_offset or 0),status='pending',progress={'step':'queued'},
                      warehouse_id=int(warehouse_id) if warehouse_id not in (None,'',0,'0') else None,
                      stock=int(stock) if stock not in (None,'') else None)
     session.add(task)
@@ -276,21 +279,33 @@ def _submit_with_retry(adapter, items, client_id, api_key, attempts=3):
     raise ValueError('提交失败')
 
 
-def _prepare_product_for_publish(session, product, publish_mode, price_offset, store_id=None):
+def _prepare_product_for_publish(session, product, publish_mode, price_offset, store_id=None, *, snapshot=None):
     """发布前的数据准备（对应旧 _publish_product_async 的步骤 2-3）。
 
     顺序与原版一致：买家多模态详情按需自动补全 → 类目 id 归一化 → 价格偏移 → 图片转存 → 属性名匹配 →
     必填预填 →（预填后再匹配一次字典值）→ 组装 → 校验。
     """
     from ..template.listing import offer_rule
-    from ...shared.platform_sku import ensure_platform_sku_codes
+    from ...shared.platform_sku import prepare_store_offers
+    from ..media import images as media_images
 
-    tpl_config, tpl_name = _resolve_image_template(session, store_id)
-    rule = offer_rule(session, store_id)
-    if tpl_config or rule:
+    rule = None
+    if snapshot is not None:
+        listing_snapshot.verify(snapshot, product["id"], store_id)
+        image = snapshot["image"]
+        tpl_config = copy.deepcopy(image["config"]) if image["apply"] else None
+        tpl_name = image["name"] if tpl_config else ""
+        if tpl_config and not media_images.has_public_hosting():
+            raise ValueError("发布快照要求图片模板，请先配置公网素材托管")
         product = copy.deepcopy(product)
-    if rule:
-        ensure_platform_sku_codes(product, rule=rule)
+        product["skus"] = copy.deepcopy(snapshot["variants"])
+        product["skuList"] = product["variants"] = product["skus"]
+    else:
+        tpl_config, tpl_name = _resolve_image_template(session, store_id)
+        rule = offer_rule(session, store_id)
+        if tpl_config or rule:
+            product = copy.deepcopy(product)
+        prepare_store_offers(product, rule)
 
     # 自动信息补全：如果商品仅有单张主图、缺少描述或标签，自动拉取买家前台全量多模态数据
     cur_images = product.get('images') or []
@@ -381,8 +396,9 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
                 updates['characteristics'] = product.get('characteristics')
             updated = catalog_service.update_product(session, product['id'], updates)
             if updated:
-                if rule:
+                if snapshot is not None or rule:
                     updated['skus'] = product.get('skus', [])
+                    updated['skuList'] = updated['variants'] = updated['skus']
                 product.clear()
                 product.update(updated)
         except Exception as writeback_err:  # noqa: BLE001 - 草稿写回失败不阻断 Ozon 提交
@@ -505,10 +521,15 @@ def _execute_task(task_id):
             product=catalog_service.find_by_id(session,task.product_id)
             if not product:
                 raise ValueError(f'关联的采集箱商品不存在（可能已被删除）：{task.product_id}')
+            if task.listing_snapshot is None:
+                # Legacy tasks predate 0048. Persist once before any external side effects.
+                task.listing_snapshot = listing_snapshot.freeze(session, product, task.store_id)
+                session.commit()
             cid,key,_=_store_creds(session,task.store_id)
             if not cid or not key: raise ValueError('目标店铺未配置有效 Ozon API 凭证')
             items, diagnostics = _prepare_product_for_publish(
-                session, product, task.publish_mode, task.price_offset, store_id=task.store_id
+                session, product, task.publish_mode, task.price_offset, store_id=task.store_id,
+                snapshot=task.listing_snapshot,
             )
             task.progress={'step':'submitting','item_count':len(items),'diagnostics':diagnostics};session.flush()
             adapter = get_adapter(task.platform)
@@ -1364,6 +1385,11 @@ def retry_task(session, task_id):
         raise ValueError('发布任务不存在')
     if task.status not in ('failed', 'published_with_errors', 'skipped'):
         raise ValueError('只有失败或未完全成功的任务可以重试')
+    if task.listing_snapshot is None:
+        product = catalog_service.find_by_id(session, task.product_id)
+        if not product:
+            raise ValueError('商品不存在')
+        task.listing_snapshot = listing_snapshot.freeze(session, product, task.store_id)
     task.status = 'pending'
     task.error = None
     task.errors = []
@@ -1371,6 +1397,7 @@ def retry_task(session, task_id):
     task.progress = {'step': 'retry_queued'}
     session.flush()
     catalog_service.update_product(session, task.product_id, {'status': 'scheduled', 'publishStatus': 'pending', 'publishTaskId': task.id})
+    session.commit()
     jobs.submit('publish', f'重试发布 {task.product_id}', lambda: _execute_task(task.id))
     return task_dict(task)
 

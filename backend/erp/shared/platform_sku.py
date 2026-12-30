@@ -52,7 +52,53 @@ def _manual_offer(sku):
     return ""
 
 
-def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = None):
+OFFER_KEYS = ("skuCode", "offerId", "offer_id")
+
+
+def is_generated(sku):
+    marker = sku.get("offerProvenance")
+    if not isinstance(marker, dict) or marker.get("origin") != "generated":
+        return False
+    # Editing any alias makes the new value manual. Never infer origin from OZ digits.
+    codes = {str(sku.get(key) or "").strip() for key in OFFER_KEYS} - {""}
+    return len(codes) == 1 and next(iter(codes)) == marker.get("value")
+
+
+def restore_offer_provenance(saved, incoming):
+    """The legacy editor rebuilds rows. Only recover marks from matching saved variants."""
+    def source(row):
+        return str(row.get("sourceSku") or row.get("source_sku") or row.get("sku") or "").strip()
+
+    generated = {(source(row), _manual_offer(row)): row["offerProvenance"]
+                 for row in saved or [] if isinstance(row, dict) and is_generated(row)}
+    for row in incoming:
+        if not isinstance(row, dict):
+            continue
+        row.pop("offerProvenance", None)
+        for key in OFFER_KEYS:
+            marker = generated.get((source(row), str(row.get(key) or "").strip()))
+            if marker:
+                row["offerProvenance"] = marker
+                break
+
+
+def valid_offer(value):
+    return (isinstance(value, str) and bool(value.strip()) and len(value) <= MAX_OFFER_LENGTH
+            and value.isascii() and value.isprintable())
+
+
+def prepare_store_offers(product, rule):
+    """Apply rules only on a publication copy, reserving manual and unmarked legacy IDs."""
+    rows = product.get("skus") or product.get("skuList") or product.get("variants") or []
+    for sku in rows:
+        if isinstance(sku, dict) and is_generated(sku):
+            for key in OFFER_KEYS:
+                if key in sku:
+                    sku[key] = ""
+    return ensure_platform_sku_codes(product, rule=rule, strict=True)
+
+
+def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = None, strict=False):
     """Reserve later manual codes before filling gaps. Keep now for legacy callers."""
     skus = product.get("skus") or product.get("skuList") or product.get("variants") or []
     if not isinstance(skus, list):
@@ -61,10 +107,16 @@ def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = Non
     for sku in skus:
         if not isinstance(sku, dict):
             continue
-        if rule:
-            values = {str(sku.get(key) or "").strip() for key in ("skuCode", "offerId", "offer_id")} - {""}
-            if len(values) > 1 or any(len(value) > MAX_OFFER_LENGTH for value in values):
-                raise ValueError("已有货号冲突或超过 50 字符，请检查变体")
+        if strict or rule:
+            values = {str(sku.get(key) or "").strip() for key in OFFER_KEYS} - {""}
+            marker = sku.get("offerProvenance")
+            if isinstance(marker, dict) and marker.get("origin") == "generated" and not is_generated(sku):
+                values.discard(str(marker.get("value") or ""))
+                sku.pop("offerProvenance", None)
+                if len(values) == 1:
+                    sku["skuCode"] = next(iter(values))
+            if len(values) > 1 or any(not valid_offer(value) for value in values):
+                raise ValueError("请修正变体货号，需一致且为可打印 ASCII，最多 50 字符")
             if values & reserved:
                 raise ValueError("已有货号重复，请检查变体")
         reserved.add(_manual_offer(sku))
@@ -89,6 +141,7 @@ def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = Non
                     code = rule.format_code(base, source, suffix)
                 else:
                     code = base[:MAX_OFFER_LENGTH - len(str(suffix))] + str(suffix)
+            sku["offerProvenance"] = {"origin": "generated", "value": code}
         used.add(code)
         sku["skuCode"] = sku["offerId"] = code
         if "offer_id" in sku:

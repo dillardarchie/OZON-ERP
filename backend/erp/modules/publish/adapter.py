@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from ...shared import ozon_client
+from ...shared.platform_sku import valid_offer
 
 
 class PublishAdapter(Protocol):
@@ -23,6 +24,9 @@ class OzonAdapter:
     key = "ozon"
 
     def submit(self, items, client_id, api_key):
+        for item in items:
+            if any(not valid_offer(row.get("offer_id")) for row in [item, *(item.get("sources") or [])]):
+                raise ValueError("请修正商品或变体 offer_id，必须为可打印 ASCII 且最多 50 字符")
         return ozon_client.import_products(items, client_id=client_id, api_key=api_key)
 
     def status(self, task_id, client_id, api_key):

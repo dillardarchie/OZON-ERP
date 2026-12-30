@@ -91,10 +91,10 @@ def test_collection_bound_rule_preserves_manual(client):
     product = {'platform': '1688', 'title': 'test', 'storeId': 1,
                'skus': [{'sku': 'A1'}, {'sku': 'A2', 'skuCode': 'manual'}]}
     data = client.post('/api/products/collect', json=product).json()
-    assert [x['offerId'] for x in data['skus']] == ['ABC-A1', 'manual']
+    assert [x['offerId'] for x in data['skus']] == ['OZ1', 'manual']
     assert client.delete(ROOT + '/stores/1/sku').is_success
     saved = client.put('/api/products/' + data['id'], json={'title': 'updated'}).json()
-    assert [x['skuCode'] for x in saved['skus']] == ['ABC-A1', 'manual']
+    assert [x['skuCode'] for x in saved['skus']] == ['OZ1', 'manual']
 
 
 def test_image_slot_and_legacy_global(client, db_session, monkeypatch):
@@ -102,7 +102,7 @@ def test_image_slot_and_legacy_global(client, db_session, monkeypatch):
     wm = {'enableWatermark': True, 'textWatermark': 'test'}
     client.post(IMAGE, json={'name': 'global', 'config': wm, 'isDefault': True})
     client.post(IMAGE, json={'name': 'zoom', 'config': {'enableZoom': True}})
-    assert client.get(url).json()['name'] == 'global'
+    assert client.get(url).json()['source'] == 'system'
     assert client.put(url, json={'templateId': 2}).is_success
     assert client.delete(IMAGE + '/2').status_code == 409
     assert client.put(IMAGE + '/2', json={'config': {'enabled': False}}).status_code == 409
@@ -110,9 +110,9 @@ def test_image_slot_and_legacy_global(client, db_session, monkeypatch):
         publish._resolve_image_template(db_session, 1)
     monkeypatch.setattr(images, 'has_public_hosting', lambda: True)
     assert publish._resolve_image_template(db_session, 1)[1] == 'zoom'
-    assert publish._resolve_image_template(db_session, 2)[1] == 'global'
+    assert publish._resolve_image_template(db_session, 2) == (None, '')
     assert client.delete(url).is_success
-    assert client.get(url).json()['name'] == 'global'
+    assert client.get(url).json()['source'] == 'system'
     for invalid in ({'enableWatermark': True}, {'enableZoom': True, 'zoomScale': -1},
                     {'enableWatermark': True, 'watermarkType': 'image', 'imageWatermarkUrl': 'file:///bad'}):
         assert client.put(IMAGE + '/2', json={'config': invalid}).is_success

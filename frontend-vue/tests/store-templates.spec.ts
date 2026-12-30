@@ -9,7 +9,7 @@ const root = '/api/templates/listing'
 beforeEach(() => {
   vi.mocked(http.get).mockImplementation(async url => ({ data: { list: url.endsWith('/stores')
     ? [{ id: 7, name: 'Store', bindings: { sku: 1, image: 1, video: null } }]
-    : [{ id: 1, name: 'First', config: { kind: 'retouch' } }, { id: 2, name: 'Second', isDefault: true, config: {} }] } }))
+    : [{ id: 1, name: 'First', kind: 'retouch', config: { enableZoom: true } }, { id: 2, name: 'Second', isDefault: true, config: {} }] } }))
 })
 async function page() {
   const wrapper = mount(StoreTemplates, { global: { stubs: { RouterLink: true } } })

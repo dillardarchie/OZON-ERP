@@ -161,7 +161,8 @@ def test_ai_gallery_counts_distinct_images_and_never_replaces_original(monkeypat
     assert media_plan.image_status({"completeImageSet": True}, 4)["status"] == "skipped"
 
 
-def test_single_original_real_mp4(monkeypatch, tmp_path):
+@pytest.mark.parametrize("image_count", [1, 7, 8])
+def test_single_original_real_mp4(monkeypatch, tmp_path, image_count):
     import json
     import shutil
     import subprocess
@@ -172,7 +173,7 @@ def test_single_original_real_mp4(monkeypatch, tmp_path):
         pytest.skip("ffmpeg and ffprobe are required")
     monkeypatch.setattr(video_builder.storage, "fetch_image_bytes", lambda _url: _sample_png())
     path = tmp_path / "video.mp4"
-    path.write_bytes(video_builder.build_slideshow_video(["https://ir.example.test/primary.png"], duration=5))
+    path.write_bytes(video_builder.build_slideshow_video([f"https://ir.example.test/{i}.png" for i in range(image_count)], duration=5))
     result = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-show_streams", "-of", "json", str(path)]))
     (track,) = result["streams"]
     assert (track["codec_name"], track["width"], track["height"], track["pix_fmt"]) == ("h264", 720, 1280, "yuv420p")

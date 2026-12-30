@@ -897,7 +897,8 @@ def test_category_sync_migration_0046_single_head():
     referenced = set(revisions.values()) - {None}
     heads = [rev for rev in revisions if rev not in referenced]
     assert revisions["0047_store_templates"] == "0046_catalog_category_sync"
-    assert heads == ["0047_store_templates"]
+    assert revisions["0048_publish_listing_snapshot"] == "0047_store_templates"
+    assert heads == ["0048_publish_listing_snapshot"]
 
 
 def test_selection_assets_to_catalog_triggers_category_sync(db_session, monkeypatch):

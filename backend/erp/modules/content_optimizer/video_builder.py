@@ -82,12 +82,13 @@ def _build_slideshow_video_locked(image_urls: list[str], *, preset: str = "9:16"
     width, height = PRESETS.get(preset, PRESETS["9:16"])
     duration = duration if 5 <= duration <= 30 else DEFAULT_DURATION
     frames = _load_frame_images(image_urls, (width, height))
-    count = max(FPS, duration * FPS // len(frames))
+    per_image, extra = divmod(duration * FPS, len(frames))
     with tempfile.TemporaryDirectory(prefix="ozon_slides_") as tmp:
         folder = Path(tmp)
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-filter_complex_threads", "1"]
         filters = []
         for index, frame in enumerate(frames):
+            count = per_image + int(index < extra)
             source = folder / f"frame-{index}.jpg"
             frame.save(source, quality=91)
             cmd.extend(("-i", str(source)))

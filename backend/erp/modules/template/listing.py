@@ -90,6 +90,7 @@ class Selection:
     template_id: int | None = None
     name: str = ""
     config: dict | None = None
+    version: int | None = None
 
 
 def resolve(session: Session, store_id: int | None, kind: Kind) -> Selection:
@@ -100,20 +101,25 @@ def resolve(session: Session, store_id: int | None, kind: Kind) -> Selection:
         row = session.get(model, target)
         if row is None or not getattr(row, "enabled", True):
             raise ValueError(f"{kind} 店铺绑定失效，请解绑或重新绑定")
+    elif kind == "image":
+        from ..media.service import list_templates, template_kind
+        enabled = [row for row in list_templates(session) if (row.config or {}).get("enabled", True)]
+        retouch = [row for row in enabled if template_kind(row.config) == "retouch"]
+        # Preserve the legacy pool choice: watermark is used only without retouch templates.
+        default = next((row for row in retouch or enabled if row.is_default), None)
+        if default is None:
+            return Selection("system")
+        return Selection("default", default.id, default.name, dict(default.config or {}))
     else:
-        row = session.scalar(select(model).where(model.is_default.is_(True)).order_by(model.id).limit(1))
+        row = session.scalar(select(model).where(model.is_default.is_(True), model.enabled.is_(True))
+                             .order_by(model.id).limit(1))
         if row is None:
             return Selection("system")
-        if not getattr(row, "enabled", True):
-            raise ValueError(f"{kind} 默认模板已停用")
-        if kind == "image":
-            # Legacy global configurations may predate engine switches.
-            return Selection("default", row.id, row.name, dict(row.config or {}))
     try:
         config = validated_config(kind, row.config)
     except ValueError as exc:
         raise ValueError(f"{kind} 模板「{row.name}」失效，请检查配置或解绑。{exc}") from exc
-    return Selection("store" if target is not None else "default", row.id, row.name, config)
+    return Selection("store" if target is not None else "default", row.id, row.name, config, getattr(row, "version", None))
 
 
 def offer_rule(session: Session, store_id) -> OfferRule | None:

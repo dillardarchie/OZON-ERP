@@ -17,7 +17,7 @@ from ..category import matcher as category_matcher
 from ..category import service as category_service
 from ..category import textnorm as category_textnorm
 from . import attribute_status as attribute_status_module
-from ..template.listing import offer_rule
+from ...shared.platform_sku import restore_offer_provenance
 from . import normalize
 from . import tags as tag_rules
 from .models import (
@@ -896,11 +896,10 @@ def _merge_existing(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
 
 def collect_product(session: Session, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     if not data: raise ValueError("请求体不能为空")
-    rule = offer_rule(session, data.get("storeId"))
-    payload = normalize.clean_marketplace_product(dict(data), rule=rule)
+    payload = normalize.clean_marketplace_product(dict(data))
     if not payload.get("title"): raise ValueError("商品标题不能为空")
     source_category = normalize.normalize_source_category(payload)
-    normalize.sync_rich_content_attribute(payload); normalize.classify_ozon_content(payload); normalize.normalize_publish_fields(payload, rule=rule)
+    normalize.sync_rich_content_attribute(payload); normalize.classify_ozon_content(payload); normalize.normalize_publish_fields(payload)
     _source_links(payload)
     existing = find_by_original_url(session, payload.get("originalUrl", ""))
     if not existing:
@@ -911,7 +910,7 @@ def collect_product(session: Session, data: dict[str, Any]) -> tuple[dict[str, A
         if first.get("sku") or first.get("skuId"): existing = find_by_sku(session, first.get("sku") or first.get("skuId"))
     if existing:
         merged = _merge_existing(existing, payload)
-        normalize.sync_rich_content_attribute(merged); normalize.classify_ozon_content(merged); normalize.normalize_publish_fields(merged, rule=offer_rule(session, merged.get("storeId")))
+        normalize.sync_rich_content_attribute(merged); normalize.classify_ozon_content(merged); normalize.normalize_publish_fields(merged)
         updated = update_product(session, existing["id"], merged, restrict=False)
         current = find_by_id(session, existing["id"]) or updated or merged
         # P0-1：合并已有商品后，若类目缺失/无效/旧缓存未校验则本地重匹配并触发同步
@@ -924,7 +923,7 @@ def collect_product(session: Session, data: dict[str, Any]) -> tuple[dict[str, A
         return updated or merged if not current else current, True
     payload.setdefault("originalUrl", ""); payload.setdefault("platform", "ozon"); payload.setdefault("images", []); payload.setdefault("detailImages", []); payload.setdefault("skuList", []); payload.setdefault("skuAttrs", []); payload.setdefault("variants", []); payload.setdefault("skus", []); payload.setdefault("attributes", []); payload.setdefault("category", ""); payload.setdefault("brand", ""); payload.setdefault("seller", None)
     _match_category(session, payload, source_category)
-    normalize.normalize_publish_fields(payload, rule=rule)
+    normalize.normalize_publish_fields(payload)
     created = create_product(session, payload)
     _enqueue_category_sync(session, [created["id"]], "import")
     return created, False
@@ -1034,7 +1033,10 @@ def update_product(session: Session, product_id: str, updates: dict[str, Any], *
     if not row: return None
     data = {k: v for k, v in updates.items() if not restrict or k in ALLOWED_UPDATE_FIELDS}
     if not data: return _product_to_dict(row)
-    candidate = _product_to_dict(row); candidate.update(data)
+    candidate = _product_to_dict(row)
+    if restrict and isinstance(data.get("skus"), list):
+        restore_offer_provenance(candidate.get("skus"), data["skus"])
+    candidate.update(data)
     if restrict:
         _apply_manual_category_update(session, row, candidate, data)
     # 标签字段（hashtags 为主 / tags 镜像 / tagList 兼容）任一出现都走统一同步：
@@ -1055,7 +1057,10 @@ def update_product(session: Session, product_id: str, updates: dict[str, Any], *
     if explicit_plain or (explicit_empty_rich and str(data.get("description") or "").strip()):
         candidate["richContent"] = ""
         candidate["attributes"] = [attr for attr in (candidate.get("attributes") or []) if not normalize.is_rich_content_attr(attr)]
-    normalize.sync_rich_content_attribute(candidate); normalize.classify_ozon_content(candidate); normalize.normalize_publish_fields(candidate, rule=offer_rule(session, candidate.get("storeId")))
+    normalize.sync_rich_content_attribute(candidate)
+    normalize.classify_ozon_content(candidate)
+    # A status write must survive even when the publication error is an invalid legacy offer.
+    normalize.normalize_publish_fields(candidate, normalize_offers=bool({"skus", "skuList", "variants"} & data.keys()))
     _set_product_fields(row, candidate)
     row.updated_at = _now(); session.flush()
     return _product_to_dict(row)
