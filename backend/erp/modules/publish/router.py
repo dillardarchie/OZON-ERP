@@ -51,10 +51,19 @@ def _error(exc: Exception, code: int = 400):
 def submit_publish(body: PublishRequest, session: Session = Depends(get_session)):
     if not body.productIds:
         _error(ValueError('请选择要发布的商品'))
+    try:
+        selected_store = service.store_service.resolve_store(session, body.storeId) if body.storeId else None
+    except ValueError as exc:
+        selected_store = None
+        store_error = exc
+    else:
+        store_error = None
     tasks, errors = [], []
     for product_id in body.productIds:
         try:
-            task, _record = service.create_task(session, product_id, body.storeId, body.publishMode, body.priceOffset,
+            if store_error:
+                raise store_error
+            task, _record = service.create_task(session, product_id, selected_store, body.publishMode, body.priceOffset,
                                                 body.publisher, warehouse_id=body.warehouseId, stock=body.stock)
             tasks.append(service.task_dict(task))
         except (ValueError, TypeError) as exc:

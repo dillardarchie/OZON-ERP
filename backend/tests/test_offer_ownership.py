@@ -304,10 +304,48 @@ def test_never_submitted_release_after_retries(db_session, offline, monkeypatch,
         assert task.status == 'failed' and task.progress['neverSubmitted'] is True
         assert db_session.get(OfferReservation, (1, '123')) is None
     assert not offline[1]
-    assert service.create_task(db_session, 'next', 1)[0].status == 'pending'
+    replacement, _ = service.create_task(db_session, 'next', 1)
+    assert replacement.status == 'pending'
     db_session.delete(task)
     db_session.commit()
-    assert db_session.get(OfferReservation, (1, '123')) is None
+    reservation = db_session.get(OfferReservation, (1, '123'))
+    assert reservation is not None and reservation.task_id == replacement.id
+
+
+def test_ambiguous_submission_reservation_survives_task_replacement_and_retry(db_session, offline, monkeypatch):
+    for pk in ('owner', 'next'):
+        catalog.create_product(db_session, dict(draft(pk), skus=[{'offerId': '123'}]))
+
+    def timed_out(*args, **kwargs):
+        raise TimeoutError('submission outcome unknown')
+
+    monkeypatch.setattr(service.ozon_client, 'import_products', timed_out)
+    original, _ = service.create_task(db_session, 'owner', 1)
+    original_id = original.id
+    offline[0].pop()()
+    db_session.refresh(original)
+    assert original.status == 'failed' and original.progress['neverSubmitted'] is False
+    assert db_session.get(OfferReservation, (1, '123')).task_id == original_id
+
+    db_session.delete(original)
+    db_session.commit()
+    replacement, _ = service.create_task(db_session, 'owner', 1)
+    assert db_session.get(OfferReservation, (1, '123')).task_id == original_id
+
+    monkeypatch.setattr(service, '_store_creds', lambda *_: ('', '', ''))
+    offline[0].pop()()
+    db_session.refresh(replacement)
+    assert replacement.status == 'failed' and replacement.progress['neverSubmitted'] is True
+    assert db_session.get(OfferReservation, (1, '123')).task_id == original_id
+
+    service.retry_task(db_session, replacement.id)
+    assert db_session.get(OfferReservation, (1, '123')).task_id == original_id
+    offline[0].pop()()
+    db_session.refresh(replacement)
+    assert replacement.progress['neverSubmitted'] is True
+    assert db_session.get(OfferReservation, (1, '123')).task_id == original_id
+    with pytest.raises(ValueError, match='同店货号冲突'):
+        service.create_task(db_session, 'next', 1)
 
 
 @pytest.mark.parametrize('current', [[], ['s'], ['m', 's']])

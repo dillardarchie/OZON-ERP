@@ -97,18 +97,23 @@ def reserve(session, task, offers, *, external_id=None):
     check_store_offers(session, task.store_id, task.product_id, offers, queue=True, external_id=external_id)
     existing = set(session.scalars(select(OfferReservation.offer_id).where(
         OfferReservation.store_id == task.store_id, OfferReservation.offer_id.in_(offers))))
-    for code in offers & existing:
-        reservation = session.get(OfferReservation, (task.store_id, code))
-        reservation.task_id = task.id
     session.add_all(OfferReservation(store_id=task.store_id, offer_id=code,
                                      product_id=task.product_id, task_id=task.id)
                     for code in offers - existing)
 
 
 def release_never_submitted(session, task):
-    """Release only this task's offers after the caller proves no request was sent."""
+    """Release offers only when this task created their durable reservation."""
     session.execute(delete(OfferReservation).where(
         OfferReservation.store_id == task.store_id, OfferReservation.task_id == task.id))
+
+
+def lock_store(session, store_id, *, external_id=None):
+    """Acquire the publish lock order's first row and verify the selected identity."""
+    actual = session.scalar(select(Store.store_id).where(Store.id == store_id).with_for_update())
+    if actual is None or (external_id is not None and external_id != actual):
+        raise ValueError('目标店铺不存在或店铺标识已变更')
+    return actual
 
 
 def check_store_offers(session, store_id, product_id, offers, *, queue=False, external_id=None):
@@ -121,10 +126,8 @@ def check_store_offers(session, store_id, product_id, offers, *, queue=False, ex
             return
         store_id = store.id
     if queue:
-        # Serialize competing queue/retry decisions until the task snapshot is committed.
-        actual = session.scalar(select(Store.store_id).where(Store.id == store_id).with_for_update())
-        if actual is None or (external_id is not None and external_id != actual):
-            raise ValueError('目标店铺不存在或店铺标识已变更')
+        # Store locks precede catalog product locks in publish and retry paths.
+        lock_store(session, store_id, external_id=external_id)
 
     conflict = session.scalar(select(OfferReservation).where(
         OfferReservation.store_id == store_id, OfferReservation.offer_id.in_(offers),

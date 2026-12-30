@@ -231,11 +231,12 @@ def create_record(session, product_id=None, store_id=None, publisher='', platfor
 def create_task(session, product_id, store_id, publish_mode='split', price_offset=0, publisher='', record=None,
                 warehouse_id=None, stock=None):
     if not store_id: raise ValueError('请先选择目标店铺')
+    # Resolve the external/local reference once, then lock store before catalog rows.
+    store = store_id if isinstance(store_id, store_service.Store) else store_service.resolve_store(session, store_id)
+    if not store: raise ValueError('目标店铺不存在')
+    offer_guard.lock_store(session, store.id, external_id=store.store_id)
     product=catalog_service.find_by_id(session,product_id,for_update=True)
     if not product: raise ValueError('商品不存在')
-    # 统一落库为本地主键：老前端传 Ozon 店铺 ID 字符串，Vue 传主键
-    store = store_service.resolve_store(session, store_id)
-    if not store: raise ValueError('目标店铺不存在')
     if record and (record.store_id != store.id or record.product_id != product_id):
         raise ValueError('发布记录与目标商品或店铺冲突')
     snapshot = listing_snapshot.freeze(session, product, store.id, external_id=store.store_id)
@@ -560,8 +561,9 @@ def _execute_task(task_id):
         never_sent = False
         try:
             never_sent = _never_submitted(task)
-            product = catalog_service.find_by_id(session, task.product_id, for_update=True)
             store = _task_store(session, task)
+            offer_guard.lock_store(session, store.id, external_id=store.store_id)
+            product = catalog_service.find_by_id(session, task.product_id, for_update=True)
             if record and (record.store_id not in (None, store.id) or record.product_id != task.product_id):
                 raise ValueError('发布记录与目标商品或店铺冲突')
             if not product:
@@ -1442,10 +1444,12 @@ def retry_task(session, task_id):
         raise ValueError('发布任务不存在')
     if task.status not in ('failed', 'published_with_errors', 'skipped'):
         raise ValueError('只有失败或未完全成功的任务可以重试')
+    store = _task_store(session, task)
+    offer_guard.lock_store(session, store.id, external_id=store.store_id)
     product = catalog_service.find_by_id(session, task.product_id, for_update=True)
     if not product:
         raise ValueError('商品不存在')
-    never_sent = _guard_replay(session, task, product, _task_store(session, task), retry=True)
+    never_sent = _guard_replay(session, task, product, store, retry=True)
     task.status = 'pending'
     task.error = None
     task.errors = []

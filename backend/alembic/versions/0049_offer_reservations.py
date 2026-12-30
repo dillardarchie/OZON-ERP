@@ -20,9 +20,18 @@ def upgrade():
 
 
 def downgrade():
-    # Hold the PostgreSQL table lock through the empty check and DROP.
+    # Run the lock, emptiness check, and DROP in one PostgreSQL transaction.
     if op.get_bind().dialect.name == "postgresql":
-        op.execute("LOCK TABLE offer_reservations IN ACCESS EXCLUSIVE MODE")
+        op.execute("""
+            DO $$ BEGIN
+                LOCK TABLE offer_reservations IN ACCESS EXCLUSIVE MODE;
+                IF EXISTS (SELECT 1 FROM offer_reservations) THEN
+                    RAISE EXCEPTION 'offer_reservations is non-empty; preserve its rows before downgrade';
+                END IF;
+                EXECUTE 'DROP TABLE offer_reservations';
+            END $$
+        """)
+        return
     if op.get_bind().scalar(sa.text("SELECT 1 FROM offer_reservations LIMIT 1")):
         raise RuntimeError("offer_reservations is non-empty; preserve its rows before downgrade")
     op.drop_table("offer_reservations")
