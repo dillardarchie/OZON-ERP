@@ -27,6 +27,10 @@ _ERROR_TRANSLATION_RULES: list[tuple[re.Pattern, str]] = [
      "媒体文件超限：单商品图片加视频总数不得超过 30 个"),
     (re.compile(r"Не удалось загрузить видео.*|VIDEO_DOWNLOAD_ERROR", re.I),
      "视频解析失败：Ozon 无法下载该视频直链，请检查视频链接是否公开可访问"),
+    (re.compile(r"vpl_duration_too_big|video_too_long", re.I),
+     "视频封面/视频超过 30 秒，请更换时长不超过 30 秒的视频"),
+    (re.compile(r"crossborder_duplicate_limit|одинаковых товаров|одинаковый товар.*создан|дубликат.*товар", re.I),
+     "Ozon 审核拒绝建卡：平台判定为重复商品（crossborder_duplicate_limit），该商品不能在当前平台规则下创建"),
     (re.compile(r"Не удалось загрузить изображение.*|IMAGE_DOWNLOAD_ERROR", re.I),
      "图片解析失败：Ozon 无法下载该图片直链，请检查图片网络或转存"),
 
@@ -46,7 +50,7 @@ _ERROR_TRANSLATION_RULES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"BR_brand_in_stop_list", re.I),
      "品牌受限：该品牌在 Ozon 强制认证黑名单中，建议改用“无品牌（Нет бренда）”发布"),
     (re.compile(r"BR_wrong_name", re.I),
-     "品牌名称不合规：品牌名拼写错误或不存在，建议改用“无品牌”"),
+     "品牌审核未通过：请核对 Ozon 返回的品牌名称与认证材料要求"),
     (re.compile(r"Укажите бренд.*|BRAND_IS_REQUIRED", re.I),
      "缺少品牌：请填写品牌，无品牌请选择“无品牌（Нет бренда）”"),
 
@@ -144,6 +148,11 @@ def translate_ozon_error(
 
     for part in parts:
         matched = False
+        if re.search(r"vpl_duration_too_big|video_too_long", part, re.I) or (
+            code_text and re.search(r"vpl_duration_too_big|video_too_long", code_text, re.I)
+        ):
+            translated_parts.append("视频封面/视频超过 30 秒，请更换时长不超过 30 秒的视频")
+            continue
         if _SINGLE_VALUE_ERROR_RE.search(part) or (
             code_text and _SINGLE_VALUE_ERROR_RE.search(code_text)
         ):
@@ -180,8 +189,11 @@ def translate_error_items(errors: list[Any] | None) -> list[str]:
         if isinstance(item, dict):
             # Ozon 标准格式: {"code": "...", "message": "...", "description": "...",
             #                 "attribute_id": 85, "attribute_name": "Бренд"}
-            desc = item.get("description") or item.get("message") or item.get("text") or ""
-            code = item.get("code") or ""
+            texts = item.get("texts") if isinstance(item.get("texts"), dict) else {}
+            nested_text = texts.get("message") or texts.get("description") or ""
+            nested_code = texts.get("code") or ""
+            desc = nested_text or item.get("description") or item.get("message") or item.get("text") or ""
+            code = item.get("code") or nested_code
             attr_name = item.get("attribute_name") or item.get("attributeName") or ""
             attr_id = item.get("attribute_id")
             if attr_id in (None, ""):

@@ -102,6 +102,20 @@ def test_format_ozon_hashtags_matches_observed_output():
     assert formatted[0] == "#t0" and formatted[-1] == "#t29"
 
 
+def test_format_ozon_hashtags_cleans_fixture_73_quotes_parentheses_and_punctuation():
+    formatted = tag_rules.format_ozon_hashtags([
+        'Сувениры "подкова"',
+        "Антистресс (жидкие часы)!",
+        '!!!',
+        'Йо,йо',
+    ])
+    assert formatted == '#Сувениры #подкова #Антистресс #жидкие #часы #Йойо'
+    assert all(
+        char == '#' or char == '_' or char.isalnum() or char.isspace()
+        for char in formatted
+    )
+
+
 def test_parse_ozon_hashtags_roundtrips_and_handles_legacy():
     assert tag_rules.parse_ozon_hashtags(OZON_TAG_STRING) == OZON_TAG_ENTRIES
     assert tag_rules.parse_ozon_hashtags("#Шар_трансформер") == ["Шар_трансформер"]

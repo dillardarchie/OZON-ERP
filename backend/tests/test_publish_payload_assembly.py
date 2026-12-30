@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from erp.modules.publish import payload as payload_assembly
 from erp.modules.publish import image_prep, service as publish_service
+from erp.shared.platform_sku import ensure_platform_sku_codes
 
 COLOR_KEY = '商品颜色（Цвет товара）'
 COLOR_NAME_KEY = '颜色名称（Название цвета）'
@@ -87,11 +88,59 @@ def test_item_has_all_required_top_level_fields():
     assert item['dimension_unit'] == 'mm'
     assert (item['depth'], item['width'], item['height']) == (330, 80, 80)
     assert item['primary_image'] == 'https://cdn.example/cover.jpg'
-    assert item['images'] == ['https://cdn.example/cover.jpg', 'https://cdn.example/2.jpg']
+    assert item['images'] == ['https://cdn.example/2.jpg']
     assert item['vendor'] == 'TestBrand'
     assert item['videos'] == ['https://cdn.example/video.mp4']
     assert item['points_for_reviews'] == '10'
     assert item['description'] == '商品描述'
+
+
+def test_image_payload_uses_primary_plus_additional_limit_of_thirty():
+    for count in (30, 31):
+        product = _product(images=[f'https://cdn.example/{index}.jpg' for index in range(count)])
+        item = payload_assembly.build_ozon_product_items(product)[0]
+        assert item['primary_image'] == 'https://cdn.example/0.jpg'
+        assert len(item['images']) == min(count, 30) - 1
+        diagnostics = payload_assembly.validate_ozon_product_items(product, [item])
+        assert diagnostics['valid'] is True
+    product = _product()
+    over_limit = [{
+        'name': 'Product', 'offer_id': 'SKU-1', 'description_category_id': 17028741,
+        'type_id': 92851, 'price': '100', 'primary_image': 'https://cdn.example/primary.jpg',
+        'images': [f'https://cdn.example/{index}.jpg' for index in range(30)],
+    }]
+    diagnostics = payload_assembly.validate_ozon_product_items(product, over_limit)
+    assert diagnostics['valid'] is False
+    assert any('图片数量超过 30' in error for error in diagnostics['errors'])
+
+
+def test_offer_id_generation_preserves_legal_manual_value_and_source_sku_semantics():
+    manual = 'Manual-' + 'A' * 43
+    product = {
+        'sourceName': '1688',
+        'skus': [
+            {'offerId': manual, 'sourceSku': 'manual-source'},
+            {'offerId': 'x' * 51, 'sourceSku': '长源SKU-123456789'},
+        ],
+    }
+    skus = ensure_platform_sku_codes(product)
+    assert skus[0]['offerId'] == manual
+    assert len(skus[0]['offerId']) == 50
+    assert len(skus[1]['offerId']) <= 50
+    assert skus[1]['offerId'].isalnum()
+    assert skus[1]['sourceSku'] == '长源SKU-123456789'
+
+
+def test_preflight_rejects_offer_ids_over_fifty_characters_without_schema_lookup():
+    product = _product()
+    item = {
+        'name': '商品', 'offer_id': 'X' * 51, 'description_category_id': 17028741,
+        'type_id': 92851, 'price': '100', 'primary_image': 'https://cdn.example/1.jpg',
+        'images': [], 'sources': [{'offer_id': 'Y' * 51}],
+    }
+    result = payload_assembly.validate_ozon_product_items(product, [item])
+    assert result['valid'] is False
+    assert len([error for error in result['errors'] if 'offer_id' in error]) == 2
 
 
 def test_vat_rate_is_mapped_to_ozon_decimal_values():
@@ -266,7 +315,8 @@ def test_split_mode_builds_one_item_per_sku_with_own_offer_id_and_images():
     items = payload_assembly.build_ozon_product_items(product, publish_mode='split')
     assert [item['offer_id'] for item in items] == ['SKU-A', 'SKU-B']
     # SKU 主图在最前，商品图集不丢失
-    assert items[0]['images'][0] == 'https://cdn.example/a.jpg'
+    assert items[0]['primary_image'] == 'https://cdn.example/a.jpg'
+    assert items[0]['images'][0] == 'https://cdn.example/cover.jpg'
     assert 'https://cdn.example/cover.jpg' in items[0]['images']
     for item in items:
         assert len(item['sources']) == 1
@@ -792,7 +842,8 @@ def test_legacy_parity_330000mm_normalizes_to_330_and_sources_carry_it():
     assert [item['offer_id'] for item in items] == ['SKU-GREEN', 'SKU-BLACK']
     assert [item['name'] for item in items] == ['测试商品', '测试商品']
     # SKU 主图排最前，商品图集不丢失
-    assert items[0]['images'] == ['https://cdn.example/green.jpg', 'https://cdn.example/cover.jpg', 'https://cdn.example/2.jpg']
+    assert items[0]['primary_image'] == 'https://cdn.example/green.jpg'
+    assert items[0]['images'] == ['https://cdn.example/cover.jpg', 'https://cdn.example/2.jpg']
     for item in items:
         color_name = next(attr for attr in item['attributes'] if attr['id'] == 10097)
         assert color_name['values'][0]['value']

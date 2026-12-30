@@ -759,6 +759,23 @@ def _stock_readiness(product_info):
     return 'waiting', STOCK_WAIT_MESSAGE
 
 
+def _is_card_or_duplicate_rejection(product_info):
+    statuses = (product_info or {}).get('statuses') or {}
+    state = ' '.join(str(statuses.get(key) or '') for key in ('moderate_status', 'status_failed')).lower()
+    errors = (product_info or {}).get('errors') or []
+    error_text = ' '.join(
+        ' '.join(str(error.get(key) or '') for key in ('code', 'message', 'description'))
+        + ' ' + ' '.join(str(value or '') for value in (error.get('texts') or {}).values())
+        for error in errors if isinstance(error, dict)
+    ).lower()
+    rejected = any(token in state for token in ('declined', 'rejected'))
+    card_reason = any(token in error_text or token in state for token in (
+        'crossborder_duplicate_limit', 'product is not created',
+        'товар отклон', 'недоступен к созданию', 'одинаковых товаров',
+    ))
+    return rejected and card_reason
+
+
 def _bump_stock_attempts(task):
     progress = dict(task.progress or {})
     progress['stock_sync_attempts'] = int(progress.get('stock_sync_attempts') or 0) + 1
@@ -961,6 +978,7 @@ def _apply_stock_if_configured(session, task, items, cid, key, product_infos=Non
     ready_rows = []
     waiting_msgs = []
     permanent_msgs = []
+    moderation_rejected_msgs = []
     has_unknown = False
     for row in pending_rows:
         info = _get_row_product_info(row, cid, key, cache)
@@ -973,6 +991,8 @@ def _apply_stock_if_configured(session, task, items, cid, key, product_infos=Non
             row_key = _row_stock_key(row)
             rejected_keys.add(row_key)
             rejected_messages[row_key] = msg or STOCK_REJECTED_MESSAGE
+            if _is_card_or_duplicate_rejection(info):
+                moderation_rejected_msgs.append(msg or STOCK_REJECTED_MESSAGE)
         else:
             has_unknown = True
 
@@ -1026,6 +1046,25 @@ def _apply_stock_if_configured(session, task, items, cid, key, product_infos=Non
         rejected_messages.get(key) or STOCK_REJECTED_MESSAGE
         for key in sorted(active_rejected)
     ]
+
+    if moderation_rejected_msgs:
+        message = '；'.join(dict.fromkeys(moderation_rejected_msgs))
+        task.status = 'failed'
+        task.stock_status = 'failed'
+        task.error = message
+        progress['stock_terminal'] = True
+        progress['moderation_rejected'] = True
+        progress.pop('stock_last_error', None)
+        task.progress = progress
+        catalog_service.update_product(session, task.product_id, {
+            'status': 'unpublished', 'publishStatus': 'failed', 'publishTaskId': task.id,
+        })
+        record = session.scalar(select(PublishRecord).where(PublishRecord.publish_task_id == task.id))
+        if record:
+            record.status = 'failed'
+            record.error = message
+            record.errors = task.errors
+        return
 
     if rejected_msgs or permanent_msgs:
         parts = list(dict.fromkeys([*rejected_msgs, *permanent_msgs]))

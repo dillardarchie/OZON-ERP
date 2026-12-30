@@ -437,3 +437,24 @@ def test_prepare_publish_blocks_conflicting_85_and_writeback_does_not_grow(api_e
     assert len(stored_85) == 1
     assert stored_85[0]["values"] == [{"dictionary_value_id": 126745801}]
     assert stored_85[0]["dictionary_value_id"] == 126745801
+
+
+def test_translator_prefers_nested_video_duration_and_duplicate_limit_codes():
+    video = translate_error_items([{
+        "code": "VIDEO_DOWNLOAD_ERROR",
+        "message": "Не удалось загрузить видео по ссылке",
+        "texts": {"message": "vpl_duration_too_big"},
+    }])
+    assert len(video) == 1
+    assert "超过 30 秒" in video[0]
+    assert "直链" not in video[0]
+
+    duplicate = translate_error_items([{
+        "code": "crossborder_duplicate_limit",
+        "texts": {"message": "Одинаковых товаров уже достаточно, товар недоступен к созданию"},
+    }])
+    assert "重复商品" in duplicate[0]
+
+    brand = translate_ozon_error("BR_wrong_name")
+    assert "认证材料要求" in brand
+    assert "无品牌" not in brand

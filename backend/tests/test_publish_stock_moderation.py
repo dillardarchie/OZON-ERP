@@ -487,6 +487,53 @@ def test_rejected_moderation_and_status_failed_are_terminal(api_client, db_sessi
     assert stock_calls == []
 
 
+def test_ten_stock_rows_with_duplicate_moderation_rejection_fail_task_and_record_once(api_client, db_session, monkeypatch):
+    store = _store(api_client)
+    task, record = _task_with_record(
+        db_session, store["id"], task_id="task-duplicate-ten",
+        status="published", stock_status="pending_moderation",
+        ozon_product_ids=[str(7500000000 + index) for index in range(10)],
+    )
+    items = [{
+        "status": "imported", "product_id": 7500000000 + index,
+        "offer_id": f"offer-{index}", "errors": [],
+    } for index in range(10)]
+    duplicate = {
+        **_pending_info(),
+        "statuses": {"status": "failed", "moderate_status": "declined",
+                      "status_failed": "crossborder_duplicate_limit"},
+        "errors": [{
+            "code": "crossborder_duplicate_limit",
+            "texts": {"message": "Одинаковых товаров уже достаточно, товар недоступен к созданию"},
+        }],
+    }
+    lookups = []
+    stock_calls = []
+    monkeypatch.setattr(ozon_client, "get_import_info", lambda *a, **k: {"result": {"items": items}})
+    monkeypatch.setattr(ozon_client, "get_product_info", lambda *a, **k: lookups.append(1) or duplicate)
+    monkeypatch.setattr(ozon_client, "get_product_info_list", lambda *a, **k: [duplicate] * 10)
+    monkeypatch.setattr(ozon_client, "update_stocks", lambda *a, **k: stock_calls.append(a) or {"result": []})
+
+    response = api_client.post(f"/api/publish/{task.id}/sync-stock")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["status"] == "failed"
+    assert data["stockStatus"] == "failed"
+    assert "库存设置失败" not in data["error"]
+    assert "重复商品" in data["error"]
+    assert data["progress"]["moderation_rejected"] is True
+    assert data["progress"]["stock_terminal"] is True
+    assert stock_calls == []
+    db_session.refresh(record)
+    assert record.status == "failed"
+    assert record.error == data["error"]
+
+    previous_lookups = len(lookups)
+    response = api_client.post(f"/api/publish/{task.id}/sync-stock")
+    assert response.status_code == 200, response.text
+    assert len(lookups) == previous_lookups
+    assert stock_calls == []
+
 def test_multi_sku_partial_success_keeps_done_keys_and_isolates_errors(api_client, db_session, monkeypatch):
     store = _store(api_client)
     item1 = {"status": "imported", "product_id": 1001, "offer_id": "offer-1", "errors": []}

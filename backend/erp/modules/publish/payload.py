@@ -22,7 +22,7 @@ from typing import Any
 
 from ...shared import ozon_client
 from ...shared.ozon_client import OzonAPIError
-from ...shared.platform_sku import ensure_platform_sku_codes
+from ...shared.platform_sku import ensure_platform_sku_codes, make_platform_offer_id
 from ..catalog import tags as catalog_tags
 from ..category import service as category_service
 from ..store import service as store_service
@@ -467,6 +467,9 @@ def _match_attr_name(src_name, ozon_name, ozon_name_zh):
     s = str(src_name).lower().strip()
     o = str(ozon_name or '').lower().strip()
     oz = str(ozon_name_zh or '').lower().strip()
+    short_unit_tokens = {'см', 'шт', 'мм', 'г', 'кг', 'мл', 'л', 'м'}
+    if s in short_unit_tokens:
+        return s == o or s == oz
 
     if s == o or s == oz:
         return True
@@ -641,6 +644,13 @@ def parse_characteristics_from_description(description):
     segment = re.split(r'\r?\n', tail, maxsplit=1)[0].strip()
     if not segment:
         return []
+    unit_comma = '\ue000'
+    segment = re.sub(
+        r',\s*(см|шт|мм|г|кг|мл|л|м)\s*[:：]',
+        lambda match: f'{unit_comma}{match.group(1)}:',
+        segment,
+        flags=re.I,
+    )
     parts = re.split(r',\s*(?=[^,.:：;]{1,80}\s*[:：])', segment)
     parsed = []
     seen = set()
@@ -648,6 +658,7 @@ def parse_characteristics_from_description(description):
         if ':' not in part and '：' not in part:
             continue
         title, value = re.split(r'[:：]', part, maxsplit=1)
+        title = title.replace(unit_comma, ', ')
         title = _normalize_characteristic_text(title)
         value = _normalize_characteristic_text(value)
         if index == len(parts) - 1:
@@ -1845,6 +1856,21 @@ def validate_ozon_product_items(product, items, schema=None):
         return {'valid': False, 'errors': ['缺少 descriptionCategoryId 或 typeId'], 'warnings': [], 'schemaPending': True}
 
     marketing_errors = _collect_hashtag_marketing_errors(items)
+    hard_errors = []
+    for index, item in enumerate(items or [], start=1):
+        prefix = f'item[{index}]'
+        offer_id = str(item.get('offer_id') or '').strip()
+        if offer_id and len(offer_id) > 50:
+            hard_errors.append(f'{prefix} offer_id 长度超过 Ozon 50 字符上限（当前 {len(offer_id)}）')
+        image_count = len(item.get('images') or []) + (1 if item.get('primary_image') else 0)
+        if image_count > 30:
+            hard_errors.append(f'{prefix} 图片数量超过 30 张上限（当前 {image_count} 张）')
+        for source_index, source in enumerate(item.get('sources') or [], start=1):
+            source_offer = str(source.get('offer_id') or '').strip()
+            if source_offer and len(source_offer) > 50:
+                hard_errors.append(f'{prefix}.sources[{source_index}] offer_id 长度超过 Ozon 50 字符上限')
+    if hard_errors:
+        return {'valid': False, 'errors': hard_errors, 'warnings': warnings, 'schemaPending': True}
 
     if schema.session is not None:
         try:
@@ -1900,10 +1926,11 @@ def validate_ozon_product_items(product, items, schema=None):
         for field in ('name', 'offer_id', 'description_category_id', 'type_id', 'price'):
             if item.get(field) in (None, '', []):
                 errors.append(f'{prefix} 缺少 {field}')
-        if not item.get('images'):
+        primary_image = item.get('primary_image')
+        additional_images = item.get('images') or []
+        image_count = len(additional_images) + (1 if primary_image else 0)
+        if not image_count:
             errors.append(f'{prefix} 缺少商品图片')
-        elif len(item.get('images') or []) > 30:
-            errors.append(f'{prefix} 图片数量超过 30 张上限（当前 {len(item.get("images"))} 张）')
         if re.search(r'(?i)\bozon\b', str(item.get('name') or '')):
             errors.append(f'{prefix} 标题不能包含 "OZON" 品牌词（合规校验限制）')
         for field in ('weight', 'width', 'height', 'depth'):
@@ -3007,6 +3034,7 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
     else:
         images = []
     primary_image = images[0] if images else ''
+    additional_images = images[1:]
     depth, width, height = _resolve_item_dimensions(product)
 
     skus = product.get('skus') or []
@@ -3154,7 +3182,9 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
     attribute_conflicts: list[dict[str, Any]] = []
     item = {
         'name': cleaned_title,
-        'offer_id': first_sku_code or str(product.get('id', '')),
+        'offer_id': first_sku_code or make_platform_offer_id(
+            product.get('sku') or product.get('sourceSku') or product.get('id') or 'ITEM'
+        ),
         'description_category_id': product.get('descriptionCategoryId'),
         'type_id': product.get('typeId'),
         'price': price_str,
@@ -3167,7 +3197,7 @@ def build_ozon_product_item(product, store_id=None, schema=None, currency_code=N
         'height': height,
         'depth': depth,
         'primary_image': primary_image,
-        'images': images,
+        'images': additional_images,
         'attributes': build_ozon_attributes(
             product_attrs,
             single_value_ids=single_value_ids,

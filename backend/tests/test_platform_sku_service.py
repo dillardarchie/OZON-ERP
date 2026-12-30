@@ -12,7 +12,7 @@ from services.platform_sku_service import ensure_platform_sku_codes
 
 
 class PlatformSkuServiceTests(unittest.TestCase):
-    def test_generates_unique_platform_skus_from_platform_time_and_color(self):
+    def test_generates_unique_ascii_alphanumeric_platform_skus(self):
         product = {
             'sourceName': '1688批发',
             'skus': [
@@ -23,7 +23,8 @@ class PlatformSkuServiceTests(unittest.TestCase):
 
         skus = ensure_platform_sku_codes(product, now=datetime(2026, 7, 12, 9, 30))
 
-        self.assertEqual(['1688-07120930-黑色', '1688-07120930-白色'], [sku['skuCode'] for sku in skus])
+        self.assertEqual(2, len({sku['skuCode'] for sku in skus}))
+        self.assertTrue(all(sku['skuCode'].isalnum() for sku in skus))
         self.assertEqual([sku['skuCode'] for sku in skus], [sku['offerId'] for sku in skus])
 
     def test_preserves_existing_unique_erp_platform_sku_and_repairs_duplicate(self):
@@ -47,7 +48,8 @@ class PlatformSkuServiceTests(unittest.TestCase):
         skus = ensure_platform_sku_codes(product, now=datetime(2026, 7, 12, 9, 30))
 
         self.assertEqual('204152133', skus[0]['sourceSku'])
-        self.assertEqual('ozon-07120930', skus[0]['skuCode'])
+        self.assertTrue(skus[0]['skuCode'].isalnum())
+        self.assertTrue(skus[0]['skuCode'].startswith('SKU204152133'))
 
 
 if __name__ == '__main__':

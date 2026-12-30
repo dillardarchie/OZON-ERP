@@ -142,6 +142,25 @@ def test_parse_characteristics_ignores_unrelated_description():
     assert payload_assembly.parse_characteristics_from_description("普通商品描述，无特征段") == []
 
 
+def test_fixture_69_comma_unit_keys_parse_as_single_characteristics():
+    description = (
+        "Характеристики товара: Тип: Сувенир, Количество в упаковке, шт: 1, "
+        "Ширина, см: 8, Длина, см: 15, Высота, см: 6, Артикул: 1828051033."
+    )
+    parsed = payload_assembly.parse_characteristics_from_description(description)
+    by_title = {item['title']: item['value'] for item in parsed}
+    assert by_title == {
+        'Тип': 'Сувенир',
+        'Количество в упаковке, шт': '1',
+        'Ширина, см': '8',
+        'Длина, см': '15',
+        'Высота, см': '6',
+        'Артикул': '1828051033',
+    }
+    assert payload_assembly._match_attr_name('см', 'Ширина, см', '宽度') is False
+    assert payload_assembly._match_attr_name('шт', 'Количество в упаковке, шт', '包装数量') is False
+
+
 def test_extract_characteristics_merges_structured_and_description():
     product = {
         "characteristics": [{"title": "Материал", "value": "Пластик"}],

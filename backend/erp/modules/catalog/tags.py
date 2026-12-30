@@ -244,7 +244,11 @@ def format_ozon_hashtags(tags: Any) -> str:
                 continue
             if lower.strip('_-') in TAG_STOPWORDS:
                 continue
-            clean = stripped.replace(' ', '_').replace('-', '_').strip('_')
+            clean = stripped.replace(' ', '_').replace('-', '_')
+            clean = ''.join(
+                char for char in clean
+                if char == '_' or char.isalnum()
+            ).strip('_')
             if clean and clean.lower() not in TAG_STOPWORDS:
                 candidates.append((lower.replace('-', '_'), clean))
 
