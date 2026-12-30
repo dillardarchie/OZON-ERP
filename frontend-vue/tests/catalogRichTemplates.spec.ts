@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
 }))
 vi.mock('@/shared/api/http', () => ({ http: mocks.http }))
 vi.mock('@/shared/toast', () => ({ toast: mocks.toast }))
-vi.mock('vue-router', () => ({ useRoute: () => mocks.route }))
+vi.mock('vue-router', () => ({ useRoute: () => mocks.route, useRouter: () => ({ push: () => undefined }) }))
 vi.mock('@/legacy/collect/adapter', () => ({ installLegacyApi: () => undefined }))
 vi.mock('@/legacy/collect/loader', () => ({ loadLegacyCollect: () => Promise.resolve() }))
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { AlertTriangle, Download, FolderInput, Layers, Plug, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Star, Trash2, UploadCloud, X, Zap, ZoomIn } from 'lucide-vue-next'
+import { AlertTriangle, Download, FolderInput, Plug, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Star, Trash2, UploadCloud, X, ZoomIn } from 'lucide-vue-next'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
 import {
@@ -13,6 +13,8 @@ import {
   type CatalogImportProgress,
   type CatalogImportResult,
 } from '../importFeedback'
+import BatchPublishDialog from '../../publish/components/BatchPublishDialog.vue'
+import type { BatchPublishOutcome, BatchPublishPayload } from '../../publish/composables/usePublishStores'
 
 type Amount = string | null
 interface Dimensions { length_mm?: Amount; width_mm?: Amount; height_mm?: Amount; weight_g?: Amount }
@@ -226,122 +228,9 @@ function removeSelected() {
     .catch(e => toast((e as Error).message, 'error'))
     .finally(() => { deleting.value = false })
 }
-// 上架至 Ozon：智能多店铺分配（配额上满/平均分配/全量铺货/手动微调）
-type AllocationMode = 'quota_fill' | 'average' | 'full_copy' | 'manual'
+// 上架至 Ozon：共享多店铺智能发布弹窗（配额上满/平均分配/全量铺货/手动微调）
 const publishDialog = ref(false)
-const publishing = ref(false)
-const publishLoadingOptions = ref(false)
-const publishMode = ref<AllocationMode>('quota_fill')
-
-interface StorePublishOption {
-  id: number
-  name: string
-  storeId: string
-  currency: string
-  warehouses: { warehouseId: number; name: string }[]
-  warehouseError: string | null
-  limits: {
-    dailyRemain: number
-    dailyLimit: number
-    dailyUsage: number
-    totalRemain: number
-    totalLimit: number
-  } | null
-  limitError: string | null
-  // UI 交互状态
-  checked: boolean
-  warehouseId: number | ''
-  stock: number | ''
-  count: number
-}
-
-const storeOptions = ref<StorePublishOption[]>([])
-
-const allStoresChecked = computed({
-  get: () => storeOptions.value.length > 0 && storeOptions.value.every((s) => s.checked),
-  set: (val: boolean) => {
-    storeOptions.value.forEach((s) => { s.checked = val })
-    recalculateAllocation()
-  },
-})
-
-const checkedStoreCount = computed(() => storeOptions.value.filter((s) => s.checked).length)
-
-const totalPlanned = computed(() => {
-  if (publishMode.value === 'full_copy') {
-    return checkedStoreCount.value > 0 ? selected.value.size : 0
-  }
-  return storeOptions.value.filter((s) => s.checked).reduce((sum, s) => sum + (Number(s.count) || 0), 0)
-})
-
-const unallocatedRemaining = computed(() => {
-  if (publishMode.value === 'full_copy') return 0
-  return Math.max(0, selected.value.size - totalPlanned.value)
-})
-
-const overAllocated = computed(() => {
-  if (publishMode.value === 'full_copy') return false
-  return totalPlanned.value > selected.value.size
-})
-
-const hasOverQuotaWarning = computed(() => {
-  return storeOptions.value.some((s) => s.checked && s.limits && s.count > s.limits.dailyRemain)
-})
-
-function recalculateAllocation() {
-  const totalAssets = selected.value.size
-  const checked = storeOptions.value.filter((s) => s.checked)
-  if (!checked.length) {
-    storeOptions.value.forEach((s) => { s.count = 0 })
-    return
-  }
-
-  if (publishMode.value === 'quota_fill') {
-    // ⚡ 配额上满模式：根据各店铺今日剩余额度自动把各店塞满，商品互不重复
-    let remaining = totalAssets
-    for (const store of storeOptions.value) {
-      if (!store.checked) {
-        store.count = 0
-        continue
-      }
-      const remainQuota = store.limits?.dailyRemain ?? 100
-      const alloc = Math.min(remainQuota, remaining)
-      store.count = alloc
-      remaining -= alloc
-    }
-  } else if (publishMode.value === 'average') {
-    // ⚖️ 平均分配模式：勾选的店铺平分总商品数（多余的逐个分派），商品互不重复
-    const count = checked.length
-    const base = Math.floor(totalAssets / count)
-    let extra = totalAssets % count
-    for (const store of storeOptions.value) {
-      if (!store.checked) {
-        store.count = 0
-        continue
-      }
-      store.count = base + (extra > 0 ? 1 : 0)
-      if (extra > 0) extra--
-    }
-  } else if (publishMode.value === 'full_copy') {
-    // 📦 全量铺货模式：所有勾选店铺均获得全部商品
-    for (const store of storeOptions.value) {
-      if (!store.checked) {
-        store.count = 0
-        continue
-      }
-      store.count = totalAssets
-    }
-  }
-}
-
-function handleModeChange(mode: AllocationMode) {
-  publishMode.value = mode
-  recalculateAllocation()
-}
-
-function onStoreCheckChanged() {
-  recalculateAllocation()
-}
+const selectedIds = computed(() => [...selected.value])
 
 async function openPublish() {
   if (!selected.value.size) { toast('请先勾选要上架的资产', 'error'); return }
@@ -350,108 +239,53 @@ async function openPublish() {
     if (status.data.hint) {
       if (!window.confirm(`${status.data.hint}\n\n仍要继续上架吗？`)) return
     }
-    publishLoadingOptions.value = true
-    publishDialog.value = true
-
-    const res = await http.get<{ stores: any[] }>('/api/publish/stores-publish-options')
-    const rawStores = res.data.stores || []
-    if (!rawStores.length) {
-      toast('没有可用的已授权店铺，请先在店铺管理中添加并绑定 API 密钥', 'error')
-      publishDialog.value = false
-      return
-    }
-
-    storeOptions.value = rawStores.map((s) => ({
-      id: s.id,
-      name: s.name,
-      storeId: s.storeId,
-      currency: s.currency || 'RUB',
-      warehouses: s.warehouses || [],
-      warehouseError: s.warehouseError,
-      limits: s.limits,
-      limitError: s.limitError,
-      checked: true,
-      warehouseId: (s.warehouses && s.warehouses.length) ? s.warehouses[0].warehouseId : '',
-      stock: 5,
-      count: 0,
-    }))
-
-    recalculateAllocation()
   } catch (e) {
     toast((e as Error).message, 'error')
-    publishDialog.value = false
-  } finally {
-    publishLoadingOptions.value = false
+    return
   }
+  publishDialog.value = true
 }
 
-async function confirmPublish() {
+async function handlePublishSubmit(payload: BatchPublishPayload): Promise<BatchPublishOutcome> {
   const ids = [...selected.value]
-  if (!ids.length) return
-  const checked = storeOptions.value.filter((s) => s.checked && Number(s.count) > 0)
-  if (!checked.length) {
-    toast('请至少勾选一家店铺并分配大于 0 的商品数量', 'error')
-    return
-  }
+  const res = await http.post<{
+    converted: number
+    skipped: number
+    taskIds: string[]
+    storeSummary: { storeId: number; count: number }[]
+    errors: { storeId?: number; productId?: string; error: string }[]
+  }>('/api/selection/assets/publish', {
+    ids,
+    mode: payload.mode,
+    targets: payload.targets.map((t) => ({
+      storeId: t.storeId,
+      warehouseId: t.warehouseId,
+      stock: t.stock,
+      count: t.count,
+      assetIds: t.itemIds,
+    })),
+  })
 
-  if (publishMode.value !== 'full_copy' && totalPlanned.value > ids.length) {
-    toast(`分配总数 (${totalPlanned.value}) 超出了已勾选商品数 (${ids.length})`, 'error')
-    return
-  }
-
-  publishing.value = true
-  try {
-    const targets = []
-    let offset = 0
-    for (const store of checked) {
-      const cnt = Number(store.count) || 0
-      let sliceIds: string[] = []
-      if (publishMode.value === 'full_copy') {
-        sliceIds = [...ids]
-      } else {
-        sliceIds = ids.slice(offset, offset + cnt)
-        offset += cnt
-      }
-      targets.push({
-        storeId: store.id,
-        warehouseId: store.warehouseId || null,
-        stock: store.stock === '' ? null : Number(store.stock),
-        count: sliceIds.length,
-        assetIds: sliceIds,
-      })
-    }
-
-    const res = await http.post<{
-      converted: number
-      skipped: number
-      taskIds: string[]
-      storeSummary: { storeId: number; count: number }[]
-      errors: { storeId?: number; productId?: string; error: string }[]
-    }>('/api/selection/assets/publish', {
-      ids,
-      mode: publishMode.value,
-      targets,
+  const data = res.data
+  const ok = data.taskIds?.length || 0
+  const summaryText = (data.storeSummary || [])
+    .map((sm) => {
+      const found = payload.targets.find((t) => t.storeId === sm.storeId)
+      return found ? `${found.storeName}: ${sm.count}款` : `${sm.count}款`
     })
+    .join(' · ')
 
-    const data = res.data
-    const ok = data.taskIds?.length || 0
-    const summaryText = (data.storeSummary || [])
-      .map((sm) => {
-        const found = storeOptions.value.find((s) => s.id === sm.storeId)
-        return found ? `${found.name}: ${sm.count}款` : `${sm.count}款`
-      })
-      .join(' · ')
-
-    const msg = `成功创建 ${ok} 个发布任务${summaryText ? ` (${summaryText})` : ''}${data.skipped ? `，跳过 ${data.skipped} 条` : ''}${data.errors?.length ? `，部分异常 ${data.errors.length} 项` : ''}`
-    toast(msg, ok ? 'success' : 'error')
-    if (data.errors?.length) console.warn('[上架] 异常明细:', data.errors)
-    publishDialog.value = false
-    selected.value = new Set()
-    if (ok) router.push('/publish')
-  } catch (e) {
-    toast((e as Error).message, 'error')
-  } finally {
-    publishing.value = false
+  const msg = `成功创建 ${ok} 个发布任务${summaryText ? ` (${summaryText})` : ''}${data.skipped ? `，跳过 ${data.skipped} 条` : ''}${data.errors?.length ? `，部分异常 ${data.errors.length} 项` : ''}`
+  if (data.errors?.length) console.warn('[上架] 异常明细:', data.errors)
+  selected.value = new Set()
+  if (ok) router.push('/publish')
+  return {
+    ok: ok > 0,
+    close: true,
+    message: msg,
+    level: ok ? 'success' : 'error',
+    partial: ok > 0 && Boolean(data.errors?.length),
+    data,
   }
 }
 
@@ -1103,186 +937,13 @@ onBeforeUnmount(() => {
           </div>
         </section>
       </div>
-      <div v-if="publishDialog" class="mask" @click.self="publishDialog = false">
-        <section class="dialog publish-dialog-pro" role="dialog" aria-modal="true">
-          <header class="pub-header">
-            <div class="pub-title-group">
-              <span class="pub-badge">多店铺智能上架</span>
-              <h2>批量发布至 Ozon</h2>
-            </div>
-            <button class="button icon-btn" aria-label="关闭" @click="publishDialog = false"><X :size="18" /></button>
-          </header>
-
-          <!-- 模式切换 Segmented Control -->
-          <div class="mode-tabs">
-            <button
-              type="button"
-              class="mode-tab"
-              :class="{ active: publishMode === 'quota_fill' }"
-              @click="handleModeChange('quota_fill')"
-            >
-              <Zap :size="14" />
-              <span>配额上满</span>
-              <span class="tab-tag rec">推荐</span>
-            </button>
-            <button
-              type="button"
-              class="mode-tab"
-              :class="{ active: publishMode === 'average' }"
-              @click="handleModeChange('average')"
-            >
-              <SlidersHorizontal :size="14" />
-              <span>平均分配</span>
-            </button>
-            <button
-              type="button"
-              class="mode-tab"
-              :class="{ active: publishMode === 'full_copy' }"
-              @click="handleModeChange('full_copy')"
-            >
-              <Layers :size="14" />
-              <span>全量铺货</span>
-            </button>
-            <button
-              type="button"
-              class="mode-tab"
-              :class="{ active: publishMode === 'manual' }"
-              @click="handleModeChange('manual')"
-            >
-              <span>手动微调</span>
-            </button>
-          </div>
-
-          <!-- 汇总信息卡片 -->
-          <div class="pub-summary-banner">
-            <div class="sum-item">
-              <span class="sum-lbl">已勾选商品</span>
-              <span class="sum-val val-primary">{{ selected.size }} <small>款</small></span>
-            </div>
-            <div class="sum-divider"></div>
-            <div class="sum-item">
-              <span class="sum-lbl">计划上传</span>
-              <span class="sum-val val-success">{{ totalPlanned }} <small>款</small></span>
-            </div>
-            <div class="sum-divider"></div>
-            <div class="sum-item">
-              <span class="sum-lbl">参与店铺</span>
-              <span class="sum-val">{{ checkedStoreCount }} <small>家</small></span>
-            </div>
-            <div class="sum-divider" v-if="publishMode !== 'full_copy'"></div>
-            <div class="sum-item" v-if="publishMode !== 'full_copy'">
-              <span class="sum-lbl">剩余未分</span>
-              <span class="sum-val val-muted">{{ unallocatedRemaining }} <small>款</small></span>
-            </div>
-          </div>
-
-          <!-- 警告提示条 -->
-          <div v-if="overAllocated" class="alert-strip danger">
-            <AlertTriangle :size="15" />
-            <span>分配总数 ({{ totalPlanned }}) 超过了已勾选商品数 ({{ selected.size }})，请减少分配数量。</span>
-          </div>
-          <div v-else-if="hasOverQuotaWarning" class="alert-strip warning">
-            <AlertTriangle :size="15" />
-            <span>部分店铺分配数超过了今日剩余额度，提交后可能被 Ozon 官方阻断，建议切换至「配额上满」。</span>
-          </div>
-
-          <!-- 店铺配置表格 -->
-          <div class="pub-table-wrap">
-            <table class="pub-table">
-              <thead>
-                <tr>
-                  <th style="width: 36px; text-align: center;">
-                    <input type="checkbox" v-model="allStoresChecked" />
-                  </th>
-                  <th>店铺名称</th>
-                  <th style="width: 150px;">发货仓库</th>
-                  <th style="width: 160px;">今日上品额度</th>
-                  <th style="width: 110px;">分配款数</th>
-                  <th style="width: 95px;">初始库存</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-if="publishLoadingOptions">
-                  <td colspan="6" style="text-align: center; padding: 24px; color: #64748b;">
-                    <span>正在拉取各店铺实时仓库与上品配额…</span>
-                  </td>
-                </tr>
-                <tr v-else-if="!storeOptions.length">
-                  <td colspan="6" style="text-align: center; padding: 24px; color: #94a3b8;">
-                    <span>暂无可用店铺，请前往店铺管理添加并授权</span>
-                  </td>
-                </tr>
-                <tr v-for="s in storeOptions" :key="s.id" :class="{ disabled: !s.checked }">
-                  <td style="text-align: center;">
-                    <input type="checkbox" v-model="s.checked" @change="onStoreCheckChanged" />
-                  </td>
-                  <td>
-                    <div class="store-cell">
-                      <span class="store-name">{{ s.name }}</span>
-                      <span class="store-id-tag">{{ s.storeId }}</span>
-                      <span class="store-cur-tag">{{ s.currency }}</span>
-                    </div>
-                  </td>
-                  <td>
-                    <select v-model="s.warehouseId" :disabled="!s.checked" class="mini-select">
-                      <option v-for="w in s.warehouses" :key="w.warehouseId" :value="w.warehouseId">{{ w.name }}</option>
-                      <option v-if="!s.warehouses.length" value="">暂无可用仓库</option>
-                    </select>
-                  </td>
-                  <td>
-                    <div v-if="s.limits" class="limit-pill" :class="{ tight: s.limits.dailyRemain < 20, zero: s.limits.dailyRemain === 0 }">
-                      <span>今日剩 <strong>{{ s.limits.dailyRemain }}</strong></span>
-                      <small>/ 上限 {{ s.limits.dailyLimit }}</small>
-                    </div>
-                    <span v-else-if="s.limitError" class="limit-err" :title="s.limitError">无法读取额度</span>
-                    <span v-else class="limit-na">未配置 API 限制</span>
-                  </td>
-                  <td>
-                    <div class="count-input-wrap">
-                      <input
-                        type="number"
-                        min="0"
-                        step="1"
-                        v-model.number="s.count"
-                        :disabled="!s.checked || publishMode === 'full_copy'"
-                        class="mini-input"
-                        :class="{ 'over-quota': s.limits && s.count > s.limits.dailyRemain }"
-                      />
-                    </div>
-                  </td>
-                  <td>
-                    <input
-                      type="number"
-                      min="0"
-                      step="1"
-                      v-model.number="s.stock"
-                      :disabled="!s.checked"
-                      class="mini-input"
-                    />
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-
-          <div class="pub-notes">
-            <span>💡 提示：不加水印直接上架将采用 Ozon 原 CDN 直发，零图床成本；已审核入库的商品将自动配置设定的库存件数。</span>
-          </div>
-
-          <footer class="dialog-actions">
-            <button class="button" @click="publishDialog = false">取消</button>
-            <button
-              class="button primary pub-submit-btn"
-              :disabled="publishing || !checkedStoreCount || totalPlanned === 0 || overAllocated"
-              @click="confirmPublish"
-            >
-              <UploadCloud :size="16" v-if="!publishing" />
-              <span>{{ publishing ? '提交任务中…' : `确定上架 (${totalPlanned} 款 · ${checkedStoreCount} 店)` }}</span>
-            </button>
-          </footer>
-        </section>
-      </div>
     </teleport>
+
+    <BatchPublishDialog
+      v-model:visible="publishDialog"
+      :item-ids="selectedIds"
+      :submit-handler="handlePublishSubmit"
+    />
   </section>
 </template>
 
@@ -1477,66 +1138,6 @@ input:focus,select:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px 
 .dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:16px}
 .hint{font-size:12px;color:#8492a6;margin-top:10px}
 
-/* 多店铺智能上架高级弹窗样式 */
-.publish-dialog-pro{width:min(860px,96vw);max-height:90vh;display:flex;flex-direction:column;padding:22px;background:#ffffff;border-radius:12px;box-shadow:0 20px 48px rgba(15,23,42,0.18)}
-.pub-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid #edf2f7}
-.pub-title-group{display:flex;align-items:center;gap:10px}
-.pub-badge{background:linear-gradient(135deg,#e0edff,#d1e4ff);color:#1a73e8;font-size:11px;font-weight:600;padding:3px 8px;border-radius:6px;border:1px solid #c2dbff}
-.pub-header h2{font-size:18px;font-weight:700;color:#1e293b;margin:0}
-
-/* Segmented Control 模式切换栏 */
-.mode-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;background:#f1f5f9;padding:4px;border-radius:8px;margin-bottom:14px}
-.mode-tab{display:flex;align-items:center;justify-content:center;gap:6px;padding:8px 12px;border:none;background:transparent;border-radius:6px;color:#64748b;font-size:13px;font-weight:500;cursor:pointer;transition:all .18s ease}
-.mode-tab:hover{color:#0f172a;background:rgba(255,255,255,0.6)}
-.mode-tab.active{background:#ffffff;color:#1a73e8;font-weight:600;box-shadow:0 2px 6px rgba(0,0,0,0.06)}
-.tab-tag.rec{background:#22c55e;color:#ffffff;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:600}
-
-/* 汇总数据卡片 */
-.pub-summary-banner{display:flex;align-items:center;justify-content:space-around;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 16px;margin-bottom:12px}
-.sum-item{display:flex;flex-direction:column;align-items:center;gap:2px}
-.sum-lbl{font-size:12px;color:#64748b}
-.sum-val{font-size:18px;font-weight:700;color:#0f172a;background:none;border:none}
-.sum-val small{font-size:11px;font-weight:400;color:#94a3b8;margin-left:2px}
-.sum-val.val-primary{color:#2563eb}
-.sum-val.val-success{color:#16a34a}
-.sum-val.val-muted{color:#94a3b8}
-.sum-divider{width:1px;height:24px;background:#e2e8f0}
-
-/* 警示条 */
-.alert-strip{display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:6px;font-size:12px;margin-bottom:12px;line-height:1.5}
-.alert-strip.warning{background:#fffbeb;color:#b45309;border:1px solid #fef3c7}
-.alert-strip.danger{background:#fef2f2;color:#b91c1c;border:1px solid #fee2e2}
-
-/* 店铺表格 */
-.pub-table-wrap{border:1px solid #e2e8f0;border-radius:8px;overflow-x:auto;max-height:280px;overflow-y:auto;margin-bottom:10px}
-.pub-table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}
-.pub-table thead{background:#f8fafc;position:sticky;top:0;z-index:2}
-.pub-table th{padding:10px 12px;font-weight:600;color:#475569;border-bottom:1px solid #e2e8f0}
-.pub-table td{padding:9px 12px;border-bottom:1px solid #f1f5f9;color:#334155;vertical-align:middle}
-.pub-table tr:hover td{background:#fafafa}
-.pub-table tr.disabled td{opacity:.45;background:#fcfcfc}
-
-.store-cell{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.store-name{font-weight:600;color:#1e293b}
-.store-id-tag{font-size:11px;color:#64748b;background:#f1f5f9;padding:1px 5px;border-radius:3px}
-.store-cur-tag{font-size:10px;color:#0284c7;background:#e0f2fe;padding:1px 4px;border-radius:3px}
-
-.mini-select,.mini-input{border:1px solid #cbd5e1;border-radius:4px;padding:5px 8px;font-size:12px;color:#1e293b;background:#ffffff;width:100%}
-.mini-select:focus,.mini-input:focus{border-color:#3b82f6;outline:none;box-shadow:0 0 0 2px rgba(59,130,246,0.15)}
-.mini-input.over-quota{border-color:#ef4444;color:#b91c1c;background:#fff5f5}
-
-.limit-pill{display:inline-flex;align-items:center;gap:4px;background:#f0fdf4;color:#15803d;border:1px solid #bbf7d0;padding:2px 8px;border-radius:12px;font-size:11px}
-.limit-pill strong{color:#16a34a;font-weight:700}
-.limit-pill small{color:#64748b}
-.limit-pill.tight{background:#fffbeb;color:#b45309;border-color:#fde68a}
-.limit-pill.tight strong{color:#d97706}
-.limit-pill.zero{background:#fef2f2;color:#b91c1c;border-color:#fecaca}
-.limit-pill.zero strong{color:#dc2626}
-.limit-err{font-size:11px;color:#ef4444}
-.limit-na{font-size:11px;color:#94a3b8}
-
-.pub-notes{font-size:12px;color:#64748b;background:#f8fafc;padding:8px 12px;border-radius:6px;line-height:1.5;margin-bottom:12px}
-.pub-submit-btn{display:inline-flex;align-items:center;gap:6px;padding:8px 20px;font-weight:600}
 
 /* 导入采集方式选择弹窗 */
 .collect-mode-dialog{width:min(520px,94vw)}
