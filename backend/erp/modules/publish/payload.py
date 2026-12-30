@@ -3583,10 +3583,13 @@ def build_items(product, price_offset=0, store_id=None, publish_mode=None, schem
     product = copy.deepcopy(product)
     variants = prepare_store_offers(product, rule)
     _apply_price_offset(product, price_offset)
-    return build_ozon_product_items(
+    items = build_ozon_product_items(
         product,
         store_id=store_id,
         publish_mode=publish_mode,
         schema=schema,
         single_offer=None if variants else single_offer_id(product, rule),
     )
+    from .offer_guard import check_store_offers, item_offers
+    check_store_offers(session, store_id, product.get('id'), item_offers(items))
+    return items

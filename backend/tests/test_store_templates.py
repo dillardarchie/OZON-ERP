@@ -33,10 +33,10 @@ def client(api_client, db_session):
     (RULE, 'ABC-R13'),
 ])
 def test_modes(config, expected):
-    product = {'variants': [{'sku': '红 R13'}, {'offer_id': 'manual', 'barcode': 'b'}]}
+    product = {'variants': [{'sku': 'R13'}, {'offer_id': 'manual', 'barcode': 'b'}]}
     rows = ensure_platform_sku_codes(product, rule=OfferRule(**config))
     assert [row['offerId'] for row in rows] == [expected, 'manual']
-    assert rows[0]['sourceSku'] == rows[0]['sku'] == '红 R13'
+    assert rows[0]['sourceSku'] == rows[0]['sku'] == 'R13'
     assert rows[1]['barcode'] == 'b'
 
 

@@ -68,7 +68,7 @@ class PlatformSkuServiceTests(unittest.TestCase):
 
         codes = [sku['skuCode'] for sku in skus]
         self.assertEqual(4, len(set(codes)))
-        self.assertEqual('OZ204152133', codes[0])
+        self.assertTrue(codes[0].startswith('OZ204152133X'))
         self.assertTrue(all(code.isascii() and code.isalnum() for code in codes))
         self.assertTrue(all(code.startswith('OZ') for code in codes))
         self.assertEqual([code for code in codes], [sku['offerId'] for sku in skus])

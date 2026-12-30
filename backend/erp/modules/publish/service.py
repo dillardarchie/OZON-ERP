@@ -17,7 +17,7 @@ from ...shared.ozon_error_translator import translate_error_items, translate_ozo
 from ..catalog import service as catalog_service
 from ..catalog import tags as catalog_tags
 from ..store import service as store_service
-from . import listing_snapshot
+from . import listing_snapshot, offer_guard
 from . import payload as payload_assembly
 from .adapter import get_adapter
 from .image_prep import preprocess_images_for_publish
@@ -242,6 +242,7 @@ def create_task(session, product_id, store_id, publish_mode='split', price_offse
     store = store_service.resolve_store(session, store_id)
     if not store: raise ValueError('目标店铺不存在')
     snapshot = listing_snapshot.freeze(session, product, store.id)
+    offer_guard.check_store_offers(session, store.id, product_id, offer_guard.snapshot_offers(snapshot), queue=True)
     task=PublishTask(id=uuid.uuid4().hex,listing_snapshot=snapshot,product_id=product_id,store_id=store.id,publish_mode=publish_mode,price_offset=float(price_offset or 0),status='pending',progress={'step':'queued'},
                      warehouse_id=int(warehouse_id) if warehouse_id not in (None,'',0,'0') else None,
                      stock=int(stock) if stock not in (None,'') else None)
@@ -526,6 +527,8 @@ def _execute_task(task_id):
             if task.listing_snapshot is None:
                 # Legacy tasks predate 0048. Persist once before any external side effects.
                 task.listing_snapshot = listing_snapshot.freeze(session, product, task.store_id)
+                offer_guard.check_store_offers(session, task.store_id, task.product_id,
+                                               offer_guard.snapshot_offers(task.listing_snapshot), queue=True)
                 session.commit()
             cid,key,_=_store_creds(session,task.store_id)
             if not cid or not key: raise ValueError('目标店铺未配置有效 Ozon API 凭证')
@@ -533,6 +536,7 @@ def _execute_task(task_id):
                 session, product, task.publish_mode, task.price_offset, store_id=task.store_id,
                 snapshot=task.listing_snapshot,
             )
+            offer_guard.check_store_offers(session, task.store_id, task.product_id, offer_guard.item_offers(items))
             task.progress={'step':'submitting','item_count':len(items),'diagnostics':diagnostics};session.flush()
             adapter = get_adapter(task.platform)
             result = _submit_with_retry(adapter, items, cid, key)
@@ -1392,6 +1396,8 @@ def retry_task(session, task_id):
         if not product:
             raise ValueError('商品不存在')
         task.listing_snapshot = listing_snapshot.freeze(session, product, task.store_id)
+    offer_guard.check_store_offers(session, task.store_id, task.product_id,
+                                   offer_guard.snapshot_offers(task.listing_snapshot), queue=True)
     task.status = 'pending'
     task.error = None
     task.errors = []

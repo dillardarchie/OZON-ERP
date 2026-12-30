@@ -24,12 +24,17 @@ class OfferRule(BaseModel):
             raise ValueError("请按模式填写前缀或后缀")
         return self
 
-    def format_code(self, core, source, counter):
+    def format_code(self, core, source, counter, *, token=""):
+        lossy = False
         if self.mode == "custom_prefix_source_sku":
             clean = re.sub(r"[^A-Za-z0-9._]+", "-", unicodedata.normalize("NFKC", source)).strip("-_.")
+            lossy = bool(clean and clean != source)
             core = clean or core
         head = self.prefix + self.separator if self.prefix else ""
         tail = self.separator + self.suffix if self.suffix else ""
+        # A collision counter alone retains the legacy -2, -3 spelling.
+        if token and (lossy or len(head) + len(core) + len(tail) > MAX_OFFER_LENGTH):
+            tail = "-" + token + tail
         if counter > 1:
             tail += f"-{counter}"
         budget = MAX_OFFER_LENGTH - len(head) - len(tail)
@@ -87,11 +92,21 @@ def valid_offer(value):
             and value.isascii() and value.isprintable())
 
 
+def _offer_token(product, index, source):
+    # During import the catalog ID may not exist yet. Persist the first generated value.
+    identity = (product.get("id") or product.get("productId") or product.get("sourceId")
+                or product.get("originalUrl") or product.get("title") or "")
+    return hashlib.sha256(f"{identity}:{index}:{source}".encode()).hexdigest()[:16]
+
+
 def single_offer_id(product, rule=None):
     """Selection imports use top-level sku. Their offerId is a sourcing reference."""
     source = str(product.get("sku") or product.get("sourceSku") or "").strip()
     base = make_platform_offer_id(source or product.get("id") or "ITEM")
-    return rule.format_code(base, source, 1) if rule and source else base
+    token = _offer_token(product, 1, source)
+    if source and not valid_offer(source):
+        base = "OZ" + token
+    return rule.format_code(base, source, 1, token=token) if rule else base
 
 
 def prepare_store_offers(product, rule):
@@ -139,8 +154,13 @@ def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = Non
             identity = product.get("id") or product.get("productId") or product.get("sourceId") or product.get("title")
             fallback = hashlib.sha256(f"{identity}:{index}".encode()).hexdigest()[:16]
             base = make_platform_offer_id(source or sku.get("skuCode") or sku.get("offerId") or str(int(fallback, 16)))
+            # Only compact sources that lose identity. Keep the legacy marketplace
+            # spelling below for valid 1688 SKUs and preserve all prefilled offers.
+            token = _offer_token(product, index, source)
+            if source and (not valid_offer(source) or (identity and not source.isdecimal())):
+                base = base[:MAX_OFFER_LENGTH - len(token) - 1] + "X" + token
             custom = rule and rule.mode != "system_default"
-            code = rule.format_code(base, source, 1) if custom else base
+            code = rule.format_code(base, source, 1, token=token) if custom else base
             # Marketplace collection historically used the raw SKU as the initial offer.
             if marketplace:
                 legacy = str(sku.get("sku") or source).strip()
@@ -150,7 +170,7 @@ def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = Non
             while code in reserved or code in used:
                 suffix += 1
                 if custom:
-                    code = rule.format_code(base, source, suffix)
+                    code = rule.format_code(base, source, suffix, token=token)
                 else:
                     code = base[:MAX_OFFER_LENGTH - len(str(suffix))] + str(suffix)
             sku["offerProvenance"] = {"origin": "generated", "value": code}

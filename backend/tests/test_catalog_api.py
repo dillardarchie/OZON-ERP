@@ -63,7 +63,8 @@ def test_sku_offer_barcode_and_min_price_round_trip_independently(api_client):
         }],
     }).json()
     sku = product["skus"][0]
-    assert sku["skuCode"] == "OZ204152133"
+    generated = sku["skuCode"]
+    assert generated.startswith("OZ204152133X")
     assert sku["sku"] == "ozon-sku-55"
 
     updated = api_client.put(f"/api/products/{product['id']}", json={
@@ -82,7 +83,7 @@ def test_sku_offer_barcode_and_min_price_round_trip_independently(api_client):
     reloaded = api_client.get(f"/api/products/{product['id']}").json()["skus"]
     assert [row["barcode"] for row in reloaded] == ["490000000001", "490000000002"]
     assert [row["minPrice"] for row in reloaded] == [12.5, 8.25]
-    assert [row["offerId"] for row in reloaded] == ["OZ204152133", "OZ2041521332"]
+    assert [row["offerId"] for row in reloaded] == [generated, "OZ2041521332"]
 
 
 def test_rich_content_synchronized_with_attribute(api_client):
