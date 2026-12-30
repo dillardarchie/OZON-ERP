@@ -512,6 +512,27 @@ def _prepare_product_for_publish(session, product, publish_mode, price_offset, s
     return items, diagnostics
 
 
+def _guard_replay(session, task, product, *, retry=False):
+    history = offer_guard.historical_offers(task.progress)
+    fresh = (not retry and task.status == 'pending' and not history and not task.ozon_task_id
+             and not task.ozon_product_ids and (task.progress or {}).get('step') in (None, 'queued'))
+    snapshot = task.listing_snapshot
+    if snapshot is None:
+        snapshot = listing_snapshot.freeze(session, product, task.store_id,
+                                           historical=None if fresh else history)
+    listing_snapshot.verify(snapshot, task.product_id, task.store_id)
+    offers = offer_guard.snapshot_offers(snapshot)
+    if history - offers:
+        raise ValueError('历史货号与快照不一致，请人工核对原发布记录')
+    if fresh or ((task.progress or {}).get('neverSubmitted') and not history
+                 and not task.ozon_task_id and not task.ozon_product_ids):
+        offer_guard.check_store_offers(session, task.store_id, task.product_id, offers, queue=True)
+    else:
+        # Materialize pre-0049 evidence before retry clears progress and remote IDs.
+        offer_guard.reserve(session, task, offers)
+    task.listing_snapshot = snapshot
+
+
 def _execute_task(task_id):
     with session_scope() as session:
         task=session.get(PublishTask,task_id)
@@ -520,25 +541,28 @@ def _execute_task(task_id):
         if record is None:
             record=session.scalar(select(PublishRecord).where(PublishRecord.product_id==task.product_id,PublishRecord.status=='pending').order_by(PublishRecord.id.desc()))
         try:
-            task.status='processing';task.progress={'step':'building_payload'};task.updated_at=now()
+            never_sent = (task.status == 'pending' and (task.progress or {}).get('step') in ('queued', None)
+                          and not (task.ozon_task_id or task.ozon_product_ids or offer_guard.historical_offers(task.progress)))
             product=catalog_service.find_by_id(session,task.product_id)
             if not product:
                 raise ValueError(f'关联的采集箱商品不存在（可能已被删除）：{task.product_id}')
-            if task.listing_snapshot is None:
-                # Legacy tasks predate 0048. Persist once before any external side effects.
-                task.listing_snapshot = listing_snapshot.freeze(session, product, task.store_id)
-                offer_guard.check_store_offers(session, task.store_id, task.product_id,
-                                               offer_guard.snapshot_offers(task.listing_snapshot), queue=True)
+            if task.listing_snapshot is None or not never_sent:
+                _guard_replay(session, task, product)
                 session.commit()
+            task.status = 'processing'
+            task.progress = {'step': 'building_payload'}
+            task.updated_at = now()
             cid,key,_=_store_creds(session,task.store_id)
             if not cid or not key: raise ValueError('目标店铺未配置有效 Ozon API 凭证')
             items, diagnostics = _prepare_product_for_publish(
                 session, product, task.publish_mode, task.price_offset, store_id=task.store_id,
                 snapshot=task.listing_snapshot,
             )
-            offer_guard.check_store_offers(session, task.store_id, task.product_id, offer_guard.item_offers(items))
-            task.progress={'step':'submitting','item_count':len(items),'diagnostics':diagnostics};session.flush()
             adapter = get_adapter(task.platform)
+            offer_guard.reserve(session, task, offer_guard.item_offers(items))
+            task.progress = {'step': 'submitting', 'item_count': len(items), 'diagnostics': diagnostics}
+            session.commit()
+            never_sent = False
             result = _submit_with_retry(adapter, items, cid, key)
             payload=result.get('result') or result
             task.ozon_task_id=str(payload.get('task_id') or '') or None
@@ -558,7 +582,12 @@ def _execute_task(task_id):
         except Exception as exc:
             import traceback
             traceback.print_exc()
-            task.status='failed';task.error=str(exc);task.errors=[str(exc)];task.progress={'step':'failed'}
+            if not session.is_active:
+                session.rollback()
+            task.status = 'failed'
+            task.error = str(exc)
+            task.errors = [str(exc)]
+            task.progress = {**(task.progress or {}), 'step': 'failed', 'neverSubmitted': never_sent}
             catalog_service.update_product(session, task.product_id, {'status': 'unpublished', 'publishStatus': 'failed', 'publishTaskId': task.id})
             if record: record.status='failed';record.error=str(exc);record.errors=[str(exc)]
         session.flush()
@@ -1391,13 +1420,10 @@ def retry_task(session, task_id):
         raise ValueError('发布任务不存在')
     if task.status not in ('failed', 'published_with_errors', 'skipped'):
         raise ValueError('只有失败或未完全成功的任务可以重试')
-    if task.listing_snapshot is None:
-        product = catalog_service.find_by_id(session, task.product_id)
-        if not product:
-            raise ValueError('商品不存在')
-        task.listing_snapshot = listing_snapshot.freeze(session, product, task.store_id)
-    offer_guard.check_store_offers(session, task.store_id, task.product_id,
-                                   offer_guard.snapshot_offers(task.listing_snapshot), queue=True)
+    product = catalog_service.find_by_id(session, task.product_id)
+    if not product:
+        raise ValueError('商品不存在')
+    _guard_replay(session, task, product, retry=True)
     task.status = 'pending'
     task.error = None
     task.errors = []

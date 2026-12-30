@@ -1,5 +1,7 @@
 """Store defaults, binding changes and side-effect-free offer preview."""
+from copy import deepcopy
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
@@ -8,7 +10,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...core.database import get_session
-from ...shared.platform_sku import OfferRule, ensure_platform_sku_codes
+from ...shared.platform_sku import OfferRule, prepare_store_offers, single_offer_id
+from ..catalog import service as catalog
 from ..store.models import Store
 from .listing import MODELS, Kind, is_bound, resolve, validated_config
 from .models import StoreBinding
@@ -37,7 +40,9 @@ class BindingInput(Body):
 
 class Preview(Body):
     config: OfferRule
-    skus: list[dict] = Field(min_length=1, max_length=500)
+    productId: str | None = Field(default=None, min_length=1, max_length=32)
+    previewToken: str | None = Field(default=None, min_length=1, max_length=64)
+    skus: list[dict] | None = Field(default=None, min_length=1, max_length=500)
 
 
 def flush(session):
@@ -60,9 +65,21 @@ def locked(session, model, pk):
 
 
 @router.post("/sku/preview")
-def preview(body: Preview):
+def preview(body: Preview, session: DB):
+    if body.productId:
+        product = catalog.find_by_id(session, body.productId)
+        if not product:
+            raise HTTPException(404, "商品不存在")
+    elif body.skus:
+        product = {"id": body.previewToken or uuid4().hex, "skus": body.skus}
+    else:
+        raise HTTPException(422, "请填写商品 ID 或示例变体")
     try:
-        return {"skus": ensure_platform_sku_codes({"skus": body.skus}, rule=body.config)}
+        rows = prepare_store_offers(deepcopy(product), body.config)
+        if not rows:
+            rows = [{"offerId": single_offer_id(product, body.config)}]
+        return {"skus": rows if not body.productId else [{"offerId": row["offerId"], "skuCode": row["offerId"]} for row in rows],
+                "previewToken": None if body.productId else product["id"]}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 

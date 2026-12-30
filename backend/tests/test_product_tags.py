@@ -425,10 +425,12 @@ def test_execute_task_ozon_failure_keeps_enriched_draft(api_env, db_session, mon
 
     monkeypatch.setattr(publish_service.ozon_client, "import_products", fake_import)
 
+    from erp.modules.store.models import Store
+    db_session.add(Store(id=1, store_id="tag-test"))
     task = PublishTask(
         id="task-tag-fail-1",
         product_id=PRODUCT_ID,
-        store_id=None,
+        store_id=1,
         platform="ozon",
         status="pending",
         publish_mode="merge",

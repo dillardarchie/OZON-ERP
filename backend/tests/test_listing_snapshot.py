@@ -146,7 +146,8 @@ def test_legacy_retry_and_hosting_policy(db_session, monkeypatch):
     image = WatermarkTemplate(name='mark', is_default=True, config={'enableWatermark': True, 'textWatermark': 'X'})
     db_session.add_all([Store(id=1, store_id='A'), image])
     product = catalog.create_product(db_session, {'title': 'Legacy', 'skus': [{'skuCode': 'manual'}]})
-    task = service.PublishTask(id='old', product_id=product['id'], store_id=1, status='failed')
+    task = service.PublishTask(id='old', product_id=product['id'], store_id=1, status='failed',
+                               progress={'diagnostics': {'summary': {'offerIds': ['manual']}}})
     db_session.add(task)
     db_session.flush()
     assert not listing_snapshot.freeze(db_session, product, 1)['image']['apply']
@@ -260,3 +261,22 @@ def test_unbound_no_source_preserves_code_generated_before_id(db_session):
         assert listing_snapshot.freeze(db_session, product, 1)['variants'][0]['offerId'] == expected
         assert service.build_items(product, session=db_session, store_id=1)[0]['offer_id'] == expected
         assert product['skus'][0]['skuCode'] == expected
+
+
+def test_offer_reservation_migration_round_trip():
+    path = Path(__file__).parents[1] / 'alembic/versions/0049_offer_reservations.py'
+    spec = spec_from_file_location('reservation_revision', path)
+    revision = module_from_spec(spec)
+    spec.loader.exec_module(revision)
+    with create_engine('sqlite://').begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        sql = conn.exec_driver_sql
+        sql('CREATE TABLE publish_tasks (id TEXT PRIMARY KEY, progress JSON)')
+        sql("INSERT INTO publish_tasks VALUES ('old','{}')")
+        revision.upgrade()
+        assert inspect(conn).get_pk_constraint('offer_reservations')['constrained_columns'] == ['store_id', 'offer_id']
+        sql("INSERT INTO offer_reservations(store_id,offer_id,product_id,task_id) VALUES (1,'123','p','old')")
+        revision.downgrade()
+        assert not inspect(conn).has_table('offer_reservations')
+        assert sql('SELECT id, progress FROM publish_tasks').one() == ('old', '{}')
+        revision.upgrade()
+        assert inspect(conn).has_table('offer_reservations')

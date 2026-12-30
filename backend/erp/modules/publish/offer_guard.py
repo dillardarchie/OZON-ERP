@@ -3,7 +3,7 @@ from sqlalchemy import select
 
 from ..online_products.models import OnlineProduct
 from ..store.models import Store
-from .models import PublishTask
+from .models import OfferReservation, PublishTask
 
 
 def snapshot_offers(snapshot):
@@ -20,6 +20,34 @@ def item_offers(items):
             if row.get('offer_id')}
 
 
+def historical_offers(progress):
+    progress = progress or {}
+    diagnostics = progress.get('diagnostics') or {}
+    summary = diagnostics.get('summary') or {}
+    codes = set()
+    for source in (progress, diagnostics, summary):
+        ids = source.get('offerIds')
+        if isinstance(ids, list):
+            codes.update(value for value in ids if isinstance(value, str) and value)
+        payload = source.get('payload') or {}
+        items = payload.get('items') if isinstance(payload, dict) else payload
+        if isinstance(items, list):
+            codes.update(item_offers(row for row in items if isinstance(row, dict)))
+    return codes
+
+
+def reserve(session, task, offers):
+    """Caller commits before crossing the remote submission boundary."""
+    if not task.store_id or not offers:
+        raise ValueError('缺少店铺或货号，请核对发布记录')
+    check_store_offers(session, task.store_id, task.product_id, offers, queue=True)
+    existing = set(session.scalars(select(OfferReservation.offer_id).where(
+        OfferReservation.store_id == task.store_id, OfferReservation.offer_id.in_(offers))))
+    session.add_all(OfferReservation(store_id=task.store_id, offer_id=code,
+                                     product_id=task.product_id, task_id=task.id)
+                    for code in offers - existing)
+
+
 def check_store_offers(session, store_id, product_id, offers, *, queue=False):
     if not session or not store_id or not offers:
         return
@@ -34,18 +62,24 @@ def check_store_offers(session, store_id, product_id, offers, *, queue=False):
         if session.scalar(select(Store.id).where(Store.id == store_id).with_for_update()) is None:
             raise ValueError('目标店铺不存在')
 
+    conflict = session.scalar(select(OfferReservation).where(
+        OfferReservation.store_id == store_id, OfferReservation.offer_id.in_(offers),
+        OfferReservation.product_id != product_id))
+    if conflict:
+        raise ValueError(f'同店货号冲突：{conflict.offer_id} 已用于商品 {conflict.product_id}，请修正货号后重试')
     online = session.execute(select(OnlineProduct.ozon_offer_id, OnlineProduct.ozon_product_id).where(
         OnlineProduct.store_id == store_id, OnlineProduct.ozon_offer_id.in_(offers)))
     unknown = {(offer, remote_id) for offer, remote_id in online}
     tasks = select(PublishTask.product_id, PublishTask.listing_snapshot, PublishTask.progress,
-                   PublishTask.ozon_product_ids).where(
-        PublishTask.store_id == store_id, PublishTask.platform == 'ozon',
-        PublishTask.status.in_(['pending', 'processing', 'published', 'published_with_errors'])
-        | PublishTask.ozon_task_id.is_not(None))
-    for owner, snapshot, progress, remote_ids in session.execute(tasks.execution_options(yield_per=100)):
-        # Older tasks retained offer IDs in payload diagnostics before migration 0048.
-        summary = ((progress or {}).get('diagnostics') or {}).get('summary') or {}
-        overlap = offers.intersection(snapshot_offers(snapshot) | set(summary.get('offerIds') or []))
+                   PublishTask.ozon_product_ids, PublishTask.status, PublishTask.ozon_task_id).where(
+        PublishTask.store_id == store_id, PublishTask.platform == 'ozon')
+    for owner, snapshot, progress, remote_ids, status, remote_task in session.execute(tasks.execution_options(yield_per=100)):
+        # Pre-0049 attempts can lack a remote task ID even after a timeout.
+        history = historical_offers(progress)
+        if (status in ('failed', 'skipped') and (progress or {}).get('neverSubmitted')
+                and not (remote_task or remote_ids or history)):
+            continue
+        overlap = offers.intersection(snapshot_offers(snapshot) | history)
         if not overlap:
             continue
         if owner != product_id:

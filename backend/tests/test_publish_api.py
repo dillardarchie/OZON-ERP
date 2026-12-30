@@ -119,7 +119,9 @@ def test_execute_task_failure_is_persisted(api_client, db_session, monkeypatch):
 
 def test_retry_requires_failed_and_requeues(api_client, db_session, monkeypatch):
     product = _product(api_client)
-    task = publish_service.PublishTask(id="task-retry-1", product_id=product["id"], status="failed", error="old", progress={})
+    store = _store(api_client)
+    task = publish_service.PublishTask(id="task-retry-1", product_id=product["id"], store_id=store["id"],
+                                       status="failed", error="old", progress={"offerIds": ["old"]})
     db_session.add(task)
     db_session.commit()
     queued = []

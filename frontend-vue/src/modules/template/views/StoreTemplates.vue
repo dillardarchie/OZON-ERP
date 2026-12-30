@@ -30,6 +30,7 @@ const fallback = computed(() => {
 })
 const editing = ref(false)
 const preview = ref('')
+let previewToken: string | undefined
 const form = ref(draft())
 
 function draft(row?: Row) {
@@ -37,9 +38,10 @@ function draft(row?: Row) {
   return { id: row?.id, name: row?.name ?? '', enabled: row?.enabled ?? true, isDefault: row?.isDefault ?? false,
     mode: cfg?.mode ?? 'system_default', prefix: cfg?.prefix ?? '', suffix: cfg?.suffix ?? '',
     separator: cfg?.separator ?? '-', preset: cfg?.preset ?? '9:16', durationSec: cfg?.durationSec ?? 10,
-    maxImages: cfg?.maxImages ?? 8, sample: 'ABC123' }
+    maxImages: cfg?.maxImages ?? 8, sample: 'ABC123', productId: '' }
 }
 function edit(row?: Row) {
+  previewToken = undefined
   form.value = draft(row)
   editing.value = true
   error.value = ''
@@ -82,8 +84,14 @@ async function save() {
   await load()
 }
 async function showPreview() {
-  const skus = [{ sourceSku: form.value.sample }, { sourceSku: form.value.sample }]
-  const { data } = await http.post<{ skus: { offerId: string }[] }>(root + '/sku/preview', { config: config(), skus })
+  const { productId, sample } = form.value
+  const context = productId ? { productId } : {
+    previewToken, skus: ['a', 'b'].map(variantId => ({ variantId, sourceSku: sample })),
+  }
+  const { data } = await http.post<{ skus: { offerId: string }[], previewToken?: string }>(
+    root + '/sku/preview', { config: config(), ...context },
+  )
+  if (!productId) previewToken = data.previewToken
   preview.value = data.skus.map(row => row.offerId).join(' · ')
 }
 async function remove(row: Row) {
@@ -131,8 +139,10 @@ onMounted(() => run(load))
           <label v-if="form.mode.startsWith('custom_prefix')">前缀<input v-model="form.prefix" required maxlength="24" /></label>
           <label v-if="form.mode === 'custom_suffix'">后缀<input v-model="form.suffix" required maxlength="24" /></label>
           <label v-if="form.mode !== 'system_default'">分隔符<select v-model="form.separator"><option>-</option><option>_</option><option>.</option><option value="">无</option></select></label>
-          <label>来源 SKU 示例<input v-model="form.sample" /></label>
-          <button type="button" @click="run(showPreview)">预览两个变体</button><output>{{ preview }}</output>
+          <label>商品 ID<input v-model.trim="form.productId" placeholder="留空使用示例" /></label>
+          <label v-if="!form.productId">来源 SKU 示例<input v-model="form.sample" /></label>
+          <small>{{ form.productId ? '按已保存的商品和变体试算，保留手工货号。' : '示例使用本次临时商品标识。实际货号取决于商品和变体标识。' }}</small>
+          <button type="button" @click="run(showPreview)">预览货号</button><output>{{ preview }}</output>
         </template>
         <template v-else>
           <label>画面比例<select v-model="form.preset"><option>9:16</option><option>1:1</option><option>16:9</option></select></label>

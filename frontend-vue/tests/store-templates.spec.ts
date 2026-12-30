@@ -60,3 +60,21 @@ it('saves slideshow settings through the video library', async () => {
     config: { mode: 'slideshow', preset: '1:1', durationSec: 10, maxImages: 8 },
   })
 })
+
+it('reuses the sample identity and previews saved products by ID', async () => {
+  const wrapper = await page()
+  await wrapper.get('article header button').trigger('click')
+  vi.mocked(http.post).mockResolvedValue({ data: { previewToken: 'demo', skus: [{ offerId: 'B-test' }] } })
+  const button = wrapper.findAll('form button').find(el => el.text() === '预览货号')!
+  await button.trigger('click')
+  await flushPromises()
+  await button.trigger('click')
+  await flushPromises()
+  expect(http.post).toHaveBeenLastCalledWith(root + '/sku/preview', expect.objectContaining({ previewToken: 'demo' }))
+  await wrapper.get('input[placeholder="留空使用示例"]').setValue('p1')
+  expect(wrapper.get('output').text()).toBe('')
+  await button.trigger('click')
+  await flushPromises()
+  expect(http.post).toHaveBeenLastCalledWith(root + '/sku/preview', { config: expect.any(Object), productId: 'p1' })
+  expect(wrapper.get('output').text()).toBe('B-test')
+})

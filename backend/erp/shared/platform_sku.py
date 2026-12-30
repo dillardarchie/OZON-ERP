@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 from typing import Literal
@@ -92,11 +93,21 @@ def valid_offer(value):
             and value.isascii() and value.isprintable())
 
 
-def _offer_token(product, index, source):
+def _variant_key(row):
+    source = str(row.get('sourceSku') or row.get('source_sku') or row.get('sku') or '').strip()
+    for key in ('variantId', 'variant_id', 'skuId', 'sku_id', 'id', 'sourceId'):
+        if row.get(key) not in (None, ''):
+            return source, str(row[key])
+    traits = {key: row[key] for key in ('combo', 'attributes', 'specs', 'color', 'size', 'barcode')
+              if row.get(key)}
+    return source, json.dumps(traits, sort_keys=True, separators=(',', ':')) if traits else ''
+
+
+def _offer_token(product, variant, source):
     # During import the catalog ID may not exist yet. Persist the first generated value.
     identity = (product.get("id") or product.get("productId") or product.get("sourceId")
                 or product.get("originalUrl") or product.get("title") or "")
-    return hashlib.sha256(f"{identity}:{index}:{source}".encode()).hexdigest()[:16]
+    return hashlib.sha256(f"{identity}:{variant}:{source}".encode()).hexdigest()[:16]
 
 
 def single_offer_id(product, rule=None):
@@ -143,20 +154,19 @@ def ensure_platform_sku_codes(product, now=None, *, rule: OfferRule | None = Non
                 raise ValueError("已有货号重复，请检查变体")
         reserved.add(_manual_offer(sku))
     used = set()
-    for index, sku in enumerate(skus, start=1):
-        if not isinstance(sku, dict):
-            continue
-        source = str(sku.get("sourceSku") or sku.get("source_sku") or sku.get("sku") or "").strip()
+    # Allocate collision suffixes in canonical order, preserving the caller's display order.
+    rows = [(_variant_key(row), row) for row in skus if isinstance(row, dict)]
+    for (source, variant), sku in sorted(rows, key=lambda pair: pair[0]):
         if source and not sku.get("sourceSku"):
             sku["sourceSku"] = source
         code = _manual_offer(sku)
         if not code or code in used:
             identity = product.get("id") or product.get("productId") or product.get("sourceId") or product.get("title")
-            fallback = hashlib.sha256(f"{identity}:{index}".encode()).hexdigest()[:16]
+            fallback = hashlib.sha256(f"{identity}:{variant or 1}".encode()).hexdigest()[:16]
             base = make_platform_offer_id(source or sku.get("skuCode") or sku.get("offerId") or str(int(fallback, 16)))
             # Only compact sources that lose identity. Keep the legacy marketplace
             # spelling below for valid 1688 SKUs and preserve all prefilled offers.
-            token = _offer_token(product, index, source)
+            token = _offer_token(product, variant or 1, source)
             if source and (not valid_offer(source) or (identity and not source.isdecimal())):
                 base = base[:MAX_OFFER_LENGTH - len(token) - 1] + "X" + token
             custom = rule and rule.mode != "system_default"
