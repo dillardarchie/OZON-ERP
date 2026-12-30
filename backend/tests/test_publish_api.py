@@ -185,3 +185,137 @@ def test_publish_records_batch_and_delete(api_client, db_session, monkeypatch):
     assert api_client.put(f"/api/publish-records/{record_id}", json={"note": "审核备注", "publisher": "管理员"}).status_code == 200
     assert api_client.get(f"/api/publish-records/{record_id}").json()["note"] == "审核备注"
     assert api_client.post("/api/publish-records/batch/delete", json={"ids": [record_id]}).json()["deleted"] == 1
+
+
+def test_submit_publish_persists_warehouse_stock_and_store_resolution(api_client, db_session, monkeypatch):
+    """POST /api/publish 契约：storeId 支持本地主键/Ozon 店铺 ID；warehouseId/stock 落库语义。"""
+    store = _store(api_client)
+    product = _product(api_client)
+    monkeypatch.setattr(publish_service.jobs, "submit", lambda *args, **kwargs: {"id": "job"})
+
+    # 本地主键 + 仓库 + stock=0：0 是明确设置的库存，必须原样落库 0
+    response = api_client.post(
+        "/api/publish",
+        json={
+            "productIds": [product["id"]],
+            "platform": "ozon",
+            "storeId": store["id"],
+            "warehouseId": 123456,
+            "stock": 0,
+            "publishMode": "split",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["count"] == 1
+    assert data["failedCount"] == 0
+    assert data["errors"] == []
+    db_session.expire_all()
+    task = db_session.get(publish_service.PublishTask, data["taskIds"][0])
+    assert task is not None
+    assert task.store_id == store["id"]
+    assert task.warehouse_id == 123456
+    assert task.stock == 0
+    assert task.publish_mode == "split"
+
+    # Ozon 店铺 ID 字符串解析到本地主键；stock=None（不设库存）保持 None
+    response2 = api_client.post(
+        "/api/publish",
+        json={"productIds": [product["id"]], "storeId": "publish-store", "stock": None},
+    )
+    assert response2.status_code == 200, response2.text
+    task2_id = response2.json()["taskIds"][0]
+    db_session.expire_all()
+    task2 = db_session.get(publish_service.PublishTask, task2_id)
+    assert task2 is not None
+    assert task2.store_id == store["id"]
+    assert task2.warehouse_id is None
+    assert task2.stock is None
+
+
+def test_submit_publish_partial_failure_and_all_failure_contract(api_client, monkeypatch):
+    """多商品部分失败返回 200 + failedCount/errors；全部失败返回 400 detail={tasks, errors}。"""
+    store = _store(api_client)
+    product = _product(api_client)
+    monkeypatch.setattr(publish_service.jobs, "submit", lambda *args, **kwargs: {"id": "job"})
+
+    partial = api_client.post(
+        "/api/publish",
+        json={"productIds": [product["id"], "missing-product-1"], "storeId": store["id"]},
+    )
+    assert partial.status_code == 200, partial.text
+    body = partial.json()
+    assert body["count"] == 1
+    assert body["failedCount"] == 1
+    assert len(body["taskIds"]) == 1
+    assert body["errors"] == [{"productId": "missing-product-1", "error": "商品不存在"}]
+
+    failed = api_client.post(
+        "/api/publish",
+        json={"productIds": ["missing-product-1", "missing-product-2"], "storeId": store["id"]},
+    )
+    assert failed.status_code == 400
+    detail = failed.json()["detail"]
+    assert detail["tasks"] == []
+    assert [item["productId"] for item in detail["errors"]] == ["missing-product-1", "missing-product-2"]
+    assert all(item["error"] == "商品不存在" for item in detail["errors"])
+
+
+def test_stores_publish_options_active_compatible_and_single_store_error_isolated(api_client, monkeypatch):
+    """stores-publish-options 兼容 active/已授权，单店仓库/额度失败不阻断其它店。"""
+    active = api_client.post(
+        "/api/stores",
+        json={"storeId": "opt-active", "alias": "激活店", "authStatus": "active"},
+    ).json()
+    authorized = api_client.post(
+        "/api/stores",
+        json={"storeId": "opt-authorized", "alias": "已授权店", "authStatus": "已授权"},
+    ).json()
+    api_client.post(
+        "/api/stores",
+        json={"storeId": "opt-pending", "alias": "待授权店", "authStatus": "pending"},
+    )
+
+    calls = []
+
+    def fake_warehouses(session, store_id):
+        calls.append(("warehouse", store_id))
+        if store_id == active["id"]:
+            raise ValueError("仓库接口失败")
+        return [{"warehouseId": 1001, "name": "主仓", "status": "working", "isRfbs": False}]
+
+    def fake_limits(session, store_id):
+        calls.append(("limits", store_id))
+        if store_id == active["id"]:
+            raise ValueError("额度接口失败")
+        return {
+            "dailyRemain": 30,
+            "dailyLimit": 50,
+            "dailyUsage": 20,
+            "totalRemain": 100,
+            "totalLimit": 200,
+            "totalUsage": 100,
+        }
+
+    monkeypatch.setattr(publish_service, "list_warehouses", fake_warehouses)
+    monkeypatch.setattr(publish_service, "get_limits", fake_limits)
+
+    response = api_client.get("/api/publish/stores-publish-options")
+    assert response.status_code == 200
+    stores = {item["storeId"]: item for item in response.json()["stores"]}
+    assert set(stores) == {"opt-active", "opt-authorized"}
+
+    failed_store = stores["opt-active"]
+    assert failed_store["id"] == active["id"]
+    assert failed_store["warehouses"] == []
+    assert "仓库接口失败" in failed_store["warehouseError"]
+    assert failed_store["limits"] is None
+    assert "额度接口失败" in failed_store["limitError"]
+
+    ok_store = stores["opt-authorized"]
+    assert ok_store["id"] == authorized["id"]
+    assert ok_store["warehouseError"] is None
+    assert ok_store["warehouses"][0]["warehouseId"] == 1001
+    assert ok_store["limitError"] is None
+    assert ok_store["limits"]["dailyRemain"] == 30
+    assert {call[1] for call in calls} == {active["id"], authorized["id"]}

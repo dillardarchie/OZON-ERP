@@ -9,7 +9,7 @@
  * 价格统一人民币（loader 的 injectScriptCny 已把 ₽ 替换为 ¥）。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { Plus, RefreshCw, Search, Trash2 } from 'lucide-vue-next'
 import { http } from '@/shared/api/http'
 import { toast } from '@/shared/toast'
@@ -18,6 +18,11 @@ import { loadLegacyCollect } from '@/legacy/collect/loader'
 import ScoreRing from '../components/ScoreRing.vue'
 import ContentScoreDialog from '../components/ContentScoreDialog.vue'
 import EnrichmentDialog from '../components/EnrichmentDialog.vue'
+import BatchPublishDialog from '@/modules/publish/components/BatchPublishDialog.vue'
+import type {
+  BatchPublishOutcome,
+  BatchPublishPayload,
+} from '@/modules/publish/composables/usePublishStores'
 import { formatCollectScore, type CollectScoreCard } from '../utils/contentScore'
 
 interface Product {
@@ -58,6 +63,7 @@ const ATTR_STATUS_META: Record<string, { label: string; hint: string }> = {
   action: { label: '需处理', hint: '存在阻断项（类目/标题/图片/详情/必填属性等），需先处理' },
 }
 const route = useRoute()
+const router = useRouter()
 const rows = ref<Product[]>([])
 const stats = ref<Record<string, number>>({})
 const total = ref(0)
@@ -73,6 +79,8 @@ const scoreCards = ref<Record<string, CollectScoreCard>>({})
 const activeScoreProduct = ref<Product | null>(null)
 const enrichmentVisible = ref(false)
 const enrichmentProductIds = ref<string[]>([])
+const publishDialogVisible = ref(false)
+const publishItemIds = ref<string[]>([])
 const activeScoreCard = computed(() => (
   activeScoreProduct.value ? scoreCards.value[activeScoreProduct.value.id] || null : null
 ))
@@ -163,7 +171,7 @@ async function tickSyncStatus() {
     if (syncWasRunning && !running) {
       syncWasRunning = false
       stopSyncPolling()
-      await load()
+      await load({ preserveSelection: true })
       return
     }
     syncWasRunning = running
@@ -221,7 +229,7 @@ async function rematchRow(id: string) {
       syncWasRunning = true
       scheduleSyncPoll(500)
     } else {
-      await load()
+      await load({ preserveSelection: true })
     }
   } catch (e) { toast('重新匹配失败：' + (e as Error).message, 'error') }
   finally { syncBusy.value = false }
@@ -274,10 +282,11 @@ async function ensureLegacy() {
   return true
 }
 
-async function load() {
+async function load(options: { preserveSelection?: boolean } = {}) {
+  const preserveSelection = Boolean(options?.preserveSelection)
   loading.value = true
   error.value = ''
-  selected.value = new Set()
+  if (!preserveSelection) selected.value = new Set()
   try {
     const params: Record<string, string | number> = { page: 1, pageSize: 200 }
     if (activeStatus.value) params.status = activeStatus.value
@@ -286,6 +295,11 @@ async function load() {
     const response = await http.get<{ list: Product[]; total: number }>('/api/products', { params })
     rows.value = response.data.list || []
     total.value = response.data.total
+    if (preserveSelection) {
+      // 后台刷新（类目同步完成 / legacy 事件）保留当前仍存在的勾选，不清空用户选择。
+      const visibleIds = new Set(rows.value.map(row => row.id))
+      selected.value = new Set([...selected.value].filter(id => visibleIds.has(id)))
+    }
     try {
       (window as any).allProducts = rows.value
     } catch {}
@@ -315,7 +329,7 @@ async function load() {
       scoreCards.value = {}
     }
     void ensureCategorySync()
-  } catch (e) { error.value = (e as Error).message; rows.value = [] }
+  } catch (e) { error.value = (e as Error).message; rows.value = []; selected.value = new Set() }
   finally { loading.value = false }
 }
 function applyStatus(value: string) { activeStatus.value = value; void load() }
@@ -358,7 +372,8 @@ async function callLegacy(fn: string, ...args: unknown[]) {
     if (typeof target !== 'function') { toast(`老版功能 ${fn} 未就绪`, 'error'); return }
     await (target as (...a: unknown[]) => unknown)(...args)
     if (fn !== 'editProduct') {
-      await load()
+      // legacy 操作完成后的列表刷新属于后台刷新，保留用户当前勾选。
+      await load({ preserveSelection: true })
     }
   } catch (e) { toast((e as Error).message, 'error') }
   finally { busy.value = false }
@@ -377,9 +392,131 @@ async function editProduct(item: Product) {
 }
 function addProduct() { void callLegacy('showAddProductDialog') }
 function publishOne(item: Product) { void callLegacy('publishProduct', item.id) }
+function visibleSelectedIds() {
+  const visible = new Set(rows.value.map(row => row.id))
+  return [...selected.value].filter(id => visible.has(id))
+}
 function batchPublish() {
   if (!selected.value.size) { toast('请先选择商品', 'info'); return }
-  void callLegacy('batchPublish')
+  const ids = visibleSelectedIds()
+  if (!ids.length) { toast('请先选择商品', 'info'); return }
+  publishItemIds.value = ids
+  publishDialogVisible.value = true
+}
+
+interface PublishFailureItem { productId?: string; error: string }
+interface PublishTaskResponse {
+  taskIds?: string[]
+  count?: number
+  failedCount?: number
+  errors?: unknown[]
+}
+interface CollectPublishStoreSummary {
+  storeId: number
+  storeName: string
+  created: number
+  failed: number
+  error?: string
+}
+function normalizePublishErrorItem(item: unknown): PublishFailureItem {
+  if (typeof item === 'string') return { error: item }
+  const obj = (item || {}) as Record<string, unknown>
+  const productId = typeof obj.productId === 'string'
+    ? obj.productId
+    : (typeof obj.product_id === 'string' ? obj.product_id : undefined)
+  return { productId, error: String(obj.error || obj.message || '发布失败') }
+}
+function extractPublishFailure(error: unknown): { message: string; errors: PublishFailureItem[] } {
+  const err = error as { message?: string; detail?: Record<string, unknown>; errors?: unknown }
+  const detail = err?.detail
+  const rawErrors = Array.isArray(detail?.errors)
+    ? detail!.errors as unknown[]
+    : (Array.isArray(err?.errors) ? err.errors : [])
+  const errors = rawErrors.map(normalizePublishErrorItem)
+  if (errors.length) {
+    const message = [...new Set(errors.map(item => item.error).filter(Boolean))].slice(0, 3).join('；')
+    return { message, errors }
+  }
+  return { message: String(err?.message || '发布失败'), errors: [] }
+}
+
+async function handleCollectPublishSubmit(payload: BatchPublishPayload): Promise<BatchPublishOutcome> {
+  const summaries: CollectPublishStoreSummary[] = []
+  const allErrors: Array<PublishFailureItem & { storeName: string }> = []
+  const taskIds: string[] = []
+  let totalCreated = 0
+  let totalFailed = 0
+
+  for (const target of payload.targets) {
+    const productIds = [...target.itemIds]
+    try {
+      const res = await http.post<PublishTaskResponse>('/api/publish', {
+        productIds,
+        platform: 'ozon',
+        storeId: target.storeId,
+        warehouseId: target.warehouseId ?? null,
+        stock: target.stock,
+        publishMode: 'split',
+      })
+      const data = res.data || {}
+      const errors = Array.isArray(data.errors) ? data.errors : []
+      const created = Number(data.count ?? data.taskIds?.length ?? 0) || 0
+      const failed = Number(data.failedCount ?? errors.length) || errors.length
+      totalCreated += created
+      totalFailed += failed
+      if (Array.isArray(data.taskIds)) taskIds.push(...data.taskIds)
+      errors.forEach(item => allErrors.push({ ...normalizePublishErrorItem(item), storeName: target.storeName }))
+      summaries.push({ storeId: target.storeId, storeName: target.storeName, created, failed, error: '' })
+    } catch (e) {
+      // 单个店铺失败（含 HTTP 400 全部失败）不阻断其它店铺继续提交。
+      const failure = extractPublishFailure(e)
+      const failed = failure.errors.length || productIds.length
+      totalFailed += failed
+      failure.errors.forEach(item => allErrors.push({ ...item, storeName: target.storeName }))
+      if (!failure.errors.length) allErrors.push({ storeName: target.storeName, error: failure.message })
+      summaries.push({ storeId: target.storeId, storeName: target.storeName, created: 0, failed, error: failure.message })
+    }
+  }
+
+  const storeText = summaries
+    .map(s => `${s.storeName}: 成功 ${s.created}${s.failed ? `，失败 ${s.failed}` : ''}${s.error ? `（${s.error}）` : ''}`)
+    .join('；')
+  const errorPreview = [...new Set(allErrors.map(item => item.error).filter(Boolean))].slice(0, 3).join('；')
+  let message = `共创建 ${totalCreated} 个发布任务，失败 ${totalFailed} 项`
+  if (storeText) message += `；${storeText}`
+  if (errorPreview) message += `；错误：${errorPreview}`
+  const details = allErrors.map(item => `${item.storeName}${item.productId ? `/${item.productId}` : ''}: ${item.error}`)
+  if (allErrors.length) console.warn('[采集箱批量发布] 异常明细:', allErrors)
+
+  if (totalCreated > 0) {
+    // 至少部分成功：关闭弹窗、清空选择、刷新列表并跳转发布记录页查看进度/重试。
+    if (publishDialogVisible.value) publishDialogVisible.value = false
+    publishItemIds.value = []
+    await load()
+    router.push('/publish')
+    return {
+      ok: true,
+      close: true,
+      message,
+      level: totalFailed > 0 ? 'warning' : 'success',
+      partial: totalFailed > 0,
+      details,
+      data: { taskIds, summaries, errors: allErrors },
+    }
+  }
+  return {
+    ok: false,
+    close: false,
+    message,
+    level: 'error',
+    details,
+    data: { taskIds, summaries, errors: allErrors },
+  }
+}
+
+function closePublishDialog() {
+  publishDialogVisible.value = false
+  publishItemIds.value = []
 }
 function openScore(row: Product) {
   if (!scoreCards.value[row.id]) return
@@ -424,7 +561,7 @@ function syncHeight() {
   if (available > 240) shellHeight.value = available
 }
 function onCollectUpdated() {
-  void load()
+  void load({ preserveSelection: true })
 }
 onMounted(() => {
   void load()
@@ -448,7 +585,7 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="toolbar">
-      <label class="search"><Search :size="14" /><input v-model="keyword" placeholder="搜索标题 / SKU / 备注" @keydown.enter="load" /></label>
+      <label class="search"><Search :size="14" /><input v-model="keyword" placeholder="搜索标题 / SKU / 备注" @keydown.enter="load()" /></label>
       <label class="attr-filter">
         <span>属性状态</span>
         <select
@@ -459,9 +596,9 @@ onBeforeUnmount(() => {
           <option v-for="option in ATTR_STATUS_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
         </select>
       </label>
-      <button class="btn" @click="load">搜索</button>
+      <button class="btn" @click="load()">搜索</button>
       <button class="btn" @click="reset">重置</button>
-      <button class="btn" :disabled="loading" @click="load"><RefreshCw :size="13" />刷新</button>
+      <button class="btn" :disabled="loading" @click="load()"><RefreshCw :size="13" />刷新</button>
     </div>
 
     <div v-if="syncBarVisible" class="sync-bar" role="status">
@@ -477,7 +614,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div v-if="error" class="error" role="alert">{{ error }} <button @click="load">重试</button></div>
+    <div v-if="error" class="error" role="alert">{{ error }} <button @click="load()">重试</button></div>
 
     <div class="table-scroll" :aria-busy="loading">
       <table>
@@ -639,6 +776,15 @@ onBeforeUnmount(() => {
       :product-ids="enrichmentProductIds"
       @close="closeEnrichment"
       @applied="handleEnrichmentApplied"
+    />
+    <BatchPublishDialog
+      v-model:visible="publishDialogVisible"
+      :item-ids="publishItemIds"
+      title="批量发布至 Ozon"
+      badge="采集箱批量发布"
+      submit-text="确定发布"
+      :submit-handler="handleCollectPublishSubmit"
+      @close="closePublishDialog"
     />
   </section>
 </template>
