@@ -20,6 +20,22 @@ def upgrade():
         "INSERT INTO offer_reservation_claims (store_id, offer_id, task_id) "
         "SELECT store_id, offer_id, task_id FROM offer_reservations"
     )
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("""
+            INSERT INTO offer_reservation_claims (store_id, offer_id, task_id)
+            SELECT DISTINCT reservation.store_id, reservation.offer_id, task.id
+            FROM offer_reservations AS reservation
+            JOIN publish_tasks AS task
+              ON task.store_id = reservation.store_id
+             AND task.product_id = reservation.product_id
+            WHERE NOT (
+                task.status IN ('failed', 'skipped')
+                AND COALESCE(task.progress->>'neverSubmitted', 'false') = 'true'
+                AND COALESCE(task.ozon_task_id, '') = ''
+                AND COALESCE(jsonb_array_length(task.ozon_product_ids::jsonb), 0) = 0
+            )
+            ON CONFLICT (store_id, offer_id, task_id) DO NOTHING
+        """)
 
 
 def downgrade():

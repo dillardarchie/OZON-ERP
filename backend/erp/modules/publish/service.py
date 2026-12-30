@@ -1439,16 +1439,24 @@ def refresh_task(session, task_id):
 
 
 def retry_task(session, task_id):
-    task = session.get(PublishTask, task_id)
-    if not task:
+    observed = session.get(PublishTask, task_id)
+    if not observed:
         raise ValueError('发布任务不存在')
-    if task.status not in ('failed', 'published_with_errors', 'skipped'):
-        raise ValueError('只有失败或未完全成功的任务可以重试')
-    store = _task_store(session, task)
+    store = _task_store(session, observed)
     offer_guard.lock_store(session, store.id, external_id=store.store_id)
-    product = catalog_service.find_by_id(session, task.product_id, for_update=True)
+    product = catalog_service.find_by_id(session, observed.product_id, for_update=True)
     if not product:
         raise ValueError('商品不存在')
+    task = session.scalar(
+        select(PublishTask).where(PublishTask.id == task_id).with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if not task:
+        raise ValueError('发布任务不存在')
+    if task.store_id != store.id or task.product_id != observed.product_id:
+        raise ValueError('发布任务目标已变更，请重新载入后重试')
+    if task.status not in ('failed', 'published_with_errors', 'skipped'):
+        raise ValueError('只有失败或未完全成功的任务可以重试')
     never_sent = _guard_replay(session, task, product, store, retry=True)
     task.status = 'pending'
     task.error = None

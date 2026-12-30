@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from threading import Barrier
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import module_from_spec, spec_from_file_location
@@ -21,6 +22,7 @@ from erp.modules.catalog.models import Product
 from erp.modules.catalog import service as catalog_service
 from erp.modules.publish import router as publish_router
 from erp.modules.publish import service as publish_service
+from erp.modules.publish import offer_guard
 from erp.modules.publish.models import OfferReservation, OfferReservationClaim, PublishTask
 from erp.modules.store.models import Store
 
@@ -150,24 +152,113 @@ def test_reverse_task_execution_keeps_ambiguous_offer_claim(isolated_postgres_se
             publish_service.create_task(session, 'other', 1)
 
 
+def test_concurrent_retries_schedule_one_worker_and_keep_ambiguous_claim(isolated_postgres_sessions, monkeypatch):
+    session_factory = isolated_postgres_sessions
+    with session_factory() as session:
+        session.add(Store(id=1, store_id='store-a'))
+        for product_id in ('shared', 'other'):
+            catalog_service.create_product(session, {
+                'id': product_id, 'title': product_id, 'price': 1200,
+                'images': ['https://img.example/a.jpg'],
+                'descriptionCategoryId': 17028741, 'typeId': 92851,
+                'skus': [{'offerId': 'X'}],
+            })
+        session.commit()
+
+    callbacks = []
+    credential_checks = []
+    remote_calls = []
+    monkeypatch.setattr(publish_service.jobs, 'submit', lambda *args: callbacks.append(args[-1]))
+    monkeypatch.setattr(publish_service, 'preprocess_images_for_publish', lambda *args, **kwargs: (True, []))
+
+    @contextmanager
+    def isolated_scope():
+        session = session_factory()
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    monkeypatch.setattr(publish_service, 'session_scope', isolated_scope)
+    monkeypatch.setattr(publish_service, '_store_creds',
+                        lambda *_: (credential_checks.append('worker') or ('', '', '')))
+    with session_factory() as session:
+        task, _ = publish_service.create_task(session, 'shared', 1)
+        task_id = task.id
+    callbacks[0]()
+
+    barrier = Barrier(2)
+    original_task_store = publish_service._task_store
+
+    def synchronize_after_retry_read(session, task):
+        barrier.wait(timeout=5)
+        return original_task_store(session, task)
+
+    monkeypatch.setattr(publish_service, '_task_store', synchronize_after_retry_read)
+
+    def retry_once():
+        with session_factory() as session:
+            try:
+                publish_service.retry_task(session, task_id)
+                return 'queued'
+            except ValueError:
+                return 'rejected'
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(retry_once) for _ in range(2)]
+        outcomes = [future.result(timeout=15) for future in futures]
+    assert sorted(outcomes) == ['queued', 'rejected']
+    assert len(callbacks) == 2
+
+    monkeypatch.setattr(publish_service, '_task_store', original_task_store)
+    monkeypatch.setattr(publish_service, '_store_creds', lambda *_: ('test', 'test', 'test'))
+
+    def timeout(*args, **kwargs):
+        remote_calls.append('attempt')
+        raise TimeoutError('submission outcome unknown')
+
+    monkeypatch.setattr(publish_service.ozon_client, 'import_products', timeout)
+    callbacks[1]()
+    assert remote_calls == ['attempt']
+    with session_factory() as session:
+        task = session.get(PublishTask, task_id)
+        assert task.status == 'failed' and task.progress['neverSubmitted'] is False
+        assert session.get(OfferReservationClaim, (1, 'X', task_id)) is not None
+        with pytest.raises(ValueError, match='同店货号冲突'):
+            publish_service.create_task(session, 'other', 1)
+
+
 def test_offer_reservation_claim_migration_on_postgres(isolated_postgres_sessions):
     engine = isolated_postgres_sessions.kw['bind']
     schema = engine.get_execution_options()['schema_translate_map'][None]
     revision = _reservation_claim_revision()
+    with isolated_postgres_sessions() as session:
+        session.add(Store(id=1, store_id='store-a'))
+        catalog_service.create_product(session, {'id': 'sibling', 'title': 'Sibling'})
+        catalog_service.create_product(session, {
+            'id': 'other', 'title': 'Other', 'skus': [{'offerId': 'X'}],
+        })
+        session.commit()
     with engine.begin() as connection:
         connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
         connection.execute(text('DROP TABLE offer_reservation_claims'))
-        connection.execute(text(
-            "INSERT INTO offer_reservations(store_id, offer_id, product_id, task_id) "
-            "VALUES (1, 'X', 'product', 'first')"
-        ))
+        connection.execute(OfferReservation.__table__.insert().values(
+            store_id=1, offer_id='X', product_id='sibling', task_id='second'))
+        connection.execute(PublishTask.__table__.insert(), [
+            {'id': 'first', 'product_id': 'sibling', 'store_id': 1, 'status': 'pending',
+             'progress': {'step': 'queued'}},
+            {'id': 'second', 'product_id': 'sibling', 'store_id': 1, 'status': 'failed',
+             'progress': {'neverSubmitted': False}},
+        ])
         with Operations.context(MigrationContext.configure(connection)):
             revision.upgrade()
-        assert connection.scalar(text('SELECT task_id FROM offer_reservation_claims')) == 'first'
-        connection.execute(text(
-            "INSERT INTO offer_reservation_claims(store_id, offer_id, task_id) "
-            "VALUES (1, 'X', 'second')"
-        ))
+        assert set(connection.scalars(text('SELECT task_id FROM offer_reservation_claims'))) == {
+            'first', 'second',
+        }
 
     with pytest.raises(DBAPIError, match='additional owners'):
         with engine.begin() as connection:
@@ -178,13 +269,28 @@ def test_offer_reservation_claim_migration_on_postgres(isolated_postgres_session
     with engine.begin() as connection:
         connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
         assert connection.scalar(text('SELECT count(*) FROM offer_reservation_claims')) == 2
-        connection.execute(text("DELETE FROM offer_reservation_claims WHERE task_id = 'second'"))
+        connection.execute(text("DELETE FROM publish_tasks WHERE id = 'second'"))
+
+    with isolated_postgres_sessions() as session:
+        first = session.get(PublishTask, 'first')
+        first.status = 'failed'
+        first.progress = {'neverSubmitted': True}
+        offer_guard.release_never_submitted(session, first)
+        session.commit()
+        assert session.get(OfferReservationClaim, (1, 'X', 'first')) is None
+        assert session.get(OfferReservationClaim, (1, 'X', 'second')) is not None
+        assert session.get(OfferReservation, (1, 'X')) is not None
+        with pytest.raises(ValueError, match='同店货号冲突'):
+            publish_service.create_task(session, 'other', 1)
+
+    with engine.begin() as connection:
+        connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
         with Operations.context(MigrationContext.configure(connection)):
             revision.downgrade()
-        assert connection.scalar(text('SELECT task_id FROM offer_reservations')) == 'first'
+        assert connection.scalar(text('SELECT task_id FROM offer_reservations')) == 'second'
 
     with engine.begin() as connection:
         connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
         with Operations.context(MigrationContext.configure(connection)):
             revision.upgrade()
-        assert connection.scalar(text('SELECT task_id FROM offer_reservation_claims')) == 'first'
+        assert connection.scalar(text('SELECT task_id FROM offer_reservation_claims')) == 'second'
