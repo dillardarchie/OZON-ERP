@@ -1,7 +1,10 @@
 """PostgreSQL-only publish lock-order regressions using a disposable test schema."""
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from io import StringIO
 from threading import Barrier, Event
 from contextlib import contextmanager
@@ -37,14 +40,19 @@ def _reservation_claim_revision():
 
 
 @pytest.fixture
-def isolated_postgres_sessions():
+def disposable_postgres_url():
     url = os.environ.get('ITEM198_TEST_POSTGRES_URL')
     if not url:
         pytest.skip('ITEM198_TEST_POSTGRES_URL must point to a disposable PostgreSQL test database')
     if make_url(url).get_backend_name() != 'postgresql' or 'test' not in (make_url(url).database or '').lower():
         pytest.fail('ITEM198_TEST_POSTGRES_URL must name a PostgreSQL database containing test')
 
-    engine = create_engine(url, pool_size=5, max_overflow=0)
+    return make_url(url)
+
+
+@pytest.fixture
+def isolated_postgres_sessions(disposable_postgres_url):
+    engine = create_engine(disposable_postgres_url, pool_size=5, max_overflow=0)
     schema = f'item198_{uuid4().hex}'
     scoped_engine = engine.execution_options(schema_translate_map={None: schema})
     with engine.begin() as connection:
@@ -477,3 +485,129 @@ def test_migration_upgrade_emits_offline_sql():
     assert 'LOCK TABLE offer_reservations IN ACCESS EXCLUSIVE MODE' in sql
     assert 'ambiguous legacy offer mapping' in sql
     assert 'CREATE TRIGGER offer_reservation_owner_claim' in sql
+    assert 'SELECT store_id, offer_id, task_id FROM offer_reservations' in sql
+
+
+@pytest.fixture
+def offline_upgrade(disposable_postgres_url):
+    # Earlier migrations explicitly address geekozon, so isolate the entire database.
+    name = f'item198_test_{uuid4().hex}'
+    admin = create_engine(disposable_postgres_url, isolation_level='AUTOCOMMIT')
+    url = disposable_postgres_url.set(database=name)
+    engine = create_engine(url, isolation_level='AUTOCOMMIT')
+    backend = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, GEEKOZON_DATABASE_URL=url.render_as_string(hide_password=False))
+    cli = [sys.executable, '-m', 'alembic', '-c', 'alembic.ini', 'upgrade']
+    previous = '0049_offer_reservations'
+    with admin.connect() as control:
+        control.exec_driver_sql(f'CREATE DATABASE {name}')
+        try:
+            with engine.connect() as conn:
+                conn.exec_driver_sql('CREATE SCHEMA geekozon')
+                conn.exec_driver_sql('SET search_path TO geekozon')
+                subprocess.run([*cli, previous], cwd=backend, env=env, check=True)
+                version = text('SELECT version_num FROM geekozon.alembic_version_geekozon')
+                assert conn.scalar(version) == previous
+                sql = subprocess.check_output(
+                    [*cli, f'{previous}:0050_offer_reservation_claims', '--sql'],
+                    cwd=backend, env=env, text=True,
+                )
+                # Preserve PostgreSQL format('%I', ...) and Alembic's own transaction.
+                yield conn, sql, version
+        finally:
+            engine.dispose()
+            control.exec_driver_sql(f'DROP DATABASE {name}')
+    admin.dispose()
+
+
+def test_offline_upgrade_seeds_existing_owners_and_exact_claims(offline_upgrade):
+    conn, sql, version = offline_upgrade
+    conn.exec_driver_sql("""
+        INSERT INTO offer_reservations (store_id, offer_id, product_id, task_id) VALUES
+            (1, 'X', 'shared', 'owner'), (1, 'Y', 'shared', 'deleted');
+        INSERT INTO publish_tasks (id, product_id, store_id, listing_snapshot, progress, status) VALUES
+            ('owner', 'shared', 1, '{"variants":[{"offerId":"X"}]}', '{}', 'pending'),
+            ('snapshot', 'shared', 1, '{"variants":[{"skuCode":"X"}],"erpSkuCount":1}',
+             '{"diagnostics":{"summary":{"offerIds":["Y"],"erpSkuCount":1}}}', 'pending'),
+            ('multi', 'shared', 1, '{"variants":[{"offerId":"X"},{"skuCode":"Y"}],"erpSkuCount":2}',
+             '{"diagnostics":{"summary":{"offerIds":["Y"],"erpSkuCount":2}}}', 'pending'),
+            ('single', 'shared', 1, '{"variants":[],"singleOfferId":"Y"}',
+             '{"diagnostics":{"summary":{"offerIds":["X"],"erpSkuCount":0}}}', 'pending'),
+            ('summary', 'shared', 1, NULL,
+             '{"diagnostics":{"summary":{"offerIds":["Y"],"erpSkuCount":1}}}', 'pending'),
+            ('json-null', 'shared', 1, 'null',
+             '{"diagnostics":{"summary":{"offerIds":["X"],"erpSkuCount":0}}}', 'pending'),
+            ('excluded', 'shared', 1, NULL, '{"neverSubmitted":true}', 'failed')
+    """)
+    conn.exec_driver_sql(sql, execution_options={'no_parameters': True})
+    assert conn.scalar(version) == '0050_offer_reservation_claims'
+    claims = text('SELECT store_id, offer_id, task_id FROM offer_reservation_claims')
+    expected = {
+        (1, 'X', 'owner'), (1, 'X', 'snapshot'), (1, 'X', 'multi'), (1, 'X', 'json-null'),
+        (1, 'Y', 'deleted'), (1, 'Y', 'summary'), (1, 'Y', 'single'), (1, 'Y', 'multi'),
+    }
+    assert set(conn.execute(claims)) == expected
+    conn.exec_driver_sql("""
+        INSERT INTO offer_reservations (store_id, offer_id, product_id, task_id)
+        VALUES (2, 'X', 'shared', 'late');
+        UPDATE offer_reservations SET task_id = 'replacement' WHERE store_id = 2
+    """)
+    assert set(conn.execute(claims)) == expected | {(2, 'X', 'late'), (2, 'X', 'replacement')}
+
+
+def test_offline_upgrade_rolls_back_ambiguous_history(offline_upgrade):
+    conn, sql, version = offline_upgrade
+    conn.exec_driver_sql("""
+        INSERT INTO offer_reservations (store_id, offer_id, product_id, task_id)
+        VALUES (1, 'X', 'shared', 'owner');
+        INSERT INTO publish_tasks (id, product_id, store_id, progress)
+        VALUES ('legacy', 'shared', 1, '{"diagnostics":{"summary":{"offerIds":["X"],"erpSkuCount":2}}}')
+    """)
+    with pytest.raises(DBAPIError, match='ambiguous legacy offer mapping; task=legacy'):
+        conn.exec_driver_sql(sql, execution_options={'no_parameters': True})
+    conn.exec_driver_sql('ROLLBACK')
+    assert conn.scalar(version) == '0049_offer_reservations'
+    assert conn.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
+    assert conn.scalar(text('SELECT task_id FROM offer_reservations')) == 'owner'
+
+
+def test_offline_upgrade_rejects_incomplete_snapshot_even_with_progress(offline_upgrade):
+    conn, sql, version = offline_upgrade
+    conn.exec_driver_sql("""
+        INSERT INTO offer_reservations (store_id, offer_id, product_id, task_id)
+        VALUES (1, 'private-offer', 'shared', 'owner');
+        INSERT INTO publish_tasks (id, product_id, store_id, progress) VALUES
+            ('valid', 'shared', 1, '{"diagnostics":{"summary":{"offerIds":["private-offer"]}}}'),
+            ('variant-check', 'shared', 1, '{"diagnostics":{"summary":{"offerIds":["private-offer"]}}}')
+    """)
+    good = {'offerId': 'private-offer'}
+    bad_items = [None, {}, 'invalid', {'offerId': ''}, {'skuCode': '  '}, {'offerId': 42},
+                 {'offerId': 'Y\u2603'}, {'offerId': 'X' * 51}, {'skuCode': 'private-offer'},
+                 {'offerId': 'A', 'skuCode': 'B'}]
+    snapshots = [{'variants': [good, bad], 'erpSkuCount': 1} for bad in bad_items]
+    snapshots.extend([
+        {}, {'variants': []}, {'variants': 'bad'}, {'variants': [good, good]},
+        {'variants': [good, {'offerId': False}], 'erpSkuCount': 2},
+        {'variants': [good], 'erpSkuCount': 2},
+        {'variants': [good], 'erpSkuCount': 'private-count'},
+        {'variants': [good], 'erpSkuCount': 2147483647},
+        {'variants': [good], 'erpSkuCount': 2147483648},
+        {'variants': [good], 'erpSkuCount': 999999999999999999999999999999999999},
+        {'variants': [good], 'erpSkuCount': '-1'},
+        {'variants': [good], 'singleOfferId': 'private-offer', 'erpSkuCount': 1},
+    ])
+    # Each failed script rolls back to the same committed 0049 fixture.
+    for snapshot in snapshots:
+        conn.execute(text("""
+            UPDATE publish_tasks SET listing_snapshot = CAST(:snapshot AS json)
+            WHERE id = 'variant-check'
+        """), {'snapshot': json.dumps(snapshot)})
+        with pytest.raises(DBAPIError) as failure:
+            conn.exec_driver_sql(sql, execution_options={'no_parameters': True})
+        assert failure.value.orig.diag.message_primary == 'ambiguous legacy offer mapping; task=variant-check'
+        assert 'private-' not in str(failure.value.orig)
+        assert 'invalid input syntax for type integer' not in str(failure.value.orig)
+        conn.exec_driver_sql('ROLLBACK')
+        assert conn.scalar(version) == '0049_offer_reservations'
+        assert conn.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
+        assert conn.scalar(text('SELECT task_id FROM offer_reservations')) == 'owner'
