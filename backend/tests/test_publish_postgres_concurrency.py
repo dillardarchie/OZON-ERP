@@ -1,6 +1,7 @@
 """PostgreSQL-only publish lock-order regressions using a disposable test schema."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -526,15 +527,25 @@ def test_offline_upgrade_seeds_existing_owners_and_exact_claims(offline_upgrade)
             (1, 'X', 'shared', 'owner'), (1, 'Y', 'shared', 'deleted');
         INSERT INTO publish_tasks (id, product_id, store_id, listing_snapshot, progress, status) VALUES
             ('owner', 'shared', 1, '{"variants":[{"offerId":"X"}]}', '{}', 'pending'),
-            ('snapshot', 'shared', 1, '{"variants":[{"skuCode":"X"}]}', '{}', 'pending'),
+            ('snapshot', 'shared', 1, '{"variants":[{"skuCode":"X"}],"erpSkuCount":1}',
+             '{"diagnostics":{"summary":{"offerIds":["Y"],"erpSkuCount":1}}}', 'pending'),
+            ('multi', 'shared', 1, '{"variants":[{"offerId":"X"},{"skuCode":"Y"}],"erpSkuCount":2}',
+             '{"diagnostics":{"summary":{"offerIds":["Y"],"erpSkuCount":2}}}', 'pending'),
+            ('single', 'shared', 1, '{"variants":[],"singleOfferId":"Y"}',
+             '{"diagnostics":{"summary":{"offerIds":["X"],"erpSkuCount":0}}}', 'pending'),
             ('summary', 'shared', 1, NULL,
              '{"diagnostics":{"summary":{"offerIds":["Y"],"erpSkuCount":1}}}', 'pending'),
+            ('json-null', 'shared', 1, 'null',
+             '{"diagnostics":{"summary":{"offerIds":["X"],"erpSkuCount":0}}}', 'pending'),
             ('excluded', 'shared', 1, NULL, '{"neverSubmitted":true}', 'failed')
     """)
     conn.exec_driver_sql(sql, execution_options={'no_parameters': True})
     assert conn.scalar(version) == '0050_offer_reservation_claims'
     claims = text('SELECT store_id, offer_id, task_id FROM offer_reservation_claims')
-    expected = {(1, 'X', 'owner'), (1, 'X', 'snapshot'), (1, 'Y', 'deleted'), (1, 'Y', 'summary')}
+    expected = {
+        (1, 'X', 'owner'), (1, 'X', 'snapshot'), (1, 'X', 'multi'), (1, 'X', 'json-null'),
+        (1, 'Y', 'deleted'), (1, 'Y', 'summary'), (1, 'Y', 'single'), (1, 'Y', 'multi'),
+    }
     assert set(conn.execute(claims)) == expected
     conn.exec_driver_sql("""
         INSERT INTO offer_reservations (store_id, offer_id, product_id, task_id)
@@ -552,9 +563,46 @@ def test_offline_upgrade_rolls_back_ambiguous_history(offline_upgrade):
         INSERT INTO publish_tasks (id, product_id, store_id, progress)
         VALUES ('legacy', 'shared', 1, '{"diagnostics":{"summary":{"offerIds":["X"],"erpSkuCount":2}}}')
     """)
-    with pytest.raises(DBAPIError, match='ambiguous legacy offer mapping'):
+    with pytest.raises(DBAPIError, match='ambiguous legacy offer mapping; task=legacy'):
         conn.exec_driver_sql(sql, execution_options={'no_parameters': True})
     conn.exec_driver_sql('ROLLBACK')
     assert conn.scalar(version) == '0049_offer_reservations'
     assert conn.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
     assert conn.scalar(text('SELECT task_id FROM offer_reservations')) == 'owner'
+
+
+def test_offline_upgrade_rejects_incomplete_snapshot_even_with_progress(offline_upgrade):
+    conn, sql, version = offline_upgrade
+    conn.exec_driver_sql("""
+        INSERT INTO offer_reservations (store_id, offer_id, product_id, task_id)
+        VALUES (1, 'private-offer', 'shared', 'owner');
+        INSERT INTO publish_tasks (id, product_id, store_id, progress) VALUES
+            ('valid', 'shared', 1, '{"diagnostics":{"summary":{"offerIds":["private-offer"]}}}'),
+            ('variant-check', 'shared', 1, '{"diagnostics":{"summary":{"offerIds":["private-offer"]}}}')
+    """)
+    good = {'offerId': 'private-offer'}
+    bad_items = [None, {}, 'invalid', {'offerId': ''}, {'skuCode': '  '}, {'offerId': 42},
+                 {'offerId': 'Y\u2603'}, {'offerId': 'X' * 51}, {'skuCode': 'private-offer'},
+                 {'offerId': 'A', 'skuCode': 'B'}]
+    snapshots = [{'variants': [good, bad], 'erpSkuCount': 1} for bad in bad_items]
+    snapshots.extend([
+        {}, {'variants': []}, {'variants': 'bad'}, {'variants': [good, good]},
+        {'variants': [good, {'offerId': False}], 'erpSkuCount': 2},
+        {'variants': [good], 'erpSkuCount': 2},
+        {'variants': [good], 'erpSkuCount': 'private-count'},
+        {'variants': [good], 'singleOfferId': 'private-offer', 'erpSkuCount': 1},
+    ])
+    # Each failed script rolls back to the same committed 0049 fixture.
+    for snapshot in snapshots:
+        conn.execute(text("""
+            UPDATE publish_tasks SET listing_snapshot = CAST(:snapshot AS json)
+            WHERE id = 'variant-check'
+        """), {'snapshot': json.dumps(snapshot)})
+        with pytest.raises(DBAPIError) as failure:
+            conn.exec_driver_sql(sql, execution_options={'no_parameters': True})
+        assert failure.value.orig.diag.message_primary == 'ambiguous legacy offer mapping; task=variant-check'
+        assert 'private-' not in str(failure.value.orig)
+        conn.exec_driver_sql('ROLLBACK')
+        assert conn.scalar(version) == '0049_offer_reservations'
+        assert conn.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
+        assert conn.scalar(text('SELECT task_id FROM offer_reservations')) == 'owner'
