@@ -27,6 +27,14 @@ def _offer_ids_from_snapshot(snapshot):
             offers.add(offer)
     elif not offers:
         return set(), False
+    expected = snapshot.get("erpSkuCount")
+    if expected is not None:
+        try:
+            expected = int(expected)
+        except (TypeError, ValueError):
+            return set(), False
+        if expected < 0 or len(offers) < expected:
+            return set(), False
     return offers, True
 
 
@@ -40,7 +48,128 @@ def _offer_ids_from_progress(progress):
     values = summary["offerIds"]
     if any(not isinstance(offer, str) or not offer for offer in values):
         return set(), False
+    expected = summary.get("erpSkuCount")
+    if expected is not None:
+        try:
+            expected = int(expected)
+        except (TypeError, ValueError):
+            return set(), False
+        if expected < 0 or len(set(values)) < expected:
+            return set(), False
     return set(values), True
+
+
+def _backfill_sql():
+    return """
+        WITH task_offers AS (
+            SELECT task.id AS task_id, task.store_id, task.product_id,
+                   COALESCE(variant.value->>'offerId', variant.value->>'skuCode') AS offer_id
+            FROM publish_tasks AS task
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(task.listing_snapshot->'variants') = 'array'
+                     THEN task.listing_snapshot->'variants' ELSE '[]'::jsonb END
+            ) AS variant(value)
+            WHERE jsonb_typeof(variant.value) = 'object'
+              AND COALESCE(variant.value->>'offerId', variant.value->>'skuCode') IS NOT NULL
+            UNION
+            SELECT task.id, task.store_id, task.product_id, task.listing_snapshot->>'singleOfferId'
+            FROM publish_tasks AS task
+            WHERE NULLIF(task.listing_snapshot->>'singleOfferId', '') IS NOT NULL
+            UNION
+            SELECT task.id, task.store_id, task.product_id, offer.value #>> '{}'
+            FROM publish_tasks AS task
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') = 'array'
+                     THEN task.progress #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
+            ) AS offer(value)
+            WHERE jsonb_typeof(offer.value) = 'string'
+        )
+        INSERT INTO offer_reservation_claims (store_id, offer_id, task_id)
+        SELECT DISTINCT reservation.store_id, reservation.offer_id, task.id
+        FROM offer_reservations AS reservation
+        JOIN publish_tasks AS task
+          ON task.store_id = reservation.store_id
+         AND task.product_id = reservation.product_id
+         AND task.platform = 'ozon'
+        JOIN task_offers AS offer
+          ON offer.task_id = task.id AND offer.offer_id = reservation.offer_id
+        WHERE task.id <> reservation.task_id
+          AND NOT (task.status IN ('failed', 'skipped')
+                   AND COALESCE(task.progress->>'neverSubmitted', 'false') = 'true'
+                   AND COALESCE(task.ozon_task_id, '') = ''
+                   AND COALESCE(jsonb_array_length(task.ozon_product_ids::jsonb), 0) = 0)
+        ON CONFLICT (store_id, offer_id, task_id) DO NOTHING
+    """
+
+
+def _validate_legacy_mappings_sql():
+    return """
+        DO $$ BEGIN
+            IF EXISTS (
+                SELECT 1
+                FROM offer_reservations AS reservation
+                JOIN publish_tasks AS task
+                  ON task.store_id = reservation.store_id
+                 AND task.product_id = reservation.product_id
+                 AND task.platform = 'ozon'
+                WHERE NOT (task.status IN ('failed', 'skipped')
+                           AND COALESCE(task.progress->>'neverSubmitted', 'false') = 'true'
+                           AND COALESCE(task.ozon_task_id, '') = ''
+                           AND COALESCE(jsonb_array_length(task.ozon_product_ids::jsonb), 0) = 0)
+                  AND (
+                    (jsonb_typeof(task.listing_snapshot->'variants') = 'array'
+                     AND COALESCE((task.listing_snapshot->>'erpSkuCount')::integer,
+                                  jsonb_array_length(task.listing_snapshot->'variants')) <>
+                         (SELECT count(DISTINCT COALESCE(v.value->>'offerId', v.value->>'skuCode'))
+                          FROM jsonb_array_elements(task.listing_snapshot->'variants') AS v(value)))
+                    OR (jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') IS DISTINCT FROM 'array'
+                        AND jsonb_typeof(task.listing_snapshot->'variants') IS DISTINCT FROM 'array'
+                        AND NULLIF(task.listing_snapshot->>'singleOfferId', '') IS NULL)
+                    OR (COALESCE((task.progress #>> '{diagnostics,summary,erpSkuCount}')::integer,
+                                 (SELECT count(DISTINCT offer.value #>> '{}')
+                                  FROM jsonb_array_elements(
+                                      CASE WHEN jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') = 'array'
+                                           THEN task.progress #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
+                                  ) AS offer(value))) <>
+                        (SELECT count(DISTINCT offer.value #>> '{}')
+                         FROM jsonb_array_elements(
+                             CASE WHEN jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') = 'array'
+                                  THEN task.progress #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
+                         ) AS offer(value)))
+                    OR (jsonb_typeof(task.listing_snapshot->'variants') = 'array'
+                        AND jsonb_array_length(task.listing_snapshot->'variants') = 0
+                        AND NULLIF(task.listing_snapshot->>'singleOfferId', '') IS NULL
+                        AND jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') IS DISTINCT FROM 'array')
+                  )
+            ) THEN
+                RAISE EXCEPTION 'ambiguous legacy offer mapping; resolve publish tasks before upgrading';
+            END IF;
+        END $$
+    """
+
+
+def _create_owner_claim_trigger():
+    op.execute("""
+        CREATE OR REPLACE FUNCTION ensure_offer_reservation_owner_claim() RETURNS trigger AS $$
+        BEGIN
+            EXECUTE format(
+                'INSERT INTO %I.offer_reservation_claims (store_id, offer_id, task_id) '
+                'VALUES ($1, $2, $3) ON CONFLICT (store_id, offer_id, task_id) DO NOTHING',
+                TG_TABLE_SCHEMA
+            ) USING NEW.store_id, NEW.offer_id, NEW.task_id;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+    """)
+    op.execute("""
+        CREATE TRIGGER offer_reservation_owner_claim
+        AFTER INSERT OR UPDATE OF store_id, offer_id, task_id ON offer_reservations
+        FOR EACH ROW EXECUTE FUNCTION ensure_offer_reservation_owner_claim()
+    """)
+
+
+def _lock_legacy_reservations(bind):
+    bind.execute(sa.text("LOCK TABLE offer_reservations IN ACCESS EXCLUSIVE MODE"))
 
 
 def _known_never_submitted(task):
@@ -72,7 +201,7 @@ def _backfill_sibling_claims(bind):
         ON CONFLICT (store_id, offer_id, task_id) DO NOTHING
     """)
     for row in rows:
-        if row["id"] == row["owner_task_id"] or _known_never_submitted(row):
+        if _known_never_submitted(row):
             continue
         offers, complete = _offer_ids_from_snapshot(row["listing_snapshot"])
         if not complete:
@@ -82,7 +211,7 @@ def _backfill_sibling_claims(bind):
                 f"ambiguous legacy offer owner: store={row['store_id']} "
                 f"offer={row['offer_id']} task={row['id']}"
             )
-        if row["offer_id"] in offers:
+        if row["id"] != row["owner_task_id"] and row["offer_id"] in offers:
             bind.execute(insert_claim, {
                 "store_id": row["store_id"],
                 "offer_id": row["offer_id"],
@@ -91,6 +220,21 @@ def _backfill_sibling_claims(bind):
 
 
 def upgrade():
+    if op.get_context().as_sql:
+        op.create_table(
+            "offer_reservation_claims",
+            sa.Column("store_id", sa.Integer(), primary_key=True),
+            sa.Column("offer_id", sa.String(50), primary_key=True),
+            sa.Column("task_id", sa.String(32), primary_key=True),
+            sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
+        )
+        _lock_legacy_reservations(op.get_bind())
+        op.execute(_validate_legacy_mappings_sql())
+        op.execute(_backfill_sql())
+        _create_owner_claim_trigger()
+        return
+    if op.get_bind().dialect.name == "postgresql":
+        _lock_legacy_reservations(op.get_bind())
     op.create_table(
         "offer_reservation_claims",
         sa.Column("store_id", sa.Integer(), primary_key=True),
@@ -104,6 +248,7 @@ def upgrade():
     )
     if op.get_bind().dialect.name == "postgresql":
         _backfill_sibling_claims(op.get_bind())
+        _create_owner_claim_trigger()
 
 
 def downgrade():
@@ -127,6 +272,8 @@ def downgrade():
                 IF EXISTS (""" + check + """) THEN
                     RAISE EXCEPTION 'offer reservation claims contain additional owners and must be resolved before downgrade';
                 END IF;
+                EXECUTE 'DROP TRIGGER IF EXISTS offer_reservation_owner_claim ON offer_reservations';
+                EXECUTE 'DROP FUNCTION IF EXISTS ensure_offer_reservation_owner_claim()';
                 EXECUTE 'DROP TABLE offer_reservation_claims';
             END $$
         """)

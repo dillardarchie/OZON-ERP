@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import os
-from threading import Barrier
+from io import StringIO
+from threading import Barrier, Event
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import module_from_spec, spec_from_file_location
@@ -372,3 +373,107 @@ def test_migration_refuses_ambiguous_legacy_sibling_claim(isolated_postgres_sess
         connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
         assert connection.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
         assert connection.scalar(text('SELECT count(*) FROM offer_reservations')) == 1
+
+
+def test_migration_refuses_incomplete_historical_offer_mapping(isolated_postgres_sessions):
+    engine = isolated_postgres_sessions.kw['bind']
+    schema = engine.get_execution_options()['schema_translate_map'][None]
+    revision = _reservation_claim_revision()
+    with engine.begin() as connection:
+        connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        connection.execute(text('DROP TABLE offer_reservation_claims'))
+        connection.execute(OfferReservation.__table__.insert().values(
+            store_id=1, offer_id='X', product_id='shared', task_id='legacy'))
+        connection.execute(PublishTask.__table__.insert(), [
+            {'id': 'legacy', 'product_id': 'shared', 'store_id': 1, 'status': 'pending',
+             'progress': {'diagnostics': {'summary': {'erpSkuCount': 2, 'offerIds': ['A']}}}},
+            {'id': 'newer', 'product_id': 'shared', 'store_id': 1, 'status': 'failed',
+             'progress': {'neverSubmitted': True}},
+        ])
+
+    with pytest.raises(RuntimeError, match='ambiguous legacy offer owner'):
+        with engine.begin() as connection:
+            connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            with Operations.context(MigrationContext.configure(connection)):
+                revision.upgrade()
+
+    with engine.begin() as connection:
+        connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        assert connection.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
+        assert connection.scalar(text('SELECT count(*) FROM offer_reservations')) == 1
+
+
+def test_migration_serializes_legacy_reservation_writer(isolated_postgres_sessions, monkeypatch):
+    engine = isolated_postgres_sessions.kw['bind']
+    schema = engine.get_execution_options()['schema_translate_map'][None]
+    revision = _reservation_claim_revision()
+    with engine.begin() as connection:
+        connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        connection.execute(text('DROP TABLE offer_reservation_claims'))
+
+    lock_acquired = Event()
+    writer_blocked = Event()
+    migration_committed = Event()
+    original_lock = revision._lock_legacy_reservations
+
+    def hold_migration_lock(bind):
+        original_lock(bind)
+        lock_acquired.set()
+        assert writer_blocked.wait(timeout=5)
+
+    monkeypatch.setattr(revision, '_lock_legacy_reservations', hold_migration_lock)
+
+    def migrate():
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            with Operations.context(MigrationContext.configure(connection)):
+                revision.upgrade()
+            transaction.commit()
+        migration_committed.set()
+
+    def write_legacy_reservation():
+        assert lock_acquired.wait(timeout=5)
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            connection.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            with pytest.raises(DBAPIError):
+                connection.execute(OfferReservation.__table__.insert().values(
+                    store_id=1, offer_id='X', product_id='shared', task_id='legacy-writer'))
+            transaction.rollback()
+        writer_blocked.set()
+        assert migration_committed.wait(timeout=5)
+        with engine.begin() as connection:
+            connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            connection.execute(OfferReservation.__table__.insert().values(
+                store_id=1, offer_id='X', product_id='shared', task_id='legacy-writer'))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        migration = pool.submit(migrate)
+        writer = pool.submit(write_legacy_reservation)
+        migration.result(timeout=15)
+        writer.result(timeout=15)
+
+    with engine.connect() as connection:
+        connection.execute(text(f'SET search_path TO "{schema}"'))
+        assert connection.scalar(text(
+            "SELECT count(*) FROM offer_reservation_claims"
+            " WHERE store_id = 1 AND offer_id = 'X' AND task_id = 'legacy-writer'"
+        )) == 1
+
+
+def test_migration_upgrade_emits_offline_sql():
+    revision = _reservation_claim_revision()
+    output = StringIO()
+    context = MigrationContext.configure(
+        dialect_name='postgresql', opts={'as_sql': True, 'output_buffer': output}
+    )
+    with Operations.context(context):
+        revision.upgrade()
+
+    sql = output.getvalue()
+    assert 'CREATE TABLE offer_reservation_claims' in sql
+    assert 'LOCK TABLE offer_reservations IN ACCESS EXCLUSIVE MODE' in sql
+    assert 'ambiguous legacy offer mapping' in sql
+    assert 'CREATE TRIGGER offer_reservation_owner_claim' in sql
