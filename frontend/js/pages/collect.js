@@ -7892,7 +7892,9 @@ function _openRichPreviewModal(obj) {
   // 关闭事件
   const close = box.querySelector('.preview-close');
   close.addEventListener('click', () => host.remove());
-  host.addEventListener('click', (e) => { if (e.target === host) host.remove(); });
+  host.addEventListener('click', (e) => {
+    if (e.composedPath()[0] === host) host.remove();
+  });
   document.addEventListener('keydown', function esc(e) {
     if (e.key === 'Escape' && document.getElementById('richPreviewHost')) {
       host.remove();

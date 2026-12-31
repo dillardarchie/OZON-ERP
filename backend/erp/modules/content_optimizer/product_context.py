@@ -351,7 +351,7 @@ def _grounded_numbers(text: str, corpus: list[str]) -> bool:
 
 def _validate_fact_ids(raw: Any, basis: dict[str, str]) -> tuple[list[str], list[str]]:
     if raw in (None, ""):
-        return [], list(basis.values())
+        return [], []
     if not isinstance(raw, list) or len(raw) > 12 or any(not isinstance(item, str) for item in raw):
         raise ValueError("fact_ids 必须是给定事实键数组")
     fact_ids: list[str] = []

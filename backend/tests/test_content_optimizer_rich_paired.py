@@ -237,8 +237,25 @@ def test_numeric_rich_claim_requires_its_supporting_fact_id():
     parsed = parse_paired_rich_blocks([block], delivered, basis)
     assert parsed["blocks"][0]["fact_ids"] == ["title"]
 
-    with pytest.raises(ValueError, match="无依据数字"):
-        parse_paired_rich_blocks([{**block, "fact_ids": ["description"]}], delivered, basis)
+    for fact_ids in (None, "", [], ["description"]):
+        with pytest.raises(ValueError, match="无依据数字"):
+            parse_paired_rich_blocks([{**block, "fact_ids": fact_ids}], delivered, basis)
+
+    with pytest.raises(ValueError, match="不存在的 fact_id"):
+        parse_paired_rich_blocks([{**block, "fact_ids": ["missing"]}], delivered, basis)
+
+
+def test_non_numeric_rich_claim_can_omit_fact_ids():
+    delivered = [{"image_id": "p1", "index": 1, "originalUrl": "https://ir.ozone.ru/s3/1.jpg"}]
+    block = {
+        "image_id": "p1",
+        "title": "Обзор",
+        "text": "Практичный товар для ежедневного использования дома.",
+    }
+
+    parsed = parse_paired_rich_blocks([block], delivered, {"title": "Товар"})
+
+    assert parsed["blocks"][0]["fact_ids"] == []
 
 
 def test_rich_prompt_requires_numeric_claims_to_match_cited_fact_ids():
