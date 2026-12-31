@@ -129,7 +129,18 @@ def test_capabilities_endpoint_contract():
         for op in module["operations"]:
             assert op["path"].startswith("/api/")
             assert op["methods"]
-    assert "/api/v1/capabilities" in {getattr(route, "path", None) for route in app.routes}
+    template_preview = [
+        operation
+        for module in payload["modules"]
+        if module["key"] == "template"
+        for operation in module["operations"]
+        if operation["name"] == "preview"
+    ]
+    app_routes = set(app.openapi()["paths"])
+    assert len(template_preview) == 1
+    assert template_preview[0]["path"] == "/api/templates/listing/sku/preview"
+    assert template_preview[0]["path"] in app_routes
+    assert "/api/v1/capabilities" in app_routes
 
 
 def test_no_platform_string_comparison_in_module_services():

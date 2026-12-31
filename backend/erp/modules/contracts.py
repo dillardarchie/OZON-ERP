@@ -26,13 +26,17 @@ class ModuleDefinition:
     def api_info(self) -> dict[str, object]:
         operations = []
         for route in _iter_routes(self.router):
+            path = route.path
+            prefix = self.router.prefix.rstrip("/")
+            if prefix and path != prefix and not path.startswith(f"{prefix}/"):
+                path = f"{prefix}/{path.lstrip('/')}"
             methods = sorted(
                 method for method in route.methods or set() if method not in {"HEAD", "OPTIONS"}
             )
             operations.append(
                 {
                     "name": route.name,
-                    "path": route.path,
+                    "path": path,
                     "methods": methods,
                     "summary": route.summary or "",
                 }
