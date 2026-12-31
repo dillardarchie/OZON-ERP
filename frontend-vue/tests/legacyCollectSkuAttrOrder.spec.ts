@@ -15,6 +15,7 @@ interface LegacyCollectApi {
   generateSkuTable: () => void
   collectSkuTableData: () => SkuRow[]
   collectEditFormToProduct: (product: Record<string, unknown>, opts?: { skipValidation?: boolean }) => void
+  saveProductData: (product: Record<string, unknown>) => Promise<boolean>
 }
 
 interface SkuAttr {
@@ -30,6 +31,7 @@ interface SkuAttr {
 
 const LEGACY_COLLECT_PATH = resolve(__dirname, '../public/legacy/collect.js')
 const LEGACY_MAPPING_PATH = resolve(__dirname, '../public/legacy/product-mapping.js')
+const LEGACY_APP_PATH = resolve(__dirname, '../../frontend/js/app.js')
 
 let legacy: LegacyCollectApi
 
@@ -43,6 +45,9 @@ function loadLegacyCollect(): LegacyCollectApi {
   const storeStub = { subscribe: () => () => undefined }
   const routerStub = { register: () => undefined }
   const consoleStub = { log: () => undefined, warn: () => undefined, error: () => undefined }
+  const toastProxy = {
+    show: (...args: unknown[]) => (window as any).Toast?.show?.(...args),
+  }
   const factory = new Function(
     'window',
     'document',
@@ -50,7 +55,8 @@ function loadLegacyCollect(): LegacyCollectApi {
     'Router',
     'console',
     'calcPriceFromSource',
-    `${code}\n;return { generateSkuTable, collectSkuTableData, collectEditFormToProduct };`,
+    'Toast',
+    `${code}\n;return { generateSkuTable, collectSkuTableData, collectEditFormToProduct, saveProductData };`,
   )
   return factory(
     window,
@@ -59,7 +65,40 @@ function loadLegacyCollect(): LegacyCollectApi {
     routerStub,
     consoleStub,
     mapping.calcPriceFromSource,
+    toastProxy,
   ) as LegacyCollectApi
+}
+
+/** 加载 legacy app.js 中真实的 Toast 实现（innerHTML 展示路径），并返回其挂载容器。 */
+function installLegacyToast(): HTMLElement {
+  const container = document.createElement('div')
+  container.id = 'toastContainer'
+  document.body.appendChild(container)
+  const appCode = readFileSync(LEGACY_APP_PATH, 'utf8')
+  const consoleStub = { log: () => undefined, warn: () => undefined, error: () => undefined }
+  const fetchStub = () => Promise.resolve({ json: () => Promise.resolve({ code: 200, data: {} }) })
+  const factory = new Function(
+    'window',
+    'document',
+    'console',
+    'fetch',
+    'lucide',
+    'Header',
+    'Sidebar',
+    'Router',
+    appCode,
+  )
+  factory(
+    window,
+    document,
+    consoleStub,
+    fetchStub,
+    { createIcons: () => undefined },
+    { init: () => undefined },
+    { init: () => undefined, toggle: () => undefined },
+    { init: () => undefined },
+  )
+  return container
 }
 
 const COLOR_ATTR: SkuAttr = {
@@ -344,6 +383,54 @@ describe('legacy collect.js SKU 属性按稳定身份映射', () => {
     expect(cells.map(cell => cell.getAttribute('data-sku-attr-index'))).toEqual(['0', '1'])
     expect(cells.every(cell => !cell.hasAttribute('data-sku-attr-id'))).toBe(true)
 
-    expect(() => legacy.collectSkuTableData()).toThrow(/SKU属性身份存在歧义/)
+    expect(() => legacy.collectSkuTableData()).toThrow('SKU属性身份存在歧义，已拒绝保存')
+  })
+
+  it('hostile duplicate name 的 fail-closed 错误经 legacy Toast innerHTML 展示时不注入 DOM/不执行内容', async () => {
+    const hostileName = '<img src=x onerror="window.__toastXss=1"><script>window.__toastXss=2</script>'
+    const hostileValue = '<svg onload="window.__toastXss=3"></svg>'
+    const duplicateHostile: SkuAttr[] = [
+      { name: hostileName, attrId: 91001, attrCategory: 'sales', skuType: 'select', values: [hostileValue] },
+      { name: hostileName, attrId: 91002, attrCategory: 'sales', skuType: 'select', values: ['blue'] },
+    ]
+    const product = baseProduct({ title: '测试商品' })
+    renderForProduct(product, duplicateHostile)
+    ;(window as any).__toastXss = undefined
+    const container = installLegacyToast()
+
+    let caught: Error | null = null
+    try {
+      legacy.collectSkuTableData()
+    } catch (error) {
+      caught = error as Error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught!.message).toBe('SKU属性身份存在歧义，已拒绝保存')
+    expect(caught!.message).not.toContain(hostileName)
+    expect(caught!.message).not.toContain('<')
+
+    const result = await legacy.saveProductData(product)
+    expect(result).toBe(false)
+    expect((window as any).__toastXss).toBeUndefined()
+    expect(container.children).toHaveLength(1)
+
+    const toast = container.firstElementChild as HTMLElement
+    expect(toast.querySelector('img')).toBeNull()
+    expect(toast.querySelector('script')).toBeNull()
+    expect(toast.querySelector('svg[onload]')).toBeNull()
+    expect(document.querySelectorAll('#toastContainer img, #toastContainer script')).toHaveLength(0)
+    const messageSpan = toast.querySelector('span')
+    expect(messageSpan).not.toBeNull()
+    expect(messageSpan!.children).toHaveLength(0)
+    expect(toast.textContent).toContain('保存失败: SKU属性身份存在歧义，已拒绝保存')
+    expect(toast.textContent).not.toContain('<img')
+    expect(toast.textContent).not.toContain(hostileName)
+
+    // 普通重复属性仍 fail-closed
+    renderForProduct(baseProduct(), [
+      { name: '颜色', attrCategory: 'sales', skuType: 'select', values: ['红'] },
+      { name: '颜色', attrCategory: 'sales', skuType: 'select', values: ['蓝'] },
+    ])
+    expect(() => legacy.collectSkuTableData()).toThrow('SKU属性身份存在歧义，已拒绝保存')
   })
 })

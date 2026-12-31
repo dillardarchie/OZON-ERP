@@ -5103,24 +5103,21 @@ function collectSkuTableData() {
 
   // 保存目标是按属性名写入 combo 的：重复属性名会互相覆盖，
   // 重复稳定 attrId 会让多个属性命中同一列，均在保存前 fail-closed。
-  const duplicateNames = new Set();
-  const duplicateIds = new Set();
+  // 错误文案保持固定通用文本，避免属性名/ID 等用户可控内容进入 Toast innerHTML。
+  let hasDuplicateIdentity = false;
   const seenNames = new Set();
   const seenIds = new Set();
   tableAttrs.forEach(attr => {
-    if (seenNames.has(attr.name)) duplicateNames.add(attr.name);
+    if (seenNames.has(attr.name)) hasDuplicateIdentity = true;
     seenNames.add(attr.name);
     if (attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '') {
       const idKey = String(attr.attrId);
-      if (seenIds.has(idKey)) duplicateIds.add(idKey);
+      if (seenIds.has(idKey)) hasDuplicateIdentity = true;
       seenIds.add(idKey);
     }
   });
-  if (duplicateNames.size > 0 || duplicateIds.size > 0) {
-    const reasons = [];
-    if (duplicateNames.size > 0) reasons.push(`属性名重复: ${Array.from(duplicateNames).join(' / ')}`);
-    if (duplicateIds.size > 0) reasons.push(`属性ID重复: ${Array.from(duplicateIds).join(' / ')}`);
-    throw new Error(`SKU属性身份存在歧义，已拒绝保存（${reasons.join('；')}）`);
+  if (hasDuplicateIdentity) {
+    throw new Error('SKU属性身份存在歧义，已拒绝保存');
   }
 
   // 颜色名称与商品颜色在合并卡片中共享值索引（values[vi] 一一对应）。
@@ -5172,7 +5169,7 @@ function collectSkuTableData() {
         if (hasStableAttrId) {
           const idMatches = infoInputs.filter(el => el.getAttribute('data-sku-info-attr') === String(attr.attrId));
           if (idMatches.length > 1) {
-            throw new Error(`SKU信息属性身份重复，已拒绝保存：${attr.name}`);
+            throw new Error('SKU信息属性身份重复，已拒绝保存');
           }
           if (idMatches.length === 1) {
             const cellName = idMatches[0].getAttribute('data-sku-info-name');
@@ -5185,7 +5182,7 @@ function collectSkuTableData() {
             el.getAttribute('data-sku-info-name') === attr.name
           );
           if (indexMatches.length > 1) {
-            throw new Error(`SKU信息属性身份重复，已拒绝保存：${attr.name}`);
+            throw new Error('SKU信息属性身份重复，已拒绝保存');
           }
           input = indexMatches[0] || null;
         }
@@ -5193,7 +5190,7 @@ function collectSkuTableData() {
           // 兼容无身份标记的旧行结构
           input = row.querySelector(`input[data-sku-info-attr="${attr.attrId}"]`);
         } else if (!input && hasInfoIdentityMarkers) {
-          throw new Error(`SKU信息属性列与当前属性身份不匹配，已拒绝保存：${attr.name}`);
+          throw new Error('SKU信息属性列与当前属性身份不匹配，已拒绝保存');
         }
         skuAttrValues[attr.name] = input?.value || '';
       } else {
@@ -5203,7 +5200,7 @@ function collectSkuTableData() {
         if (hasStableAttrId) {
           const idMatches = salesCells.filter(td => td.getAttribute('data-sku-attr-id') === String(attr.attrId));
           if (idMatches.length > 1) {
-            throw new Error(`SKU销售属性身份重复，已拒绝保存：${attr.name}`);
+            throw new Error('SKU销售属性身份重复，已拒绝保存');
           }
           if (idMatches.length === 1) {
             const cellName = idMatches[0].getAttribute('data-sku-attr-name');
@@ -5216,7 +5213,7 @@ function collectSkuTableData() {
             td.getAttribute('data-sku-attr-name') === attr.name
           );
           if (indexMatches.length > 1) {
-            throw new Error(`SKU销售属性身份重复，已拒绝保存：${attr.name}`);
+            throw new Error('SKU销售属性身份重复，已拒绝保存');
           }
           cell = indexMatches[0] || null;
         }
@@ -5228,13 +5225,13 @@ function collectSkuTableData() {
             td.getAttribute('data-sku-attr-name') === attr.name
           );
           if (nameMatches.length > 1) {
-            throw new Error(`SKU销售属性身份重复，已拒绝保存：${attr.name}`);
+            throw new Error('SKU销售属性身份重复，已拒绝保存');
           }
           cell = nameMatches[0] || null;
         }
         if (!cell) {
           if (hasSalesIdentityMarkers) {
-            throw new Error(`SKU销售属性列与当前属性身份不匹配，已拒绝保存：${attr.name}`);
+            throw new Error('SKU销售属性列与当前属性身份不匹配，已拒绝保存');
           }
           // 兼容无身份标记的旧行结构
           cell = row.cells[idx + 1] || null;
