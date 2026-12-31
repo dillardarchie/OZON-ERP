@@ -1,28 +1,28 @@
 ﻿# Item 198 migration 0050 follow-up verification
 
-The follow-up was based on `837929531e0c31dd71867290432d94a573962c12`. The implementation and tests are committed at the source HEAD recorded in the evidence commit's parent. Verification ran from the isolated worktree `dillardarchie/item198-offline-sql-fix` with the local `.venv/with_pg198.py` wrapper, which starts a disposable PostgreSQL 18.6 cluster. No production database or running service was used.
+This follow-up is based on exact HEAD `c23779523834f140e334a8d2f115fbeb17f31406`. Verification ran in the isolated worktree `dillardarchie/item198-offline-sql-fix` using `.venv/with_pg198.py`, which starts a disposable PostgreSQL 18.6 cluster. No production database or running service was used.
 
 ## Changes verified
 
-- Variant arrays retain raw cardinality and fail closed for missing, empty, duplicate, invalid, or inconsistent elements. Online parsing now also rejects conflicting `offerId`/`skuCode` values and a populated `singleOfferId` alongside variants, matching the offline SQL.
-- Snapshot evidence takes precedence as a complete source. Progress is used only when the snapshot is SQL `NULL` or JSON `null`. Tests cover progress-only evidence, JSON-null fallback, snapshot precedence, and incomplete snapshot rejection despite valid progress.
-- Generic offline ambiguity errors include the task row identifier and no payload values. Tests check the exact diagnostic and verify sensitive fixture strings do not appear.
-- Existing reservation owners are seeded. Sibling claims, owner insert/update trigger behavior, ambiguous rollback, and downgrade data-loss refusal remain covered.
+- Variant arrays keep their raw cardinality and fail closed on missing, empty, duplicate, invalid, or count-inconsistent elements. Online parsing rejects conflicting `offerId` and `skuCode` values, and populated `singleOfferId` alongside variants, matching offline behavior.
+- Snapshot evidence takes precedence as a complete source. Progress is selected only if snapshot is SQL `NULL` or JSON `null`. Tests cover complete and incomplete snapshot boundaries and JSON-null fallback.
+- `erpSkuCount` text is validated for decimal format and the PostgreSQL integer range before conversion. Maximum signed integer, overflow, huge numeric text, and malformed values all yield the generic task-identified diagnostic. Tests assert the task ID is present, sensitive fixture values are absent, and PostgreSQL's raw integer-cast error text is absent.
+- Existing-owner seeding, exact sibling claims, trigger insert/update behavior, ambiguous rollback, and downgrade data-loss refusal remain covered.
 
 ## Commands and results
 
-From the worktree root in PowerShell, all commands exited 0. The isolated wrapper used the test dependencies and disposable PostgreSQL 18.6.
+Run from the worktree root in PowerShell. All commands exited 0. The wrapper used isolated test dependencies and disposable PostgreSQL 18.6.
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path '.venv/test-deps').Path
 python .venv/with_pg198.py -m pytest backend/tests/test_publish_postgres_concurrency.py -k offline_upgrade -q --tb=short -x
-# 3 passed, 9 deselected, 1 warning in 8.76s
+# 3 passed, 9 deselected, 1 warning in 9.09s
 
 python .venv/with_pg198.py -m pytest backend/tests/test_publish_postgres_concurrency.py backend/tests/test_offer_ownership.py backend/tests/test_listing_snapshot.py -q
-# 66 passed, 23 warnings in 105.28s
+# 66 passed, 23 warnings in 73.73s
 
 python .venv/with_pg198.py -m pytest backend/tests -q
-# 1339 passed, 23 warnings in 459.95s
+# 1339 passed, 23 warnings in 441.14s
 
 python -m compileall -q backend/alembic/versions/0050_offer_reservation_claims.py backend/tests/test_publish_postgres_concurrency.py
 # exit 0
@@ -30,10 +30,10 @@ git diff --check
 # exit 0
 ```
 
-The offline fixture generates SQL through the unedited Alembic CLI from the local migration revision, migrates a fresh disposable database through 0049, and executes the entire generated script. It verifies claims and triggers as well as failure rollback to 0049 with no claims table for ambiguous history and malformed variant evidence.
+The offline fixture uses the unedited Alembic CLI output from this migration source. It migrates a fresh disposable database through 0049 and executes the complete generated upgrade SQL. Invalid and overflow counts fail within the transaction with `ambiguous legacy offer mapping; task=variant-check`; rollback preserves 0049 and removes the newly created claims table.
 
-## Lock behavior and remaining risk
+## Lock boundary and risk
 
-The existing `ACCESS EXCLUSIVE` lock remains in place through the migration transaction. The concurrency suite verifies blocked writers resume after commit and are captured by the owner-claim trigger. This makes correctness at the handoff boundary verified. Total blocking duration under production-sized reservation and task history has not been measured, so operational duration remains data-volume dependent. No advisory lock was added.
+The migration retains the existing `ACCESS EXCLUSIVE` lock until transaction completion. Concurrency tests verify writers wait during the migration and resume after commit with claims captured by the owner-claim trigger. The handoff boundary is covered. Production-scale duration has not been measured and remains dependent on row counts and backfill work, so long-running migrations can hold writes blocked. No advisory lock was added.
 
-Warnings were the existing AnyIO/Pytest and FastAPI lifespan deprecations.
+Warnings were existing AnyIO/Pytest and FastAPI lifespan deprecations.
