@@ -224,6 +224,33 @@ def test_parse_paired_rich_blocks_requires_exact_delivered_coverage_and_groundin
             [{"image_id": "p2", "reason": "ok"}])
 
 
+def test_numeric_rich_claim_requires_its_supporting_fact_id():
+    delivered = [{"image_id": "p1", "index": 1, "originalUrl": "https://ir.ozone.ru/s3/1.jpg"}]
+    basis = {"title": "Комплект размером 47x33 см", "description": "Удобный домашний товар"}
+    block = {
+        "image_id": "p1",
+        "title": "Размер 47x33 см",
+        "text": "Практичный товар для ежедневного использования дома.",
+        "fact_ids": ["title"],
+    }
+
+    parsed = parse_paired_rich_blocks([block], delivered, basis)
+    assert parsed["blocks"][0]["fact_ids"] == ["title"]
+
+    with pytest.raises(ValueError, match="无依据数字"):
+        parse_paired_rich_blocks([{**block, "fact_ids": ["description"]}], delivered, basis)
+
+
+def test_rich_prompt_requires_numeric_claims_to_match_cited_fact_ids():
+    system_prompt, _ = ai_service.prompts(
+        "product_optimization",
+        '{"outputs":{"rich_blocks":{"format":"text_only"}}}',
+    )
+
+    assert "每个标题/正文中的数字都必须出现在该块 fact_ids 所引用资料中" in system_prompt
+    assert "若无对应资料则删除数字或省略该说法" in system_prompt
+
+
 def test_parse_text_blocks_rejects_image_bound_output():
     basis = {"title": "Товар"}
     good = parse_text_rich_blocks([{"title": "Обзор", "text": "Удобный товар для ежедневного использования."}], basis)
