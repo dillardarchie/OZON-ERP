@@ -1,50 +1,39 @@
-# Item 198 migration 0050 verification
+﻿# Item 198 migration 0050 follow-up verification
 
-On 2026-12-31 the full suite ran at HEAD `06ffa26fd13f69c119cba8771b74f8dde6dbc1f0` on `dillardarchie/item198-offline-sql-fix`. The following commit records evidence only. Run `git log -1 --format=%H -- docs/evidence/item198-0050-verification.md` to identify that commit.
+The follow-up was based on `837929531e0c31dd71867290432d94a573962c12`. The implementation and tests are committed at the source HEAD recorded in the evidence commit's parent. Verification ran from the isolated worktree `dillardarchie/item198-offline-sql-fix` with the local `.venv/with_pg198.py` wrapper, which starts a disposable PostgreSQL 18.6 cluster. No production database or running service was used.
 
-## Candidate reproduction
+## Changes verified
 
-On disposable PostgreSQL 18.6, the 0049 schema from `0d1e6db1d965b8807f54e2a909f76686542c4d4a` returned `json` for both `listing_snapshot->'variants'` and `progress #> '{diagnostics,summary,offerIds}'`. PostgreSQL resolved `jsonb_typeof(jsonb)` only. The generated candidate script failed with `42883 function jsonb_typeof(json) does not exist`.
+- Variant arrays retain raw cardinality and fail closed for missing, empty, duplicate, invalid, or inconsistent elements. Online parsing now also rejects conflicting `offerId`/`skuCode` values and a populated `singleOfferId` alongside variants, matching the offline SQL.
+- Snapshot evidence takes precedence as a complete source. Progress is used only when the snapshot is SQL `NULL` or JSON `null`. Tests cover progress-only evidence, JSON-null fallback, snapshot precedence, and incomplete snapshot rejection despite valid progress.
+- Generic offline ambiguity errors include the task row identifier and no payload values. Tests check the exact diagnostic and verify sensitive fixture strings do not appear.
+- Existing reservation owners are seeded. Sibling claims, owner insert/update trigger behavior, ambiguous rollback, and downgrade data-loss refusal remain covered.
 
-The script also targeted `alembic_version`. After fixing the types alone, replay on the online 0049 schema failed at that final UPDATE. A diagnostic replay correcting the types and version target returned only `[('X', 'sibling')]` for a reservation owned by `missing`. The candidate excluded the owner from the sibling query and omitted the separate owner seed.
+## Commands and results
 
-## Verified behavior
-
-Both new tests create a fresh database, run the real migration chain through 0049 and execute the entire unedited CLI output with `search_path` set to `geekozon`. They require a disposable test role with CREATEDB. The fixture runs these commands from `backend` using the wrapper's Python interpreter and a dedicated database URL.
-
-```powershell
-python -m alembic -c alembic.ini upgrade 0049_offer_reservations
-python -m alembic -c alembic.ini upgrade 0049_offer_reservations:0050_offer_reservation_claims --sql
-```
-
-- Explicit JSONB casts allow validation and sibling backfill to run. Alembic advances `geekozon.alembic_version_geekozon` to 0050.
-- The shared seed preserves both reservation owners, including a deleted task. Snapshot and progress evidence add only the matching sibling for X and Y respectively. A failed, never-submitted task adds zero claims. The trigger records both a later insert and an owner update.
-- A summary with one offer and `erpSkuCount` of two aborts the transaction. Rollback leaves the original reservation and version 0049 intact and removes the claims table. Resolve incomplete history before retrying.
-- The online tests exercise writer blocking under `ACCESS EXCLUSIVE`, claims after commit and downgrade refusal with additional owners. The candidate's 0050 uses a table lock and has no explicit advisory-lock call. A long backfill can block reservation access until commit.
-
-## PowerShell commands from the worktree root
-
-The ignored local wrapper creates a temporary loopback PostgreSQL 18.6 cluster, verifies its data directory, sets both database URLs to `item198_test` and stops and removes the cluster after each invocation. The local reproduction helper uses the candidate Alembic files under `.venv/baseline`. The first two pytest runs preceded extraction of the shared seed helper. The offline rerun and full suite covered the final implementation. All commands below exited 0.
+From the worktree root in PowerShell, all commands exited 0. The isolated wrapper used the test dependencies and disposable PostgreSQL 18.6.
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path '.venv/test-deps').Path
-python .venv/with_pg198.py .venv/repro198.py
-# Expected 42883 caught, seed absent, diagnostic claims [('X', 'sibling')]
+python .venv/with_pg198.py -m pytest backend/tests/test_publish_postgres_concurrency.py -k offline_upgrade -q --tb=short -x
+# 3 passed, 9 deselected, 1 warning in 8.76s
 
-python .venv/with_pg198.py -m pytest backend/tests/test_publish_postgres_concurrency.py -q
-# 11 passed, 1 warning in 14.03s
-
-python .venv/with_pg198.py -m pytest backend/tests/test_offer_ownership.py backend/tests/test_listing_snapshot.py backend/tests/test_publish_postgres_concurrency.py -q
-# 65 passed, 23 warnings in 62.36s
-
-python .venv/with_pg198.py -m pytest backend/tests/test_publish_postgres_concurrency.py -k offline_upgrade -q
-# 2 passed, 9 deselected, 1 warning in 6.31s
+python .venv/with_pg198.py -m pytest backend/tests/test_publish_postgres_concurrency.py backend/tests/test_offer_ownership.py backend/tests/test_listing_snapshot.py -q
+# 66 passed, 23 warnings in 105.28s
 
 python .venv/with_pg198.py -m pytest backend/tests -q
-# 1338 passed, 23 warnings in 476.17s
+# 1339 passed, 23 warnings in 459.95s
 
-python -m compileall -q backend/alembic/env.py backend/alembic/versions/0050_offer_reservation_claims.py backend/tests/test_publish_postgres_concurrency.py
-git diff --check 0d1e6db1d965b8807f54e2a909f76686542c4d4a HEAD
+python -m compileall -q backend/alembic/versions/0050_offer_reservation_claims.py backend/tests/test_publish_postgres_concurrency.py
+# exit 0
+git diff --check
+# exit 0
 ```
 
-Warnings concerned AnyIO/Pytest and FastAPI lifespan deprecations.
+The offline fixture generates SQL through the unedited Alembic CLI from the local migration revision, migrates a fresh disposable database through 0049, and executes the entire generated script. It verifies claims and triggers as well as failure rollback to 0049 with no claims table for ambiguous history and malformed variant evidence.
+
+## Lock behavior and remaining risk
+
+The existing `ACCESS EXCLUSIVE` lock remains in place through the migration transaction. The concurrency suite verifies blocked writers resume after commit and are captured by the owner-claim trigger. This makes correctness at the handoff boundary verified. Total blocking duration under production-sized reservation and task history has not been measured, so operational duration remains data-volume dependent. No advisory lock was added.
+
+Warnings were the existing AnyIO/Pytest and FastAPI lifespan deprecations.
