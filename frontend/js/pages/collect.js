@@ -3074,12 +3074,12 @@ function generateSkuTable() {
     { name: '货源价格', batch: true, field: 'source-price', unit: '¥' },
     { name: '售价', batch: true, field: 'price', unit: currencySymbol },
     { name: '划线价', batch: true, field: 'old-price', unit: currencySymbol },
+    { name: '最低价', batch: true, field: 'min-price', unit: currencySymbol },
     { name: '库存', batch: true, field: 'stock', unit: '' },
     { name: '包裹重量', batch: true, field: 'weight', unit: 'g' },
     { name: '包裹尺寸', batch: true, field: 'dims', unit: 'cm' },
     { name: '货号 / Offer ID', batch: false, auto: true },
     { name: '条形码', batch: false },
-    { name: '最低价', batch: true, field: 'min-price', unit: currencySymbol },
     { name: '操作', batch: false },
   ];
 
@@ -3200,6 +3200,9 @@ function generateSkuTable() {
               </div>
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
+              <input type="number" class="form-input" data-sku-min-price="${i}" value="${escapeAttr(String(minPrice))}" placeholder="可选" style="width:80px;padding:4px 8px;font-size:12px;">
+            </td>
+            <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <input type="number" class="form-input" data-sku-stock="${i}" value="${skuStock}" placeholder="0" style="width:70px;padding:4px 8px;font-size:12px;">
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
@@ -3223,9 +3226,6 @@ function generateSkuTable() {
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <input type="text" class="form-input" data-sku-barcode="${i}" value="${escapeAttr(String(barcode))}" placeholder="条形码" style="width:120px;padding:4px 8px;font-size:12px;">
-            </td>
-            <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
-              <input type="number" class="form-input" data-sku-min-price="${i}" value="${escapeAttr(String(minPrice))}" placeholder="可选" style="width:80px;padding:4px 8px;font-size:12px;">
             </td>
             <td class="sku-table__sticky-col sku-table__sticky-right" style="position:sticky;right:0;padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;background:#fff;">
               <div style="display:flex;gap:4px;align-items:center;">
@@ -7489,11 +7489,11 @@ if (!document.getElementById('rich-hover-toolbar-style')) {
     .rich-segmented button { min-height:26px; padding:3px 10px; border:0; background:transparent; }
     .rich-segmented button.is-active { background:var(--bg-primary,#fff); color:var(--text-primary,#17202a); box-shadow:0 1px 2px rgba(15,23,42,.12); }
     .rich-meta { display:flex; align-items:center; gap:14px; min-height:34px; padding:7px 12px; border-bottom:1px solid var(--border-color,#e5e9ef); font-size:11px; color:var(--text-tertiary,#778493); }
-    .rich-inline-preview { width:100%; min-height:300px; max-height:580px; overflow:auto; background:#fff; padding:18px; }
-    .rich-inline-preview img { display:block; max-width:100%; object-fit:cover; }
-    .rich-preview-empty, .rich-preview-error { min-height:260px; display:flex; flex-direction:column; gap:12px; align-items:center; justify-content:center; color:#8491a0; font-size:13px; text-align:center; }
-    .rich-preview-empty button { min-height:32px; padding:6px 12px; border:1px solid #2563eb; border-radius:4px; background:#fff; color:#2563eb; cursor:pointer; }
-    .rich-preview-error { color:#c2410c; }
+    .rich-inline-preview { width:100%; min-height:42px; padding:8px 12px; background:#fff; }
+    .rich-preview-summary { display:inline-flex; align-items:center; gap:8px; min-height:28px; padding:4px 10px; border:1px solid #dbe3ec; border-radius:5px; background:#f8fafc; color:#475569; font-size:12px; cursor:pointer; }
+    .rich-preview-summary:hover { border-color:#94a3b8; background:#f1f5f9; }
+    .rich-preview-summary.is-empty { cursor:default; }
+    .rich-preview-error { padding:8px 0; color:#c2410c; font-size:12px; }
     .rc-widget { width:100%; margin:0 0 20px; }
     .rc-text-block { padding:16px 20px; }
     .rc-title { margin:0 0 8px; font-size:22px; line-height:1.3; font-weight:700; color:#001a34; }
@@ -7525,7 +7525,7 @@ if (!document.getElementById('rich-hover-toolbar-style')) {
       .rich-toolbar { align-items:stretch; }
       .rich-toolbar-group { width:100%; justify-content:space-between; overflow-x:auto; }
       .rich-segmented { flex:0 0 auto; }
-      .rich-inline-preview { min-height:240px; padding:12px; }
+      .rich-inline-preview { min-height:42px; padding:8px 10px; }
       .rc-chess-row, .rc-chess-row.reverse { flex-direction:column; align-items:stretch; }
       .rc-tiles.cols-3, .rc-tiles.cols-4 { grid-template-columns:repeat(2,minmax(0,1fr)); }
     }
@@ -7709,6 +7709,14 @@ function _renderRichContentHtml(obj) {
   return content.map(_renderRichWidgetHtml).join('');
 }
 
+function _countRichContentImages(obj) {
+  const content = obj && Array.isArray(obj.content) ? obj.content : [];
+  return content.reduce((count, widget) => {
+    if (widget?.widgetName !== 'raShowcase' || !Array.isArray(widget.blocks)) return count;
+    return count + widget.blocks.filter(block => block?.img?.src || block?.img?.srcMobile).length;
+  }, 0);
+}
+
 function renderRichInlinePreview() {
   const ta = document.querySelector('#richContentAttr textarea.attr-field');
   const preview = document.getElementById('richInlinePreview');
@@ -7717,7 +7725,7 @@ function renderRichInlinePreview() {
   const status = document.getElementById('richPreviewStatus');
   const meta = document.getElementById('richContentMeta');
   if (!raw) {
-    preview.innerHTML = '<div class="rich-preview-empty"><span>暂无富内容</span><button type="button" onclick="openRichEditorModal()">创建富内容</button></div>';
+    preview.innerHTML = '<span class="rich-preview-summary is-empty">暂无副内容</span>';
     if (status) { status.textContent = '空内容'; status.className = 'rich-status'; }
     if (meta) meta.innerHTML = '<span>0 个组件</span><span>0 张图片</span><span>版本 -</span>';
     return;
@@ -7725,13 +7733,12 @@ function renderRichInlinePreview() {
   try {
     const obj = JSON.parse(raw);
     if (!obj || !Array.isArray(obj.content)) throw new Error('缺少 content 数组');
-    const html = _renderRichContentHtml(obj);
-    preview.innerHTML = html || '<div class="rich-preview-empty">暂无可预览内容</div>';
-    const imageCount = preview.querySelectorAll('img').length;
+    const imageCount = _countRichContentImages(obj);
+    preview.innerHTML = '<button type="button" class="rich-preview-summary" onclick="previewRichJson(this)">已有副内容 · ' + obj.content.length + ' 个组件 · ' + imageCount + ' 张图片 · 点击预览</button>';
     if (status) { status.textContent = '有效'; status.className = 'rich-status is-valid'; }
     if (meta) meta.innerHTML = '<span>' + obj.content.length + ' 个组件</span><span>' + imageCount + ' 张图片</span><span>版本 ' + _escapeHtml(obj.version || '-') + '</span>';
   } catch (e) {
-    preview.innerHTML = '<div class="rich-preview-error">JSON 格式错误：' + _escapeHtml(e.message) + '</div>';
+    preview.innerHTML = '<span class="rich-preview-error">JSON 格式错误：' + _escapeHtml(e.message) + '</span>';
     if (status) { status.textContent = '格式错误'; status.className = 'rich-status is-error'; }
     if (meta) meta.innerHTML = '<span>无法读取内容统计</span>';
   }
@@ -7885,7 +7892,9 @@ function _openRichPreviewModal(obj) {
   // 关闭事件
   const close = box.querySelector('.preview-close');
   close.addEventListener('click', () => host.remove());
-  host.addEventListener('click', (e) => { if (e.target === host) host.remove(); });
+  host.addEventListener('click', (e) => {
+    if (e.composedPath()[0] === host) host.remove();
+  });
   document.addEventListener('keydown', function esc(e) {
     if (e.key === 'Escape' && document.getElementById('richPreviewHost')) {
       host.remove();

@@ -143,6 +143,7 @@ def prompts(content_type, text, platform='ozon', language='ru'):
             "不要使用 source=inference。若只给出包装尺寸/约数/分歧数值/缺失单位，请返回 no_evidence。"
             "如果 outputs.rich_blocks 启用：输出 rich_blocks 时按 attached_images 中实际送达的每一张图（image_id）写俄语短标题和 1–2 句自然正文，"
             "严格返回 {\"rich_blocks\":[{\"image_id\":\"p1\",\"role\":\"overview|detail|usage|package\",\"fact_ids\":[\"给定事实键\"],\"title\":\"俄语短标题\",\"text\":\"1-2句俄语正文\"}],\"omitted\":[{\"image_id\":\"pN\",\"reason\":\"为何不用\"}]}（同时启用其他项时把这些键放在同一顶层 JSON 中）。"
+            "每个标题/正文中的数字都必须出现在该块 fact_ids 所引用资料中；先列出支持这些数字的事实键，若无对应资料则删除数字或省略该说法。不要仅因数字出现在未引用的其他资料中就使用。"
             "每个 attached image_id 必须恰好出现在 rich_blocks 或 omitted 中一次；只能引用给定的 image_id 与 fact_ids；"
             "标题不超过 60 字符，正文 20–240 字符；先说明用途，再解释图上可见的细节、适配或清单；颜色以当前变体为准；"
             "型号、材质、尺寸、数量、认证和性能必须有对应事实支持；区分包装与商品；无依据的数字、外链、HTML、价格、促销、绝对化承诺、重复句一律禁止；"

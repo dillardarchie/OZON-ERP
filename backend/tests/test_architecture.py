@@ -140,6 +140,7 @@ def test_capabilities_endpoint_contract():
     assert len(template_preview) == 1
     assert template_preview[0]["path"] == "/api/templates/listing/sku/preview"
     assert template_preview[0]["path"] in app_routes
+    assert "post" in app.openapi()["paths"][template_preview[0]["path"]]
     assert "/api/v1/capabilities" in app_routes
 
 

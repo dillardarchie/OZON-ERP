@@ -209,4 +209,17 @@ describe('legacy collect.js 编辑器售价默认值（列表=编辑=发布一�
     expect(saved.map(row => row.minPrice)).toEqual([12.5, 8.25])
     expect(saved[0]).toMatchObject({ skuCode: 'OZ1001', offerId: 'OZ1001', sku: 'external', sourceSku: 'original' })
   })
+
+  it('places minimum price immediately after strike-through price and keeps each row value', () => {
+    renderForProduct({
+      ...REPORTED_PRODUCT,
+      skus: [{ combo: {}, price: 20, oldPrice: 30, minPrice: 12.5 }],
+    })
+
+    const oldPrice = document.querySelector('#skuTableWrap input[data-sku-old-price="0"]')!
+    const minPrice = document.querySelector('#skuTableWrap input[data-sku-min-price="0"]')!
+    expect(oldPrice.closest('td')?.nextElementSibling?.querySelector('input')).toBe(minPrice)
+    expect(inputValue('#skuTableWrap input[data-sku-min-price="0"]')).toBe('12.5')
+    expect(legacy.collectSkuTableData()[0].minPrice).toBe(12.5)
+  })
 })
