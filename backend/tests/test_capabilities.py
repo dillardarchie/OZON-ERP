@@ -287,7 +287,13 @@ def test_pricing_capability_probe_reflects_database_outage(monkeypatch):
 
 def test_payload_preflight_probe_reflects_empty_category_library(monkeypatch):
     """类目库为空时预检必须标 degraded 并说明会跳过校验。"""
+    from contextlib import nullcontext
+
+    from erp.core import database as core_database
     from erp.modules.category import service as category_service
+
+    monkeypatch.setattr(core_database, "ping", lambda: True)
+    monkeypatch.setattr(core_database, "session_scope", lambda: nullcontext(object()))
 
     monkeypatch.setattr(category_service, "category_count", lambda session: 0)
     health = get_capability("ozon_payload_preflight").probe()
@@ -296,8 +302,13 @@ def test_payload_preflight_probe_reflects_empty_category_library(monkeypatch):
 
 
 def test_payload_preflight_probe_ready_when_categories_exist(monkeypatch):
+    from contextlib import nullcontext
+
+    from erp.core import database as core_database
     from erp.modules.category import service as category_service
 
+    monkeypatch.setattr(core_database, "ping", lambda: True)
+    monkeypatch.setattr(core_database, "session_scope", lambda: nullcontext(object()))
     monkeypatch.setattr(category_service, "category_count", lambda session: 1234)
     health = get_capability("ozon_payload_preflight").probe()
     assert health.state == "ready"
