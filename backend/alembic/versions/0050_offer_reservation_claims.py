@@ -66,21 +66,21 @@ def _backfill_sql():
                    COALESCE(variant.value->>'offerId', variant.value->>'skuCode') AS offer_id
             FROM publish_tasks AS task
             CROSS JOIN LATERAL jsonb_array_elements(
-                CASE WHEN jsonb_typeof(task.listing_snapshot->'variants') = 'array'
-                     THEN task.listing_snapshot->'variants' ELSE '[]'::jsonb END
+                CASE WHEN jsonb_typeof(task.listing_snapshot::jsonb->'variants') = 'array'
+                     THEN task.listing_snapshot::jsonb->'variants' ELSE '[]'::jsonb END
             ) AS variant(value)
             WHERE jsonb_typeof(variant.value) = 'object'
               AND COALESCE(variant.value->>'offerId', variant.value->>'skuCode') IS NOT NULL
             UNION
-            SELECT task.id, task.store_id, task.product_id, task.listing_snapshot->>'singleOfferId'
+            SELECT task.id, task.store_id, task.product_id, task.listing_snapshot::jsonb->>'singleOfferId'
             FROM publish_tasks AS task
-            WHERE NULLIF(task.listing_snapshot->>'singleOfferId', '') IS NOT NULL
+            WHERE NULLIF(task.listing_snapshot::jsonb->>'singleOfferId', '') IS NOT NULL
             UNION
             SELECT task.id, task.store_id, task.product_id, offer.value #>> '{}'
             FROM publish_tasks AS task
             CROSS JOIN LATERAL jsonb_array_elements(
-                CASE WHEN jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') = 'array'
-                     THEN task.progress #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
+                CASE WHEN jsonb_typeof(task.progress::jsonb #> '{diagnostics,summary,offerIds}') = 'array'
+                     THEN task.progress::jsonb #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
             ) AS offer(value)
             WHERE jsonb_typeof(offer.value) = 'string'
         )
@@ -95,11 +95,18 @@ def _backfill_sql():
           ON offer.task_id = task.id AND offer.offer_id = reservation.offer_id
         WHERE task.id <> reservation.task_id
           AND NOT (task.status IN ('failed', 'skipped')
-                   AND COALESCE(task.progress->>'neverSubmitted', 'false') = 'true'
+                   AND COALESCE(task.progress::jsonb->>'neverSubmitted', 'false') = 'true'
                    AND COALESCE(task.ozon_task_id, '') = ''
                    AND COALESCE(jsonb_array_length(task.ozon_product_ids::jsonb), 0) = 0)
         ON CONFLICT (store_id, offer_id, task_id) DO NOTHING
     """
+
+
+def _owner_seed_sql():
+    return (
+        "INSERT INTO offer_reservation_claims (store_id, offer_id, task_id) "
+        "SELECT store_id, offer_id, task_id FROM offer_reservations"
+    )
 
 
 def _validate_legacy_mappings_sql():
@@ -113,33 +120,33 @@ def _validate_legacy_mappings_sql():
                  AND task.product_id = reservation.product_id
                  AND task.platform = 'ozon'
                 WHERE NOT (task.status IN ('failed', 'skipped')
-                           AND COALESCE(task.progress->>'neverSubmitted', 'false') = 'true'
+                           AND COALESCE(task.progress::jsonb->>'neverSubmitted', 'false') = 'true'
                            AND COALESCE(task.ozon_task_id, '') = ''
                            AND COALESCE(jsonb_array_length(task.ozon_product_ids::jsonb), 0) = 0)
                   AND (
-                    (jsonb_typeof(task.listing_snapshot->'variants') = 'array'
-                     AND COALESCE((task.listing_snapshot->>'erpSkuCount')::integer,
-                                  jsonb_array_length(task.listing_snapshot->'variants')) <>
+                    (jsonb_typeof(task.listing_snapshot::jsonb->'variants') = 'array'
+                     AND COALESCE((task.listing_snapshot::jsonb->>'erpSkuCount')::integer,
+                                  jsonb_array_length(task.listing_snapshot::jsonb->'variants')) <>
                          (SELECT count(DISTINCT COALESCE(v.value->>'offerId', v.value->>'skuCode'))
-                          FROM jsonb_array_elements(task.listing_snapshot->'variants') AS v(value)))
-                    OR (jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') IS DISTINCT FROM 'array'
-                        AND jsonb_typeof(task.listing_snapshot->'variants') IS DISTINCT FROM 'array'
-                        AND NULLIF(task.listing_snapshot->>'singleOfferId', '') IS NULL)
-                    OR (COALESCE((task.progress #>> '{diagnostics,summary,erpSkuCount}')::integer,
+                          FROM jsonb_array_elements(task.listing_snapshot::jsonb->'variants') AS v(value)))
+                    OR (jsonb_typeof(task.progress::jsonb #> '{diagnostics,summary,offerIds}') IS DISTINCT FROM 'array'
+                        AND jsonb_typeof(task.listing_snapshot::jsonb->'variants') IS DISTINCT FROM 'array'
+                        AND NULLIF(task.listing_snapshot::jsonb->>'singleOfferId', '') IS NULL)
+                    OR (COALESCE((task.progress::jsonb #>> '{diagnostics,summary,erpSkuCount}')::integer,
                                  (SELECT count(DISTINCT offer.value #>> '{}')
                                   FROM jsonb_array_elements(
-                                      CASE WHEN jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') = 'array'
-                                           THEN task.progress #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
+                                      CASE WHEN jsonb_typeof(task.progress::jsonb #> '{diagnostics,summary,offerIds}') = 'array'
+                                           THEN task.progress::jsonb #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
                                   ) AS offer(value))) <>
                         (SELECT count(DISTINCT offer.value #>> '{}')
                          FROM jsonb_array_elements(
-                             CASE WHEN jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') = 'array'
-                                  THEN task.progress #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
+                         CASE WHEN jsonb_typeof(task.progress::jsonb #> '{diagnostics,summary,offerIds}') = 'array'
+                              THEN task.progress::jsonb #> '{diagnostics,summary,offerIds}' ELSE '[]'::jsonb END
                          ) AS offer(value)))
-                    OR (jsonb_typeof(task.listing_snapshot->'variants') = 'array'
-                        AND jsonb_array_length(task.listing_snapshot->'variants') = 0
-                        AND NULLIF(task.listing_snapshot->>'singleOfferId', '') IS NULL
-                        AND jsonb_typeof(task.progress #> '{diagnostics,summary,offerIds}') IS DISTINCT FROM 'array')
+                    OR (jsonb_typeof(task.listing_snapshot::jsonb->'variants') = 'array'
+                        AND jsonb_array_length(task.listing_snapshot::jsonb->'variants') = 0
+                        AND NULLIF(task.listing_snapshot::jsonb->>'singleOfferId', '') IS NULL
+                        AND jsonb_typeof(task.progress::jsonb #> '{diagnostics,summary,offerIds}') IS DISTINCT FROM 'array')
                   )
             ) THEN
                 RAISE EXCEPTION 'ambiguous legacy offer mapping; resolve publish tasks before upgrading';
@@ -229,6 +236,7 @@ def upgrade():
             sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         )
         _lock_legacy_reservations(op.get_bind())
+        op.execute(_owner_seed_sql())
         op.execute(_validate_legacy_mappings_sql())
         op.execute(_backfill_sql())
         _create_owner_claim_trigger()
@@ -242,10 +250,7 @@ def upgrade():
         sa.Column("task_id", sa.String(32), primary_key=True),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
     )
-    op.execute(
-        "INSERT INTO offer_reservation_claims (store_id, offer_id, task_id) "
-        "SELECT store_id, offer_id, task_id FROM offer_reservations"
-    )
+    op.execute(_owner_seed_sql())
     if op.get_bind().dialect.name == "postgresql":
         _backfill_sibling_claims(op.get_bind())
         _create_owner_claim_trigger()
