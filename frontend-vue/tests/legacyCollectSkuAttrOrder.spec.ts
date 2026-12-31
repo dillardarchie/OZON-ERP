@@ -19,8 +19,8 @@ interface LegacyCollectApi {
 
 interface SkuAttr {
   name: string
-  attrId: number
-  attrCategory: 'sales' | 'info'
+  attrId?: number | string
+  attrCategory?: 'sales' | 'info'
   skuType: string
   values: string[]
   valueIds?: unknown[]
@@ -115,9 +115,11 @@ function baseProduct(overrides: Record<string, unknown> = {}) {
 
 function renderForProduct(product: Record<string, unknown>, skuAttrs: SkuAttr[]) {
   document.body.innerHTML = `
-    <input id="editTitle" value="${String(product.title || '')}" />
+    <input id="editTitle" />
     <div id="skuTableWrap"></div>
   `
+  const titleInput = document.getElementById('editTitle') as HTMLInputElement
+  titleInput.value = String(product.title || '')
   ;(window as any)._editingProduct = product
   ;(window as any)._skuAttrs = JSON.parse(JSON.stringify(skuAttrs))
   ;(window as any)._skuImages = {}
@@ -219,5 +221,129 @@ describe('legacy collect.js SKU 属性按稳定身份映射', () => {
       { 商品颜色: '红色', 尺码: 'M', 长度: '10' },
       { 商品颜色: '红色', 尺码: 'L', 长度: '20' },
     ])
+  })
+
+  it('销售值/info 值含引号、&、< 与注入标记时原样往返且不可伪造身份', () => {
+    const maliciousColor = '红色" data-sku-attr-id="999999" data-sku-attr-name="伪造" data-original="<x>&y'
+    const maliciousSize = 'M&<" data-sku-attr-id="888888'
+    const maliciousInfo = '长"度&<x> data-sku-info-attr="777777"'
+    const product = baseProduct({
+      title: '标题" data-sku-attr-id="555555',
+      skus: [
+        {
+          title: '测试商品',
+          combo: {
+            商品颜色: maliciousColor,
+            尺码: maliciousSize,
+            备注: maliciousInfo,
+          },
+          sourcePrice: 10,
+          price: 20,
+          oldPrice: 30,
+          minPrice: 12.5,
+        },
+      ],
+    })
+    const infoAttr = { ...INFO_LENGTH_ATTR, name: '备注', ozonType: 'String', skuType: 'info' }
+    renderForProduct(product, [infoAttr, COLOR_ATTR, SIZE_ATTR])
+
+    const cells = Array.from(document.querySelectorAll<HTMLTableCellElement>('#skuTableWrap td[data-original]'))
+    expect(cells).toHaveLength(2)
+    const colorCell = document.querySelector<HTMLTableCellElement>('#skuTableWrap td[data-sku-attr-id="10096"]')
+    const sizeCell = document.querySelector<HTMLTableCellElement>('#skuTableWrap td[data-sku-attr-id="14197"]')
+    expect(colorCell).not.toBeNull()
+    expect(sizeCell).not.toBeNull()
+    expect(colorCell!.getAttribute('data-original')).toBe(maliciousColor)
+    expect(colorCell!.textContent).toBe(maliciousColor)
+    expect(colorCell!.getAttribute('data-sku-attr-name')).toBe('商品颜色')
+    expect(sizeCell!.getAttribute('data-original')).toBe(maliciousSize)
+    expect(sizeCell!.textContent).toBe(maliciousSize)
+    // 注入 marker 不能生成伪造单元格或伪造身份
+    expect(document.querySelector('#skuTableWrap td[data-sku-attr-id="999999"]')).toBeNull()
+    expect(document.querySelector('#skuTableWrap td[data-sku-attr-id="888888"]')).toBeNull()
+    expect(document.querySelector('#skuTableWrap td[data-sku-attr-name="伪造"]')).toBeNull()
+    expect(document.querySelectorAll('#skuTableWrap td[data-sku-attr-id]')).toHaveLength(2)
+
+    const infoInput = document.querySelector<HTMLInputElement>('#skuTableWrap input[data-sku-info-attr="9050"]')
+    expect(infoInput).not.toBeNull()
+    expect(infoInput!.value).toBe(maliciousInfo)
+    expect(infoInput!.getAttribute('data-sku-info-name')).toBe('备注')
+    expect(document.querySelector('#skuTableWrap input[data-sku-info-attr="777777"]')).toBeNull()
+    expect(document.querySelectorAll('#skuTableWrap input.sku-info-input')).toHaveLength(1)
+
+    const titleInput = document.querySelector<HTMLInputElement>('#skuTableWrap input.sku-title-input')
+    expect(titleInput!.value).toBe('标题" data-sku-attr-id="555555')
+    expect(document.querySelectorAll('#skuTableWrap td[data-sku-attr-id="555555"]')).toHaveLength(0)
+
+    expect(legacy.collectSkuTableData()[0].combo).toEqual({
+      商品颜色: maliciousColor,
+      尺码: maliciousSize,
+      备注: maliciousInfo,
+    })
+
+    legacy.collectEditFormToProduct(product, { skipValidation: true })
+    const savedSkus = product.skus as SkuRow[]
+    expect(savedSkus).toHaveLength(1)
+    expect(savedSkus[0].combo).toEqual({
+      商品颜色: maliciousColor,
+      尺码: maliciousSize,
+      备注: maliciousInfo,
+    })
+    expect(savedSkus[0].minPrice).toBe(12.5)
+  })
+
+  it('无 attrId 的销售/信息属性按源数组索引身份映射，属性名含注入标记也不可伪造身份', () => {
+    const evilName = '颜色" data-sku-attr-id="666666" data-sku-attr-name="伪造'
+    const salesColor: SkuAttr = {
+      name: evilName,
+      attrCategory: 'sales',
+      skuType: 'select',
+      values: ['红&"<'],
+    }
+    const salesSize: SkuAttr = {
+      name: '尺码',
+      attrCategory: 'sales',
+      skuType: 'select',
+      values: ['M'],
+    }
+    const infoLength: SkuAttr = {
+      name: '长度',
+      attrCategory: 'info',
+      skuType: 'info',
+      values: [],
+      ozonType: 'String',
+    }
+    renderForProduct(baseProduct(), [infoLength, salesColor, salesSize])
+    setInfoInputs(['7'])
+
+    expect(document.querySelectorAll('#skuTableWrap td[data-sku-attr-id]')).toHaveLength(0)
+    const colorCell = document.querySelector<HTMLTableCellElement>('#skuTableWrap td[data-sku-attr-index="1"]')
+    const sizeCell = document.querySelector<HTMLTableCellElement>('#skuTableWrap td[data-sku-attr-index="2"]')
+    expect(colorCell!.getAttribute('data-sku-attr-name')).toBe(evilName)
+    expect(colorCell!.getAttribute('data-original')).toBe('红&"<')
+    expect(sizeCell!.getAttribute('data-original')).toBe('M')
+    expect(document.querySelector('#skuTableWrap td[data-sku-attr-id="666666"]')).toBeNull()
+    expect(document.querySelector('#skuTableWrap td[data-sku-attr-name="伪造"]')).toBeNull()
+    const infoInput = document.querySelector<HTMLInputElement>('#skuTableWrap input[data-sku-info-index="0"]')
+    expect(infoInput!.getAttribute('data-sku-info-name')).toBe('长度')
+
+    const rows = legacy.collectSkuTableData()
+    expect(rows).toHaveLength(1)
+    expect(rows[0].combo).toEqual({ [evilName]: '红&"<', 尺码: 'M', 长度: '7' })
+  })
+
+  it('重复同名无 attrId 属性存在歧义时 fail-closed 而非静默串列', () => {
+    const duplicateNoIdAttrs: SkuAttr[] = [
+      { name: '颜色', attrCategory: 'sales', skuType: 'select', values: ['红'] },
+      { name: '颜色', attrCategory: 'sales', skuType: 'select', values: ['蓝'] },
+    ]
+    renderForProduct(baseProduct(), duplicateNoIdAttrs)
+
+    // 两个无 attrId 列各自仍有唯一源索引身份
+    const cells = Array.from(document.querySelectorAll<HTMLTableCellElement>('#skuTableWrap td[data-sku-attr-index]'))
+    expect(cells.map(cell => cell.getAttribute('data-sku-attr-index'))).toEqual(['0', '1'])
+    expect(cells.every(cell => !cell.hasAttribute('data-sku-attr-id'))).toBe(true)
+
+    expect(() => legacy.collectSkuTableData()).toThrow(/SKU属性身份存在歧义/)
   })
 })

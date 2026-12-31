@@ -5,8 +5,13 @@
 
 /** HTML属性转义（用于 src="..." 等属性值） */
 function escapeAttr(str) {
-  if (!str) return '';
-  return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  if (str === undefined || str === null) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 /** HTML文本转义（用于标签内容） */
@@ -2863,7 +2868,7 @@ function generateSkuTable() {
   // - legacyAttrs（兼容旧数据，无 attrCategory 但有值）：按销售属性处理参与笛卡尔积
   // 笛卡尔积仅使用 salesAttrs + legacyAttrs；infoAttrs 作为表格输入列
   const allSkuAttrs = (Array.isArray(window._skuAttrs) ? window._skuAttrs : [])
-    .map(a => ({ ...a, values: (a.values || []).filter(v => v !== '') }));
+    .map((a, sourceIndex) => ({ ...a, __sourceIndex: sourceIndex, values: (a.values || []).filter(v => v !== '') }));
 
   const salesAttrs = allSkuAttrs.filter(a =>
     a.name && a.attrCategory === 'sales' && a.values.length > 0
@@ -3097,7 +3102,7 @@ function generateSkuTable() {
               cls = ' sku-table__sticky-right';
               stickyInline = 'position:sticky;right:0;';
             }
-            return `<th class="sku-table__sticky-col${cls}" style="${stickyInline}padding:8px 10px;text-align:left;border-bottom:1px solid var(--border-color);white-space:nowrap;font-weight:600;color:var(--text-secondary);background:#f8f9fb;">${h.name}${h.batch ? ` <a href="javascript:;" onclick="showBatchCard('${h.field}','${h.name}','${h.unit}')" style="font-size:11px;font-weight:400;color:var(--primary-color,#2563EB);margin-left:4px;">批量</a>` : ''}${h.auto ? ` <a href="javascript:;" onclick="autoGenerateSkuCodes()" style="font-size:11px;font-weight:400;color:var(--primary-color,#2563EB);margin-left:4px;">自动</a>` : ''}</th>`;
+            return `<th class="sku-table__sticky-col${cls}" style="${stickyInline}padding:8px 10px;text-align:left;border-bottom:1px solid var(--border-color);white-space:nowrap;font-weight:600;color:var(--text-secondary);background:#f8f9fb;">${escapeHtml(h.name)}${h.batch ? ` <a href="javascript:;" onclick="showBatchCard('${escapeAttr(h.field)}','${escapeAttr(h.name)}','${escapeAttr(h.unit)}')" style="font-size:11px;font-weight:400;color:var(--primary-color,#2563EB);margin-left:4px;">批量</a>` : ''}${h.auto ? ` <a href="javascript:;" onclick="autoGenerateSkuCodes()" style="font-size:11px;font-weight:400;color:var(--primary-color,#2563EB);margin-left:4px;">自动</a>` : ''}</th>`;
           }).join('')}
         </tr>
       </thead>
@@ -3159,23 +3164,28 @@ function generateSkuTable() {
               const isNumeric = ['Integer', 'Float', 'Decimal', 'Double'].includes(attr.ozonType);
               const inputType = isNumeric ? 'number' : 'text';
               const placeholder = attr.ozonType || '请输入';
+              const hasStableInfoAttrId = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '';
+              const infoAttrIdentity = hasStableInfoAttrId
+                ? `data-sku-info-attr="${escapeAttr(String(attr.attrId))}"`
+                : '';
               return `<td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
-                <input type="${inputType}" class="form-input sku-info-input" data-sku-info-row="${i}" data-sku-info-attr="${attr.attrId}" data-sku-info-name="${attr.name.replace(/"/g, '&quot;')}" value="${(savedInfoVal || '').toString().replace(/"/g, '&quot;')}" placeholder="${placeholder}" style="width:100px;padding:4px 8px;font-size:12px;">
+                <input type="${inputType}" class="form-input sku-info-input" data-sku-info-row="${i}" ${infoAttrIdentity} data-sku-info-index="${attr.__sourceIndex}" data-sku-info-name="${escapeAttr(attr.name)}" value="${escapeAttr(savedInfoVal)}" placeholder="${escapeAttr(placeholder)}" style="width:100px;padding:4px 8px;font-size:12px;">
               </td>`;
             }
             // 销售属性：显示单元格（来自combo，只读）
             const val = combo[attr.name] || '-';
             const displayVal = (attr.skuType === 'color') ? formatColorLabel(val) : val;
-            const attrIdentity = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== ''
+            const hasStableAttrId = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '';
+            const attrIdentity = hasStableAttrId
               ? `data-sku-attr-id="${escapeAttr(String(attr.attrId))}"`
-              : `data-sku-attr-name="${escapeAttr(attr.name)}"`;
-            return `<td data-original="${val}" ${attrIdentity} style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">${displayVal}</td>`;
+              : '';
+            return `<td data-original="${escapeAttr(val)}" ${attrIdentity} data-sku-attr-index="${attr.__sourceIndex}" data-sku-attr-name="${escapeAttr(attr.name)}" style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">${escapeHtml(displayVal)}</td>`;
           }).join('');
           return `
           <tr data-sku-index="${i}">
             <td class="sku-table__sticky-col sku-table__sticky-left" style="position:sticky;left:0;padding:6px 10px;border-bottom:1px solid var(--border-color);min-width:260px;background:#fff;">
               <div class="sku-title-input-wrap" data-sku-idx="${i}">
-                <input type="text" class="sku-title-input" data-sku-title="${i}" value="${(skuTitle || '').replace(/"/g, '&quot;')}" placeholder="输入SKU标题" maxlength="200">
+                <input type="text" class="sku-title-input" data-sku-title="${i}" value="${escapeAttr(skuTitle)}" placeholder="输入SKU标题" maxlength="200">
                 <div class="sku-title-input__actions">
                   <button type="button" class="sku-title-ai-btn" title="AI生成标题" onclick="event.stopPropagation();">AI</button>
                   <span class="sku-title-abc-hint">Abc</span>
@@ -3187,40 +3197,40 @@ function generateSkuTable() {
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <div style="display:flex;align-items:center;gap:2px;">
                 <span style="color:var(--text-tertiary);font-size:12px;">¥</span>
-                <input type="number" class="form-input" data-sku-source-price="${i}" value="${sourcePrice}" placeholder="0.00" style="width:80px;padding:4px 8px;font-size:12px;">
+                <input type="number" class="form-input" data-sku-source-price="${i}" value="${escapeAttr(sourcePrice)}" placeholder="0.00" style="width:80px;padding:4px 8px;font-size:12px;">
               </div>
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <div style="display:flex;align-items:center;gap:2px;">
                 <span style="color:var(--text-tertiary);font-size:12px;">${currencySymbol}</span>
-                <input type="number" class="form-input" data-sku-price="${i}" value="${skuPrice}" placeholder="0.00" style="width:80px;padding:4px 8px;font-size:12px;">
+                <input type="number" class="form-input" data-sku-price="${i}" value="${escapeAttr(skuPrice)}" placeholder="0.00" style="width:80px;padding:4px 8px;font-size:12px;">
               </div>
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <div style="display:flex;align-items:center;gap:2px;">
                 <span style="color:var(--text-tertiary);font-size:12px;">${currencySymbol}</span>
-                <input type="number" class="form-input" data-sku-old-price="${i}" value="${skuOldPrice}" placeholder="划线价" style="width:80px;padding:4px 8px;font-size:12px;">
+                <input type="number" class="form-input" data-sku-old-price="${i}" value="${escapeAttr(skuOldPrice)}" placeholder="划线价" style="width:80px;padding:4px 8px;font-size:12px;">
               </div>
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <input type="number" class="form-input" data-sku-min-price="${i}" value="${escapeAttr(String(minPrice))}" placeholder="可选" style="width:80px;padding:4px 8px;font-size:12px;">
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
-              <input type="number" class="form-input" data-sku-stock="${i}" value="${skuStock}" placeholder="0" style="width:70px;padding:4px 8px;font-size:12px;">
+              <input type="number" class="form-input" data-sku-stock="${i}" value="${escapeAttr(skuStock)}" placeholder="0" style="width:70px;padding:4px 8px;font-size:12px;">
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <div style="display:flex;align-items:center;gap:2px;">
-                <input type="number" class="form-input" data-sku-weight="${i}" value="${weight}" placeholder="0" style="width:70px;padding:4px 8px;font-size:12px;">
+                <input type="number" class="form-input" data-sku-weight="${i}" value="${escapeAttr(weight)}" placeholder="0" style="width:70px;padding:4px 8px;font-size:12px;">
                 <span style="color:var(--text-tertiary);font-size:11px;">g</span>
               </div>
             </td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
               <div style="display:flex;align-items:center;gap:2px;">
-                <input type="number" class="form-input" data-sku-length="${i}" value="${length}" placeholder="L" style="width:50px;padding:4px 6px;font-size:12px;">
+                <input type="number" class="form-input" data-sku-length="${i}" value="${escapeAttr(length)}" placeholder="L" style="width:50px;padding:4px 6px;font-size:12px;">
                 <span style="color:var(--text-tertiary);">×</span>
-                <input type="number" class="form-input" data-sku-width="${i}" value="${width}" placeholder="W" style="width:50px;padding:4px 6px;font-size:12px;">
+                <input type="number" class="form-input" data-sku-width="${i}" value="${escapeAttr(width)}" placeholder="W" style="width:50px;padding:4px 6px;font-size:12px;">
                 <span style="color:var(--text-tertiary);">×</span>
-                <input type="number" class="form-input" data-sku-height="${i}" value="${height}" placeholder="H" style="width:50px;padding:4px 6px;font-size:12px;">
+                <input type="number" class="form-input" data-sku-height="${i}" value="${escapeAttr(height)}" placeholder="H" style="width:50px;padding:4px 6px;font-size:12px;">
                 <span style="color:var(--text-tertiary);font-size:11px;">mm</span>
               </div>
             </td>
@@ -4021,7 +4031,7 @@ function addManualSkuRow() {
   // 动态生成SKU属性列（与 generateSkuTable 的 tableAttrs 逻辑一致）
   // 销售属性=显示单元格（手动添加时为空），SKU信息属性=输入框
   const allSkuAttrs = (Array.isArray(window._skuAttrs) ? window._skuAttrs : [])
-    .map(a => ({ ...a, values: ((Array.isArray(a?.values) ? a.values : [])).filter(v => v !== '') }))
+    .map((a, sourceIndex) => ({ ...a, __sourceIndex: sourceIndex, values: ((Array.isArray(a?.values) ? a.values : [])).filter(v => v !== '') }))
     .filter(a => a && a.name);
   const INFO_ATTR_SKIP_KEYWORDS_ROW = ['一个商品中的件数'];
   const salesAttrsForRow = allSkuAttrs.filter(a => a.attrCategory === 'sales' && a.values.length > 0);
@@ -4037,15 +4047,20 @@ function addManualSkuRow() {
       const isNumeric = ['Integer', 'Float', 'Decimal', 'Double'].includes(attr.ozonType);
       const inputType = isNumeric ? 'number' : 'text';
       const placeholder = attr.ozonType || '请输入';
+      const hasStableInfoAttrId = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '';
+      const infoAttrIdentity = hasStableInfoAttrId
+        ? `data-sku-info-attr="${escapeAttr(String(attr.attrId))}"`
+        : '';
       return `<td style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">
-        <input type="${inputType}" class="form-input sku-info-input" data-sku-info-row="${newIndex}" data-sku-info-attr="${attr.attrId}" data-sku-info-name="${attr.name.replace(/"/g, '&quot;')}" value="" placeholder="${placeholder}" style="width:100px;padding:4px 8px;font-size:12px;">
+        <input type="${inputType}" class="form-input sku-info-input" data-sku-info-row="${newIndex}" ${infoAttrIdentity} data-sku-info-index="${attr.__sourceIndex}" data-sku-info-name="${escapeAttr(attr.name)}" value="" placeholder="${escapeAttr(placeholder)}" style="width:100px;padding:4px 8px;font-size:12px;">
       </td>`;
     }
     // 销售属性：显示单元格（手动添加时为空值）
-    const attrIdentity = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== ''
+    const hasStableAttrId = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '';
+    const attrIdentity = hasStableAttrId
       ? `data-sku-attr-id="${escapeAttr(String(attr.attrId))}"`
-      : `data-sku-attr-name="${escapeAttr(attr.name)}"`;
-    return `<td data-original="-" ${attrIdentity} style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;color:var(--text-tertiary);">-</td>`;
+      : '';
+    return `<td data-original="-" ${attrIdentity} data-sku-attr-index="${attr.__sourceIndex}" data-sku-attr-name="${escapeAttr(attr.name)}" style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;color:var(--text-tertiary);">-</td>`;
   }).join('');
 
   const row = document.createElement('tr');
@@ -4053,7 +4068,7 @@ function addManualSkuRow() {
   row.innerHTML = `
     <td class="sku-table__sticky-col sku-table__sticky-left" style="position:sticky;left:0;padding:6px 10px;border-bottom:1px solid var(--border-color);min-width:260px;background:#fff;">
       <div class="sku-title-input-wrap" data-sku-idx="${newIndex}">
-        <input type="text" class="sku-title-input" data-sku-title="${newIndex}" value="${productTitle || ''}" placeholder="输入SKU标题" maxlength="200">
+        <input type="text" class="sku-title-input" data-sku-title="${newIndex}" value="${escapeAttr(productTitle)}" placeholder="输入SKU标题" maxlength="200">
         <div class="sku-title-input__actions">
           <button type="button" class="sku-title-ai-btn" title="AI生成标题" onclick="event.stopPropagation();">AI</button>
           <span class="sku-title-abc-hint">Abc</span>
@@ -5071,6 +5086,7 @@ function collectSkuTableData() {
   // - salesAttrs（销售属性，有值）+ legacyAttrs（兼容旧数据，有值）：显示单元格，从 data-original 读取
   // - infoAttrs（SKU信息属性，排除 件数/颜色名称）：输入框，从 input.value 读取
   const allSkuAttrs = (Array.isArray(window._skuAttrs) ? window._skuAttrs : [])
+    .map((a, sourceIndex) => (a && typeof a === 'object' ? { ...a, __sourceIndex: sourceIndex } : a))
     .filter(a => a && a.name);
   const INFO_ATTR_SKIP_KEYWORDS = ['一个商品中的件数'];
   const tableAttrs = allSkuAttrs.filter(a => {
@@ -5084,6 +5100,28 @@ function collectSkuTableData() {
     }
     return false;
   });
+
+  // 保存目标是按属性名写入 combo 的：重复属性名会互相覆盖，
+  // 重复稳定 attrId 会让多个属性命中同一列，均在保存前 fail-closed。
+  const duplicateNames = new Set();
+  const duplicateIds = new Set();
+  const seenNames = new Set();
+  const seenIds = new Set();
+  tableAttrs.forEach(attr => {
+    if (seenNames.has(attr.name)) duplicateNames.add(attr.name);
+    seenNames.add(attr.name);
+    if (attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '') {
+      const idKey = String(attr.attrId);
+      if (seenIds.has(idKey)) duplicateIds.add(idKey);
+      seenIds.add(idKey);
+    }
+  });
+  if (duplicateNames.size > 0 || duplicateIds.size > 0) {
+    const reasons = [];
+    if (duplicateNames.size > 0) reasons.push(`属性名重复: ${Array.from(duplicateNames).join(' / ')}`);
+    if (duplicateIds.size > 0) reasons.push(`属性ID重复: ${Array.from(duplicateIds).join(' / ')}`);
+    throw new Error(`SKU属性身份存在歧义，已拒绝保存（${reasons.join('；')}）`);
+  }
 
   // 颜色名称与商品颜色在合并卡片中共享值索引（values[vi] 一一对应）。
   // 颜色名称不在表格列中显示，但需要按 SKU 独立提交到 sources[].attributes。
@@ -5122,30 +5160,88 @@ function collectSkuTableData() {
     const getText = (attr) => row.querySelector(`input[data-sku-${attr}]`)?.value || '';
     // 动态收集SKU属性列文本（销售属性从单元格读取，SKU信息属性从输入框读取）
     const skuAttrValues = {};
+    const salesCells = Array.from(row.querySelectorAll('td[data-sku-attr-id], td[data-sku-attr-index], td[data-sku-attr-name]'));
+    const hasSalesIdentityMarkers = salesCells.length > 0;
+    const infoInputs = Array.from(row.querySelectorAll('input.sku-info-input'));
+    const hasInfoIdentityMarkers = infoInputs.length > 0;
     tableAttrs.forEach((attr, idx) => {
+      const hasStableAttrId = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '';
       if (attr.attrCategory === 'info') {
-        // SKU信息属性：从输入框读取（按 attrId 定位）
-        const input = row.querySelector(`input[data-sku-info-attr="${attr.attrId}"]`);
+        // SKU信息属性：按稳定 attrId 定位输入框；无 attrId 时用源数组索引 + 属性名校验
+        let input = null;
+        if (hasStableAttrId) {
+          const idMatches = infoInputs.filter(el => el.getAttribute('data-sku-info-attr') === String(attr.attrId));
+          if (idMatches.length > 1) {
+            throw new Error(`SKU信息属性身份重复，已拒绝保存：${attr.name}`);
+          }
+          if (idMatches.length === 1) {
+            const cellName = idMatches[0].getAttribute('data-sku-info-name');
+            if (cellName === null || cellName === attr.name) input = idMatches[0];
+          }
+        }
+        if (!input) {
+          const indexMatches = infoInputs.filter(el =>
+            el.getAttribute('data-sku-info-index') === String(attr.__sourceIndex) &&
+            el.getAttribute('data-sku-info-name') === attr.name
+          );
+          if (indexMatches.length > 1) {
+            throw new Error(`SKU信息属性身份重复，已拒绝保存：${attr.name}`);
+          }
+          input = indexMatches[0] || null;
+        }
+        if (!input && !hasStableAttrId && !hasInfoIdentityMarkers) {
+          // 兼容无身份标记的旧行结构
+          input = row.querySelector(`input[data-sku-info-attr="${attr.attrId}"]`);
+        } else if (!input && hasInfoIdentityMarkers) {
+          throw new Error(`SKU信息属性列与当前属性身份不匹配，已拒绝保存：${attr.name}`);
+        }
         skuAttrValues[attr.name] = input?.value || '';
       } else {
-        // 销售属性：按稳定属性身份（attrId，缺省用属性名）定位单元格，
+        // 销售属性：按稳定属性身份（attrId；无 attrId 时用源数组索引 + 属性名）定位单元格，
         // 不依赖 _skuAttrs 原序与表格 sales/info 列渲染顺序一致。
         let cell = null;
-        const hasStableAttrId = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '';
         if (hasStableAttrId) {
-          cell = Array.from(row.querySelectorAll('td[data-sku-attr-id]'))
-            .find(td => td.getAttribute('data-sku-attr-id') === String(attr.attrId)) || null;
+          const idMatches = salesCells.filter(td => td.getAttribute('data-sku-attr-id') === String(attr.attrId));
+          if (idMatches.length > 1) {
+            throw new Error(`SKU销售属性身份重复，已拒绝保存：${attr.name}`);
+          }
+          if (idMatches.length === 1) {
+            const cellName = idMatches[0].getAttribute('data-sku-attr-name');
+            if (cellName === null || cellName === attr.name) cell = idMatches[0];
+          }
         }
         if (!cell) {
-          cell = Array.from(row.querySelectorAll('td[data-sku-attr-name]'))
-            .find(td => td.getAttribute('data-sku-attr-name') === attr.name) || null;
+          const indexMatches = salesCells.filter(td =>
+            td.getAttribute('data-sku-attr-index') === String(attr.__sourceIndex) &&
+            td.getAttribute('data-sku-attr-name') === attr.name
+          );
+          if (indexMatches.length > 1) {
+            throw new Error(`SKU销售属性身份重复，已拒绝保存：${attr.name}`);
+          }
+          cell = indexMatches[0] || null;
         }
         if (!cell) {
+          // 兼容无索引标记但仅有唯一属性名的旧标记行
+          const nameMatches = salesCells.filter(td =>
+            !td.hasAttribute('data-sku-attr-id') &&
+            !td.hasAttribute('data-sku-attr-index') &&
+            td.getAttribute('data-sku-attr-name') === attr.name
+          );
+          if (nameMatches.length > 1) {
+            throw new Error(`SKU销售属性身份重复，已拒绝保存：${attr.name}`);
+          }
+          cell = nameMatches[0] || null;
+        }
+        if (!cell) {
+          if (hasSalesIdentityMarkers) {
+            throw new Error(`SKU销售属性列与当前属性身份不匹配，已拒绝保存：${attr.name}`);
+          }
           // 兼容无身份标记的旧行结构
           cell = row.cells[idx + 1] || null;
         }
         if (cell) {
-          skuAttrValues[attr.name] = cell.getAttribute('data-original') || cell.textContent?.trim() || '';
+          const rawVal = cell.getAttribute('data-original');
+          skuAttrValues[attr.name] = rawVal !== null ? rawVal : (cell.textContent?.trim() || '');
         }
       }
     });
