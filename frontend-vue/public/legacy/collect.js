@@ -3166,7 +3166,10 @@ function generateSkuTable() {
             // 销售属性：显示单元格（来自combo，只读）
             const val = combo[attr.name] || '-';
             const displayVal = (attr.skuType === 'color') ? formatColorLabel(val) : val;
-            return `<td data-original="${val}" style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">${displayVal}</td>`;
+            const attrIdentity = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== ''
+              ? `data-sku-attr-id="${escapeAttr(String(attr.attrId))}"`
+              : `data-sku-attr-name="${escapeAttr(attr.name)}"`;
+            return `<td data-original="${val}" ${attrIdentity} style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;">${displayVal}</td>`;
           }).join('');
           return `
           <tr data-sku-index="${i}">
@@ -4017,17 +4020,17 @@ function addManualSkuRow() {
 
   // 动态生成SKU属性列（与 generateSkuTable 的 tableAttrs 逻辑一致）
   // 销售属性=显示单元格（手动添加时为空），SKU信息属性=输入框
-  const allSkuAttrs = (Array.isArray(window._skuAttrs) ? window._skuAttrs : []).filter(a => a && a.name);
+  const allSkuAttrs = (Array.isArray(window._skuAttrs) ? window._skuAttrs : [])
+    .map(a => ({ ...a, values: ((Array.isArray(a?.values) ? a.values : [])).filter(v => v !== '') }))
+    .filter(a => a && a.name);
   const INFO_ATTR_SKIP_KEYWORDS_ROW = ['一个商品中的件数'];
-  const tableAttrsForRow = allSkuAttrs.filter(a => {
-    if (a.attrCategory === 'sales' || !a.attrCategory) {
-      return Array.isArray(a.values) && a.values.filter(v => v !== '').length > 0;
-    }
-    if (a.attrCategory === 'info') {
-      return !INFO_ATTR_SKIP_KEYWORDS_ROW.some(kw => a.name.toLowerCase().includes(kw.toLowerCase()));
-    }
-    return false;
-  });
+  const salesAttrsForRow = allSkuAttrs.filter(a => a.attrCategory === 'sales' && a.values.length > 0);
+  const legacyAttrsForRow = allSkuAttrs.filter(a => !a.attrCategory && a.values.length > 0);
+  const infoAttrsForRow = allSkuAttrs.filter(a =>
+    a.attrCategory === 'info' &&
+    !INFO_ATTR_SKIP_KEYWORDS_ROW.some(kw => a.name.toLowerCase().includes(kw.toLowerCase()))
+  );
+  const tableAttrsForRow = [...salesAttrsForRow, ...legacyAttrsForRow, ...infoAttrsForRow];
   const skuAttrCells = tableAttrsForRow.map(attr => {
     if (attr.attrCategory === 'info') {
       // SKU信息属性：输入框
@@ -4039,7 +4042,10 @@ function addManualSkuRow() {
       </td>`;
     }
     // 销售属性：显示单元格（手动添加时为空值）
-    return `<td data-original="-" style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;color:var(--text-tertiary);">-</td>`;
+    const attrIdentity = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== ''
+      ? `data-sku-attr-id="${escapeAttr(String(attr.attrId))}"`
+      : `data-sku-attr-name="${escapeAttr(attr.name)}"`;
+    return `<td data-original="-" ${attrIdentity} style="padding:6px 10px;border-bottom:1px solid var(--border-color);white-space:nowrap;color:var(--text-tertiary);">-</td>`;
   }).join('');
 
   const row = document.createElement('tr');
@@ -5122,9 +5128,22 @@ function collectSkuTableData() {
         const input = row.querySelector(`input[data-sku-info-attr="${attr.attrId}"]`);
         skuAttrValues[attr.name] = input?.value || '';
       } else {
-        // 销售属性：从单元格的 data-original 属性读取
-        const cellIdx = idx + 1; // SKU标题后的第 idx+1 个 td
-        const cell = row.cells[cellIdx];
+        // 销售属性：按稳定属性身份（attrId，缺省用属性名）定位单元格，
+        // 不依赖 _skuAttrs 原序与表格 sales/info 列渲染顺序一致。
+        let cell = null;
+        const hasStableAttrId = attr.attrId !== undefined && attr.attrId !== null && String(attr.attrId) !== '';
+        if (hasStableAttrId) {
+          cell = Array.from(row.querySelectorAll('td[data-sku-attr-id]'))
+            .find(td => td.getAttribute('data-sku-attr-id') === String(attr.attrId)) || null;
+        }
+        if (!cell) {
+          cell = Array.from(row.querySelectorAll('td[data-sku-attr-name]'))
+            .find(td => td.getAttribute('data-sku-attr-name') === attr.name) || null;
+        }
+        if (!cell) {
+          // 兼容无身份标记的旧行结构
+          cell = row.cells[idx + 1] || null;
+        }
         if (cell) {
           skuAttrValues[attr.name] = cell.getAttribute('data-original') || cell.textContent?.trim() || '';
         }
