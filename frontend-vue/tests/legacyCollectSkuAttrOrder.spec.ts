@@ -13,6 +13,7 @@ type SkuRow = {
 
 interface LegacyCollectApi {
   generateSkuTable: () => void
+  renderSkuImageTable: (combos: Array<Record<string, string>>) => void
   collectSkuTableData: () => SkuRow[]
   collectEditFormToProduct: (product: Record<string, unknown>, opts?: { skipValidation?: boolean }) => void
   saveProductData: (product: Record<string, unknown>) => Promise<boolean>
@@ -56,7 +57,7 @@ function loadLegacyCollect(): LegacyCollectApi {
     'console',
     'calcPriceFromSource',
     'Toast',
-    `${code}\n;return { generateSkuTable, collectSkuTableData, collectEditFormToProduct, saveProductData };`,
+    `${code}\n;return { generateSkuTable, renderSkuImageTable, collectSkuTableData, collectEditFormToProduct, saveProductData };`,
   )
   return factory(
     window,
@@ -156,6 +157,8 @@ function renderForProduct(product: Record<string, unknown>, skuAttrs: SkuAttr[])
   document.body.innerHTML = `
     <input id="editTitle" />
     <div id="skuTableWrap"></div>
+    <span id="skuImageCount"></span>
+    <table><tbody id="skuImageTableBody"></tbody></table>
   `
   const titleInput = document.getElementById('editTitle') as HTMLInputElement
   titleInput.value = String(product.title || '')
@@ -432,5 +435,143 @@ describe('legacy collect.js SKU 属性按稳定身份映射', () => {
       { name: '颜色', attrCategory: 'sales', skuType: 'select', values: ['蓝'] },
     ])
     expect(() => legacy.collectSkuTableData()).toThrow('SKU属性身份存在歧义，已拒绝保存')
+  })
+})
+
+function renderImageTableOnly() {
+  document.body.innerHTML = `
+    <span id="skuImageCount"></span>
+    <table><tbody id="skuImageTableBody"></tbody></table>
+  `
+  ;(window as any).__skuImageXss = undefined
+  ;(window as any)._skuImages = {}
+}
+
+describe('legacy collect.js SKU 图片表格动态文本转义', () => {
+  it('SKU combo 动态文本按 HTML text context 编码，不生成活动元素或属性', () => {
+    renderImageTableOnly()
+    const imgPayload = '<img src=x onerror="window.__skuImageXss=1">'
+    const attrPayload = '红色" data-x="1" onmouseover="window.__skuImageXss=2"><svg onload="window.__skuImageXss=3"></svg>'
+    const markupPayload = "M & <b>bold</b> 'quote'"
+
+    legacy.renderSkuImageTable([
+      { 商品颜色: imgPayload },
+      { 商品颜色: attrPayload },
+      { 商品颜色: markupPayload, 尺码: 'L' },
+    ])
+
+    const tbody = document.getElementById('skuImageTableBody')!
+    const labels = Array.from(tbody.querySelectorAll<HTMLElement>('.sku-image-label'))
+    expect(labels).toHaveLength(3)
+    expect(labels.map(label => label.textContent)).toEqual([
+      imgPayload,
+      attrPayload,
+      `${markupPayload} / L`,
+    ])
+    labels.forEach(label => expect(label.children).toHaveLength(0))
+    expect(tbody.querySelector('img')).toBeNull()
+    expect(tbody.querySelector('svg')).toBeNull()
+    expect(tbody.querySelector('b')).toBeNull()
+    expect(tbody.querySelector('[onerror], [onload], [onmouseover], [data-x]')).toBeNull()
+    expect((window as any).__skuImageXss).toBeUndefined()
+    expect(tbody.querySelectorAll('tr[data-sku-image-index]')).toHaveLength(3)
+    expect(
+      Array.from(tbody.querySelectorAll('.sku-image-count-small')).map(el => el.textContent),
+    ).toEqual(['0/30 张', '0/30 张', '0/30 张'])
+    expect(document.getElementById('skuImageCount')!.textContent).toBe('0')
+  })
+
+  it('销售属性值含注入标记时，经 generateSkuTable 渲染到图片表格仍仅显示为文本', () => {
+    renderImageTableOnly()
+    const payload = '<img src=x onerror="window.__skuImageXss=1">'
+    renderForProduct(baseProduct(), [
+      {
+        name: '商品颜色',
+        attrId: 10096,
+        attrCategory: 'sales',
+        skuType: 'color',
+        values: [payload, '红色'],
+        valueIds: [],
+        dictionaryId: 10096,
+      },
+    ])
+
+    const tbody = document.getElementById('skuImageTableBody')!
+    const labels = Array.from(tbody.querySelectorAll<HTMLElement>('.sku-image-label'))
+    expect(labels.map(label => label.textContent)).toEqual([payload, '红色(красный)'])
+    labels.forEach(label => expect(label.children).toHaveLength(0))
+    expect(tbody.querySelector('img')).toBeNull()
+    expect(tbody.querySelector('[onerror]')).toBeNull()
+    expect(tbody.querySelectorAll('tr[data-sku-image-index]')).toHaveLength(2)
+    expect((window as any).__skuImageXss).toBeUndefined()
+  })
+
+  it('已保存 Ozon SKU combo 的注入标记在图片表格中仅显示为文本', () => {
+    renderImageTableOnly()
+    const payload = '尺码" onmouseover="window.__skuImageXss=2"><svg onload="window.__skuImageXss=3"></svg>'
+    const product = baseProduct({
+      skus: [{ title: '测试商品', combo: { 尺码: payload } }],
+    })
+    renderForProduct(product, [SIZE_ATTR])
+
+    const tbody = document.getElementById('skuImageTableBody')!
+    const label = tbody.querySelector<HTMLElement>('.sku-image-label')!
+    expect(label.textContent).toBe(payload)
+    expect(label.children).toHaveLength(0)
+    expect(tbody.querySelector('svg')).toBeNull()
+    expect(tbody.querySelector('[onmouseover], [onload]')).toBeNull()
+    expect(tbody.querySelectorAll('tr[data-sku-image-index]')).toHaveLength(1)
+    expect((window as any).__skuImageXss).toBeUndefined()
+  })
+
+  it('正常颜色标签、图片计数、表格列与图片渲染语义保持不变', () => {
+    renderImageTableOnly()
+    const product = baseProduct({
+      images: [],
+      skus: [
+        {
+          title: '测试商品',
+          combo: { 商品颜色: '红色', 尺码: 'M' },
+          sourcePrice: 10,
+          price: 20,
+          oldPrice: 30,
+          images: ['https://img.example.com/a.jpg'],
+        },
+      ],
+    })
+    renderForProduct(product, [COLOR_ATTR, { ...SIZE_ATTR, values: ['M'] }])
+
+    const tbody = document.getElementById('skuImageTableBody')!
+    expect(tbody.querySelectorAll('tr[data-sku-image-index]')).toHaveLength(1)
+    const row = tbody.querySelector<HTMLTableRowElement>('tr[data-sku-image-index="0"]')!
+    expect(row.querySelector('.sku-image-label')!.textContent).toBe('红色(красный) / M')
+    expect(row.querySelector('.sku-image-count-small')!.textContent).toBe('1/30 张')
+    const cells = row.querySelectorAll('td')
+    expect(cells).toHaveLength(2)
+    expect(cells[0].classList.contains('col-sku')).toBe(true)
+    expect(cells[1].classList.contains('col-img')).toBe(true)
+    expect(row.querySelector('#skuImageCell-0')).not.toBeNull()
+
+    const img = row.querySelector<HTMLImageElement>('.sku-image-card img')
+    expect(img).not.toBeNull()
+    expect(img!.getAttribute('src')).toBe(
+      '/api/image_proxy?url=' + encodeURIComponent('https://img.example.com/a.jpg'),
+    )
+    expect(img!.getAttribute('alt')).toBe('SKU图片1')
+    expect(row.querySelector('.main-badge')!.textContent).toBe('主图')
+    expect(row.querySelectorAll('.card-action-btn')).toHaveLength(4)
+    expect(document.getElementById('skuImageCount')!.textContent).toBe('1')
+  })
+
+  it('空组合保持占位行与两列表格语义', () => {
+    renderImageTableOnly()
+    legacy.renderSkuImageTable([])
+
+    const tbody = document.getElementById('skuImageTableBody')!
+    const placeholder = tbody.querySelector<HTMLTableCellElement>('.table-empty')
+    expect(tbody.querySelectorAll('tr')).toHaveLength(1)
+    expect(placeholder).not.toBeNull()
+    expect(placeholder!.getAttribute('colspan')).toBe('2')
+    expect(placeholder!.textContent).toBe('添加销售属性后在此处管理各SKU图片')
   })
 })

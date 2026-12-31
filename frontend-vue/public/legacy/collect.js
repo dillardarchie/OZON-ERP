@@ -3356,7 +3356,7 @@ function renderSkuImageTable(combos) {
     return `
       <tr data-sku-image-index="${i}">
         <td class="col-sku">
-          <div class="sku-image-label">${skuLabel}</div>
+          <div class="sku-image-label">${escapeHtml(skuLabel)}</div>
           <div class="sku-image-count-small">${images.length}/30 张</div>
         </td>
         <td class="col-img">
