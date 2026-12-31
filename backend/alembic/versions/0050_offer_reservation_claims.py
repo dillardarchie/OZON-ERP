@@ -18,6 +18,7 @@ def _backfill_sql():
             snapshot jsonb;
             entries jsonb;
             expected text;
+            expected_count integer;
             offers text[];
             distinct_count integer;
             is_variant boolean;
@@ -74,13 +75,21 @@ def _backfill_sql():
                     ) AS raw_codes
                 ) AS checked_codes;
 
+                -- CASE prevents oversized numeric text from reaching the cast.
+                expected_count := CASE
+                    WHEN expected ~ '^[0-9]{1,10}$'
+                         AND (length(expected) < 10 OR expected <= '2147483647')
+                    THEN expected::integer
+                    ELSE NULL
+                END;
+
                 -- Compare text to avoid leaking malformed counts through cast errors.
                 -- A single product can have one offer and zero ERP variants.
                 IF distinct_count = 0
                    OR (is_variant AND distinct_count <> cardinality(offers))
-                   OR (expected IS NOT NULL AND expected !~ '^[0-9]+$')
-                   OR (expected IS NOT NULL AND expected::integer <> distinct_count
-                       AND NOT (NOT is_variant AND expected = '0' AND distinct_count = 1)) THEN
+                   OR (expected IS NOT NULL AND expected_count IS NULL)
+                   OR (expected_count IS NOT NULL AND expected_count <> distinct_count
+                       AND NOT (NOT is_variant AND expected_count = 0 AND distinct_count = 1)) THEN
                     RAISE EXCEPTION 'ambiguous legacy offer mapping; task=%', task.id
                         USING ERRCODE = 'P0050';
                 END IF;

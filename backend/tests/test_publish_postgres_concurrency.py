@@ -590,6 +590,10 @@ def test_offline_upgrade_rejects_incomplete_snapshot_even_with_progress(offline_
         {'variants': [good, {'offerId': False}], 'erpSkuCount': 2},
         {'variants': [good], 'erpSkuCount': 2},
         {'variants': [good], 'erpSkuCount': 'private-count'},
+        {'variants': [good], 'erpSkuCount': 2147483647},
+        {'variants': [good], 'erpSkuCount': 2147483648},
+        {'variants': [good], 'erpSkuCount': 999999999999999999999999999999999999},
+        {'variants': [good], 'erpSkuCount': '-1'},
         {'variants': [good], 'singleOfferId': 'private-offer', 'erpSkuCount': 1},
     ])
     # Each failed script rolls back to the same committed 0049 fixture.
@@ -602,6 +606,7 @@ def test_offline_upgrade_rejects_incomplete_snapshot_even_with_progress(offline_
             conn.exec_driver_sql(sql, execution_options={'no_parameters': True})
         assert failure.value.orig.diag.message_primary == 'ambiguous legacy offer mapping; task=variant-check'
         assert 'private-' not in str(failure.value.orig)
+        assert 'invalid input syntax for type integer' not in str(failure.value.orig)
         conn.exec_driver_sql('ROLLBACK')
         assert conn.scalar(version) == '0049_offer_reservations'
         assert conn.scalar(text("SELECT to_regclass('offer_reservation_claims')")) is None
