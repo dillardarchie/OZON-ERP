@@ -486,6 +486,7 @@ def test_existing_images_workload_does_not_require_generation(api_env, monkeypat
 
 def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_products, db_session):
     """Replay one plausible birdhouse with mixed flags, including readback and stage publication."""
+    from erp.capabilities import product_attribute_ai, product_vision
     from erp.modules.content_optimizer import batch
     from erp.modules.content_optimizer.models import ContentOptimizeGroup
     from erp.modules.online_products import service as products
@@ -504,8 +505,10 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
     monkeypatch.setattr(products, "get_store_info", lambda *a: ("fixture", "test-secret", "", 1))
     monkeypatch.setattr(ai_config, "get_purposes_summary", lambda: {key: {"enabled": True, "has_key": True, "model": key} for key in ("text", "vision")})
     schema = [{"id": 6383, "name": "Материал", "dictionary_id": 1}, {"id": 10684, "name": "Вид установки", "dictionary_id": 2},
-              {"id": 8414, "name": "Высота изделия, см", "type": "Decimal"}]
-    options = {6383: {"id": 61792, "value": "Волокно"}, 10684: {"id": 970591776, "value": "Подвесная"}}
+              {"id": 8414, "name": "Высота изделия, см", "type": "Decimal"},
+              {"id": 10096, "name": "Цвет", "dictionary_id": 1494}]
+    options = {6383: {"id": 61792, "value": "Волокно"}, 10684: {"id": 970591776, "value": "Подвесная"},
+               10096: {"id": 300, "value": "Красный"}}
     monkeypatch.setattr(ozon_client, "get_category_attributes", lambda *a, **k: {"result": schema})
     monkeypatch.setattr(ozon_client, "get_attribute_values", lambda c, t, aid, **kw: {"result": [options[aid]]})
     monkeypatch.setattr(ozon_client, "search_attribute_values", lambda *a, **k: pytest.fail("known scoped candidate should be reused"))
@@ -520,6 +523,27 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
 
     # New paired-rich protocol requires actual delivered originals; isolate image bytes/fetching.
     from erp.shared import ai_service
+    timeline = []
+    visual = {"status": "done", "images": [{"index": 1, "role": "gallery"}],
+              "facts": [{"id": "v1", "kind": "color", "value": "красный",
+                         "evidence": "центральная часть изделия", "confidence": 0.94,
+                         "scope": "product", "imageIndex": 1, "usableForAttributes": True}],
+              "unknown": []}
+
+    def analyze(*_args, **_kwargs):
+        timeline.append("vision")
+        return visual
+
+    monkeypatch.setattr(product_vision, "analyze", analyze)
+    shared_generate = product_attribute_ai.generate
+
+    def generate_attributes(request, vision_report, policy, **kwargs):
+        timeline.append("attributes")
+        assert vision_report == visual
+        assert request["visual_analysis"]["facts"][0]["id"] == "v1"
+        return shared_generate(request, vision_report, policy, **kwargs)
+
+    monkeypatch.setattr(product_attribute_ai, "generate", generate_attributes)
     monkeypatch.setattr(service.product_context, "select_original_images", lambda info, attrs, gallery, **kw: {
         "selected": [{"id": "p1", "image_id": "p1", "index": 1, "url": image}],
         "skipped": [], "targetCount": 4, "validCount": 1,
@@ -544,6 +568,9 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
         assert req["sources"]["description"] == desc and req["product_info"]["category_id"] == 44
         assert "test-secret" not in data and req["known_facts"][0]["id"] == 9002
         assert req["pending_attributes"][0]["official_options"] == [options[6383]]
+        assert req["visual_analysis"]["facts"][0]["id"] == "v1"
+        visual_field = next(field for field in req["pending_attributes"] if field["id"] == 10096)
+        assert visual_field["visual_observations"][0]["fact_id"] == "v1"
         assert req["product_info"]["attached_images"] == [{"image_id": "p1", "index": 1}]
         assert kind == "product_optimization"
         assert params["purpose"] == "vision" and params["image_urls"] == [image]
@@ -561,7 +588,8 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
                              "text": "Скворечник из травяных волокон.", "fact_ids": ["title"]}],
             "attributes": {"6383": {"source": "description", "quote": desc.split('.')[0], "value": "Волокно"},
                            "10684": {"source": "description", "quote": "Скворечник можно подвесить", "value": "Подвесная"},
-                           "8414": {"source": "description", "quote": "Высота упаковки: 130 мм", "value": "13"}}})
+                           "8414": {"source": "description", "quote": "Высота упаковки: 130 мм", "value": "13"},
+                           "10096": {"source": "visual", "fact_id": "v1", "confidence": 0.93, "option_ids": [300]}}})
     monkeypatch.setattr(service, "_call_ai", ai)
 
     def write(db, item, fields, title, description, **kw):
@@ -604,6 +632,12 @@ def test_unified_model_request_and_running_progress(api_env, monkeypatch, two_pr
     assert detail["status"] == "pending_review" and detail["payload"]["document"]["version"] == 0.3
     assert detail["payload"]["document"]["content"][0]["widgetName"] == "raShowcase"
     assert calls == ["model", "card", "attributes"]
+    assert timeline == ["vision", "attributes"]
+    history = client.get("/api/content-optimizer/history").json()["items"][0]
+    visual_field = next(field for field in history["attributeCompletion"]["fields"] if field["id"] == 10096)
+    assert visual_field["status"] == "needs_review" and visual_field["reviewable"] is True
+    assert visual_field["source"] == "image:1" and visual_field["dictionaryIds"] == [300]
+    assert history["attributeCompletion"]["visualAnalysis"]["facts"][0]["id"] == "v1"
 
 
 def test_vision_is_opt_in_and_only_accepts_public_platform_images(monkeypatch):

@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from erp.modules.online_products import service
 from erp.modules.online_products.models import OnlineProduct
@@ -36,7 +36,8 @@ def _seed(db_session):
     now = datetime.now()
     rows[0].created_at = now.replace(day=2)
     rows[1].created_at = now.replace(day=20)
-    rows[2].created_at = now.replace(month=1, day=5) if now.month > 1 else now.replace(day=5)
+    previous_month = now.replace(day=1) - timedelta(days=1)
+    rows[2].created_at = previous_month.replace(day=20)
     rows[3].created_at = now.replace(day=15)
     db_session.add_all(rows)
     db_session.commit()

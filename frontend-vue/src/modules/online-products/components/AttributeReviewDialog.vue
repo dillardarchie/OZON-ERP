@@ -12,6 +12,7 @@ interface Edit {
 }
 interface Review {
   title: string; name: string; offerId: string; sku: string; reason?: string; evidence?: string; source?: string
+  proposedValue?: string
   currentImage?: string; options: { id: number; value: string }[]
   currentValues?: Value[]; revision?: string | null; result?: Edit
 }
@@ -96,7 +97,7 @@ onMounted(async () => {
             </figure>
             <div class="facts">
               <p><b>{{ edit ? '提交前线上值' : '当前 Ozon 线上值' }}：</b>{{ values(edit ? edit.items[0]?.before : preview.currentValues) }}</p>
-              <p><b>建议补填：</b>{{ preview.options.map(o => o.value).join('、') }}</p>
+              <p><b>建议补填：</b>{{ preview.options.length ? preview.options.map(o => o.value).join('、') : preview.proposedValue || '没有可提交的候选' }}</p>
               <p v-if="preview.evidence"><b>{{ source }}：</b>{{ preview.evidence }}</p>
               <p v-if="preview.reason" class="muted">{{ preview.reason }}</p>
               <p v-if="(!preview.currentImage || imageFailed) && !edit" class="muted">这里没有可显示的主图，请对照同款实物或商品资料。</p>

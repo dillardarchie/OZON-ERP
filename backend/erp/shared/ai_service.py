@@ -114,6 +114,8 @@ def _budget_tokens(content_type: str, text: str) -> int:
         return 3000
     if content_type == "category_match":
         return 1000
+    if content_type == "product_vision":
+        return 1800
     return 2000
 
 
@@ -150,6 +152,14 @@ def prompts(content_type, text, platform='ozon', language='ru'):
             "若实际没有附图（text 降级），不得输出任何 image_id、图片 URL 或 source=image 的依据，只能写有事实支撑的纯文本块（title/text），缺乏事实则省略。"
             "不要返回媒体地址、说明文字、工具调用或 Markdown。"
         )
+        if 'visual_analysis' in text:
+            system_prompt += (
+                " 属性可参考 visual_analysis.facts 中商品主体的可信观察。只有对应 pending_attributes.visual_observations 里同一个 fact_id "
+                '可支持图片候选。只输出 {"source":"visual","fact_id":"已有 fact_id","confidence":0.9,"reason":"简要依据","option_ids":[official_options 中的 ID]}，'
+                '自由文本按相同结构返回 "value" 而不是 "option_ids"。'
+                "字典 option_ids 必须来自该属性的 official_options。视觉候选只供人工审阅，不构成原文事实，也不得自动提交。"
+                "包装图、标识图、变体图、低置信度及矛盾观察不得作为主体属性依据。颜色、图案、款式与零件也须与所请求的字段语义对应。"
+            )
         style_hint = ""
         try:
             payload = json.loads(text) if isinstance(text, str) else None
@@ -185,9 +195,9 @@ def _thumbnail_bytes(data: bytes) -> tuple[bytes, int]:
     with Image.open(io.BytesIO(data)) as image:
         if getattr(image, "is_animated", False):
             raise ValueError("动画图不能作为视觉输入")
-        frame = ImageOps.exif_transpose(image).convert("RGB")
-        if frame.width * frame.height > 25_000_000:
+        if image.width * image.height > 25_000_000:
             raise ValueError("图片像素过大")
+        frame = ImageOps.exif_transpose(image).convert("RGB")
         frame.thumbnail((768, 768), Image.LANCZOS)
         out = io.BytesIO()
         frame.save(out, format="JPEG", quality=82)
@@ -213,7 +223,9 @@ class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
 def deliver_images(urls: list[str] | None, *, limit: int = MAX_DELIVERED_IMAGES,
                    max_bytes: int = MAX_IMAGE_BYTES, allow_remote_fallback: bool = False,
                    use_thumbnails: bool = True, url_validator=None,
-                   max_limit: int = MAX_DELIVERED_IMAGES) -> dict[str, Any]:
+                   max_limit: int = MAX_DELIVERED_IMAGES, download_timeout: float = 25,
+                   download_budget: float | None = None, referer: str = "https://www.ozon.ru/",
+                   open_image=None) -> dict[str, Any]:
     """Download candidates and return the ordered images actually delivered to the model.
 
     Only successful downloads enter ``delivered``; failures/oversize/duplicates are
@@ -228,7 +240,8 @@ def deliver_images(urls: list[str] | None, *, limit: int = MAX_DELIVERED_IMAGES,
     excluded: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     opener = (urllib.request.build_opener(_ValidatedRedirectHandler(url_validator))
-              if url_validator is not None else None)
+              if url_validator is not None and open_image is None else None)
+    deadline = time.monotonic() + download_budget if download_budget is not None else None
     for url in list(urls or []):
         if len(delivered) >= limit:
             break
@@ -248,12 +261,21 @@ def deliver_images(urls: list[str] | None, *, limit: int = MAX_DELIVERED_IMAGES,
                 continue
         seen_urls.add(url)
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": AI_USER_AGENT,
-                                                       "Referer": "https://www.ozon.ru/"})
-            response = opener.open(req, timeout=25) if opener is not None else urllib.request.urlopen(req, timeout=25)
-            with response as resp:
-                data = resp.read(max_bytes + 1)
-                kind = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0]
+            timeout = min(download_timeout, deadline - time.monotonic()) if deadline is not None else download_timeout
+            if timeout <= 0:
+                excluded.append({"originalUrl": url[:300], "reason": "download_budget_exhausted"})
+                continue
+            headers = {"User-Agent": AI_USER_AGENT}
+            if referer:
+                headers["Referer"] = referer
+            if open_image is not None:
+                data, kind = open_image(url, headers, timeout, max_bytes, deadline)
+            else:
+                req = urllib.request.Request(url, headers=headers)
+                response = opener.open(req, timeout=timeout) if opener is not None else urllib.request.urlopen(req, timeout=timeout)
+                with response as resp:
+                    data = resp.read(max_bytes + 1)
+                    kind = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0]
         except Exception as exc:  # noqa: BLE001 - network failures are excluded, not fatal
             excluded.append({"originalUrl": url[:300], "reason": f"download_failed:{type(exc).__name__}"})
             continue
@@ -345,7 +367,7 @@ def generate(content_type, text, params=None):
         system, user = prompts(content_type, text, params.get('platform', 'ozon'), params.get('language', 'ru'))
     optimizing = content_type == 'product_optimization'
     paired = output_protocol == 'paired_v1'
-    images_allowed = content_type in ('product_optimization', 'attributes', 'category_match')
+    images_allowed = content_type in ('product_optimization', 'attributes', 'category_match', 'product_vision')
     if images_allowed and (image_parts is not None or image_urls):
         if image_parts is not None:
             parts = list(image_parts)

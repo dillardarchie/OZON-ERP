@@ -1,12 +1,21 @@
 <script lang="ts">
 export interface AttributeCompletionReport {
   status: string
-  fields: { id: number; name: string; status: string; recommended: boolean; required?: boolean; reason: string; reviewable?: boolean; optionCount?: number; source?: string; evidence?: string; values?: string[] }[]
+  fields: { id: number; name: string; status: string; recommended: boolean; required?: boolean; reason: string; reviewable?: boolean; optionCount?: number; source?: string; evidence?: string; values?: string[]; confidence?: number }[]
   readyCount?: number
   recommendedCount?: number
   readyRecommendedCount?: number
   improveAtLeast?: number | null
   imageCount?: number
+  visualAnalysis?: {
+    status: string
+    message?: string
+    images?: { index: number; role: string }[]
+    facts?: { id: string; kind: string; value: string; evidence: string; confidence: number; scope: string; imageIndex: number; usableForAttributes: boolean }[]
+    unknown?: string[]
+    cached?: boolean
+    excludedCount?: number
+  }
   omittedCount?: number
   message?: string
 }
@@ -46,6 +55,19 @@ function label(field: AttributeCompletionReport['fields'][number]) {
       <span v-if="reviewCount" class="review-count"> · 待核对 {{ reviewCount }} 项</span>
     </summary>
     <p v-if="report.message">{{ report.message }}</p>
+    <section v-if="report.visualAnalysis" class="vision-status" :data-status="report.visualAnalysis.status" aria-label="商品视觉分析">
+      <b>商品视觉分析</b>
+      <span>{{ report.visualAnalysis.message || report.visualAnalysis.status }}</span>
+      <small v-if="report.visualAnalysis.images?.length">· 实际送达 {{ report.visualAnalysis.images.length }} 张图片</small>
+      <small v-if="report.visualAnalysis.cached">· 使用缓存事实</small>
+      <ul v-if="report.visualAnalysis.facts?.length">
+        <li v-for="fact in report.visualAnalysis.facts" :key="fact.id">
+          {{ fact.value }} · 商品图 {{ fact.imageIndex }} · {{ Math.round(fact.confidence * 100) }}%
+          <small>{{ fact.usableForAttributes ? '属性生成使用的视觉依据' : '仅供人工核对' }}</small>
+        </li>
+      </ul>
+      <small v-else-if="report.visualAnalysis.unknown?.length">未确认：{{ report.visualAnalysis.unknown.join('、') }}</small>
+    </section>
     <p v-if="report.status === 'planned'">
       Ozon 推荐 {{ report.recommendedCount ?? 0 }} 项，其中 {{ report.readyRecommendedCount ?? 0 }} 项有可补值。
       <span v-if="report.improveAtLeast">优化前，Ozon 提示至少补 {{ report.improveAtLeast }} 项可达该组满分。</span>
@@ -58,6 +80,7 @@ function label(field: AttributeCompletionReport['fields'][number]) {
         <span :class="{ ready: field.status === 'ready' }"> · {{ label(field) }}</span>
         <small v-if="field.optionCount !== undefined"> · 本次提供 {{ field.optionCount }} 个官方候选</small>
         <div v-if="field.values?.length">候选值：{{ field.values.join('、') }}</div>
+        <small v-if="field.confidence !== undefined">· 视觉候选置信度 {{ Math.round(field.confidence * 100) }}%</small>
         <div v-if="field.source && field.evidence" class="evidence">{{ sourceLabel(field.source) }}：{{ field.evidence }}</div>
         <div v-if="field.status !== 'ready' && !results[field.id]" class="evidence">{{ field.reason }}</div>
         <button v-if="historyId && !preview && field.reviewable" class="review-button" type="button" :data-review-field="field.id" @click="reviewing = field.id">
@@ -74,6 +97,7 @@ function label(field: AttributeCompletionReport['fields'][number]) {
 
 <style scoped>
 .attr-details{margin-top:10px;padding:8px 10px;border:1px solid #ebeef5;border-radius:6px;color:#344054;font-size:12px;overflow-wrap:anywhere}
+.vision-status{display:flex;align-items:baseline;gap:6px 10px;flex-wrap:wrap;margin:8px 0;padding:8px 9px;border-radius:6px;background:#f2f6fc}.vision-status>span{color:#52657a}.vision-status small{color:#687b92}.vision-status ul{flex-basis:100%;margin:0;padding-left:19px;color:#344054}
 .attr-details summary{cursor:pointer;font-weight:600}
 .attr-details p{margin:6px 0 0}
 .attr-details ul{list-style:none;padding:0;margin:6px 0;max-height:330px;overflow:auto}

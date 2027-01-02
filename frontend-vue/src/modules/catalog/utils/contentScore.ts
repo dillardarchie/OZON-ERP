@@ -315,6 +315,15 @@ export interface EnrichmentJobItem {
   scoringBasis?: Record<string, unknown>
   optionalAttributes?: CollectAttributeName[]
   optionalAttributeCount?: number
+  visualAnalysis?: {
+    status: string
+    message?: string
+    images?: { index: number; role: string }[]
+    facts?: { id: string; kind: string; value: string; evidence: string; confidence: number; scope: string; imageIndex: number; usableForAttributes: boolean }[]
+    unknown?: string[]
+    cached?: boolean
+    excludedCount?: number
+  }
 }
 
 export interface EnrichmentJob {

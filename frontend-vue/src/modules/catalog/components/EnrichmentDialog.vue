@@ -1044,8 +1044,31 @@ function close() {
                 已中断：{{ item.reason || '任务执行中断，可点击重试继续' }}
               </div>
               <div v-else-if="item.status === 'pending' || item.status === 'running'" class="item-reason">
-                正在分析商品数据并生成建议…
+                {{ job?.options?.optimizeAttributes !== false && job?.options?.allowAi !== false
+                  ? '正在先分析商品原图，再生成标题、描述和属性候选…'
+                  : '正在分析商品数据并生成建议…' }}
               </div>
+
+              <section v-if="phase === 'review' && item.visualAnalysis" class="vision-analysis" :data-status="item.visualAnalysis.status">
+                <div class="vision-head"><b>商品原图视觉分析</b>
+                  <span>{{ item.visualAnalysis.message || item.visualAnalysis.status }}</span>
+                  <small v-if="item.visualAnalysis.cached">复用了相同图片的分析结果</small>
+                </div>
+                <div v-if="item.visualAnalysis.images?.length" class="vision-images">
+                  已送达 {{ item.visualAnalysis.images.length }} 张图片
+                  <span v-if="item.visualAnalysis.excludedCount"> · {{ item.visualAnalysis.excludedCount }} 张未送达</span>
+                </div>
+                <ul v-if="item.visualAnalysis.facts?.length" class="vision-facts">
+                  <li v-for="fact in item.visualAnalysis.facts" :key="fact.id">
+                    <b>{{ fact.kind }}</b> {{ fact.value }}
+                    <small>· 商品图 {{ fact.imageIndex }} · 置信度 {{ Math.round(fact.confidence * 100) }}% · {{ fact.usableForAttributes ? '已作为属性候选依据' : '供人工核对' }}</small>
+                    <span>{{ fact.evidence }}</span>
+                  </li>
+                </ul>
+                <p v-else-if="item.visualAnalysis.unknown?.length" class="vision-empty">
+                  没有可供属性审阅的视觉事实。未识别项：{{ item.visualAnalysis.unknown.join('、') }}
+                </p>
+              </section>
 
               <div
                 v-if="itemResult(item.productId) && !itemResult(item.productId)?.ok"
@@ -1352,6 +1375,9 @@ function close() {
 .item-score{margin-left:auto;font-size:12px;color:#5a6a7d;font-variant-numeric:tabular-nums;white-space:nowrap}
 .item-score .gain{color:#16803c;font-style:normal;font-weight:700;margin-left:4px}
 .item-reason{font-size:12px;color:#8492a6;margin-top:6px;line-height:1.5}
+.vision-analysis{margin-top:8px;padding:9px 11px;border:1px solid #d7e3f2;border-radius:8px;background:#f6f9fd;color:#2f4259;font-size:12px}
+.vision-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.vision-head span{color:#536984}.vision-head small,.vision-facts small{color:#70839b}
+.vision-images{margin-top:5px;color:#596d86}.vision-facts{display:grid;gap:4px;margin:7px 0 0;padding-left:17px}.vision-facts li{line-height:1.5}.vision-facts span{display:block;padding-left:3px;color:#62758c}.vision-empty{margin:7px 0 0;color:#64778e}
 .item-reason.error{color:#c73535}
 .schema-inline{margin-top:7px;padding:6px 9px;border-radius:5px;background:#fdf6ec;color:#9a5b00;font-size:11.5px}
 .suggestion-item{margin-top:9px;border:1px solid #ebeef5;border-radius:7px;padding:9px 10px;background:#fafbfc}

@@ -21,18 +21,24 @@ class Confirmation(BaseModel):
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-def offered_values(field: dict[str, Any]) -> tuple[list[int], list[str]] | None:
+def offered_values(field: dict[str, Any]) -> tuple[list[int | str], list[str]] | None:
     if field.get("status") != "needs_review" or field.get("id") in editor.SPECIAL_IDS:
         return None
-    # Only reviewable dictionary choices with validated candidates can be confirmed.
-    # Free-text / numeric / visual-without-dictionary fields stay display-only.
     if field.get("reviewable") is False or field.get("source") == "inference":
         return None
     ids, labels = field.get("dictionaryIds"), field.get("values")
-    if not isinstance(ids, list) or not isinstance(labels, list) or not 1 <= len(ids) == len(labels) <= editor.MAX_VALUES:
+    if not isinstance(ids, list) or not isinstance(labels, list):
         return None
-    if (not all(type(v) is int and 0 < v < 2**63 for v in ids) or len(set(ids)) != len(ids)
-            or not all(isinstance(v, str) and v.strip() and len(v) <= 120 for v in labels)):
+    if not 1 <= len(labels) <= editor.MAX_VALUES or not all(
+            isinstance(v, str) and v.strip() and len(v) <= 120 for v in labels):
+        return None
+    if field.get("fieldKind") == "string" and field.get("source", "").startswith("image:"):
+        value = field.get("proposedValue")
+        if not isinstance(value, str) or not value.strip() or len(value) > 120:
+            return None
+        return [value], [value]
+    if (not 1 <= len(ids) == len(labels) <= editor.MAX_VALUES
+            or not all(type(v) is int and 0 < v < 2**63 for v in ids) or len(set(ids)) != len(ids)):
         return None
     return ids, labels
 
@@ -43,7 +49,7 @@ class Review:
     field: dict[str, Any]
     listing: OnlineProduct
     identity: editor.ProductIdentity
-    ids: list[int]
+    ids: list[int | str]
     labels: list[str]
     request_id: UUID
 
@@ -86,16 +92,21 @@ def preview(session: Session, record_id: int, field_id: int) -> dict[str, Any]:
             "title": review.listing.title, "currentImage": _photo(review.listing.image),
             "reason": review.field.get("reason"), "evidence": review.field.get("evidence"),
             "source": review.field.get("source"),
-            "options": [{"id": v, "value": label} for v, label in zip(review.ids, review.labels, strict=True)]}
+            "options": ([{"id": v, "value": label}
+                         for v, label in zip(review.ids, review.labels, strict=True)]
+                        if all(type(v) is int for v in review.ids) else []),
+            "proposedValue": review.labels[0] if review.ids and type(review.ids[0]) is str else ""}
     existing = session.get(OnlineAttributeEdit, str(review.request_id))
     if existing is not None:
         return {**info, "result": editor.serialize(existing)}
     current = editor.preview(session, [review.listing.id], expected=review.identity)
-    field = next((f for f in current["fields"] if f["id"] == field_id and f["kind"] == "dictionary"), None)
+    field = next((f for f in current["fields"] if f["id"] == field_id
+                  and f["kind"] in {"dictionary", "string"}), None)
     snapshot = current["rows"][0]["fields"].get(str(field_id))
     if not field or snapshot is None:
         raise editor.AttributeEditError("当前类目已不适用该字典属性，未提交。", 409)
-    editor.validate_values(field, review.ids, set(review.ids))  # Shape only. Writer checks the current official dictionary.
+    values = review.ids if all(type(value) is int for value in review.ids) else review.labels
+    editor.validate_values(field, values, set(value for value in review.ids if type(value) is int))
     return {**info, "name": field["name"], "currentValues": snapshot["values"],
             "revision": None if snapshot["values"] else snapshot["revision"]}
 
@@ -104,5 +115,6 @@ def confirm(session: Session, record_id: int, field_id: int, body: Confirmation)
     review = _load(session, record_id, field_id)
     request = editor.EditRequest(requestId=review.request_id, attributeId=field_id,
                                  changes=[editor.Change(id=review.listing.id, revision=body.revision, values=review.ids)],
-                                 dictionaryQueries=list(dict.fromkeys(review.labels))[:12])
+                                 dictionaryQueries=(list(dict.fromkeys(review.labels))[:12]
+                                                    if all(type(value) is int for value in review.ids) else []))
     return editor.submit(session, request, reviewed_product=review.identity, review_record_id=record_id)

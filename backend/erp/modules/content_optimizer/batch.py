@@ -33,6 +33,7 @@ _FINAL_STAGE = {"done": "finished", "skipped": "finished",
 
 _STAGE = {
     "queued": (0, "等待执行…"), "reading": (5, "拉取在线商品详情…"),
+    "vision": (10, "先分析商品主图、商品图和规格图…"),
     "planning": (15, "读取评分缺口和类目候选…"), "ai": (25, "AI 优化中…"),
     "media": (50, "处理中：商品图片或视频…"), "submitting": (65, "校验变更并提交 Ozon…"),
     "confirming": (75, "等待 Ozon 确认写入…"), "attributes": (85, "提交并回读商品属性…"),

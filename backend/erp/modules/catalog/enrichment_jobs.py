@@ -188,6 +188,10 @@ def _item_dict(item: CatalogEnrichmentJobItem, *, mode: str) -> dict[str, Any]:
         "scoreAfterEstimate": item.score_after_estimate,
         "estimatedGain": item.estimated_gain or 0,
     }
+    visual = next((row for row in item.notes or [] if isinstance(row, dict)
+                   and row.get("scope") == "visualAnalysis"), None)
+    if visual:
+        data["visualAnalysis"] = {key: value for key, value in visual.items() if key != "scope"}
     if item.error_code:
         data["errorCode"] = item.error_code
     if item.title:
@@ -659,6 +663,8 @@ def run_job(job_id: str) -> None:
                         suggestions = outcome.get("suggestions") or []
                         fitted, trim_note = _fit_suggestions(suggestions)
                         notes = list(outcome.get("notes") or [])
+                        if visual := outcome.get("visualAnalysis"):
+                            notes.append({"scope": "visualAnalysis", **visual})
                         if trim_note:
                             notes.append({"scope": "suggestions", "reason": trim_note})
                         item_status = "success" if fitted else "skipped"

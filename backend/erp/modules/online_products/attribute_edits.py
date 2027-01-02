@@ -309,7 +309,7 @@ def submit(session: Session, body: EditRequest, *, reviewed_product: ProductIden
         return _replay(existing, request_hash)
     scope = _scope(session, [c.id for c in body.changes], expected=reviewed_product)
     field = _definitions(scope).get(body.attributeId)
-    if not field or (reviewed_product is not None and field["kind"] != "dictionary"):
+    if not field or (reviewed_product is not None and field["kind"] not in {"dictionary", "string"}):
         raise AttributeEditError("此商品类型不适用该属性。")
     baselines = []
     for item, change in zip(scope.items, body.changes, strict=True):

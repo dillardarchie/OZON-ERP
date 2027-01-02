@@ -505,6 +505,7 @@ def _ground_proposal(proposal: Any, field: dict[str, Any], aliases: tuple[str, .
 def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[str, str], *,
                source: dict[str, Any] | None = None,
                propose: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+               visual: dict[str, Any] | None = None,
                image_count: int | Callable[[], int] = 0,
                historical_copy: frozenset[str] = frozenset(),
                ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -801,13 +802,25 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                     pass  # Targeted exact label lookup is still possible on a grounded suggestion.
                 option_budget -= len(options)
                 offered[field["id"]] = options
-            candidates.append({**field, "labels": aliases, "definition": str(raw.get("description") or "")[:240],
-                               "official_options": options})
+            entry = {**field, "labels": aliases, "definition": str(raw.get("description") or "")[:240],
+                     "official_options": options}
+            visual_candidates = [fact for fact in (visual or {}).get("facts") or []
+                                 if isinstance(fact, dict) and fact.get("usableForAttributes")
+                                 and fact.get("scope") == "product"]
+            if visual_candidates:
+                entry["visual_observations"] = [
+                    {"fact_id": fact["id"], "kind": fact["kind"], "value": fact["value"],
+                     "image_index": fact["imageIndex"], "evidence": fact["evidence"],
+                     "confidence": fact["confidence"], "scope": fact["scope"]}
+                    for fact in visual_candidates[:4]
+                ]
+            candidates.append(entry)
         for candidate in candidates:
             decisions[candidate["id"]]["optionCount"] = len(candidate["official_options"])
         model_sources = {key: value[:8000] for key, value in sources.items()}
         try:
-            proposals = propose({"sources": model_sources, "known_facts": known, "pending_attributes": candidates})
+            proposals = propose({"sources": model_sources, "known_facts": known, "pending_attributes": candidates,
+                                 "vision_status": (visual or {}).get("status", "not_run")})
             if not isinstance(proposals, dict):
                 raise ValueError("AI 属性格式错误")
         except (RuntimeError, ValueError) as exc:
@@ -885,6 +898,47 @@ def build_plan(data: dict[str, Any], rating: dict[str, Any], credentials: dict[s
                                             proposedValue=proposal.get("value") if isinstance(proposal.get("value"), str) else "")
                     else:
                         decision.update(status="unverified", reason="模型影像证据未指向本次实际传入的图片。")
+                elif isinstance(proposal, dict) and proposal.get("source") == "visual":
+                    fact_id = proposal.get("vision_fact_id")
+                    fact = next((item for item in (visual or {}).get("facts", [])
+                                 if item.get("id") == fact_id and item.get("usableForAttributes")), None)
+                    value = proposal.get("value")
+                    if fact is None or type(proposal.get("confidence")) not in (int, float):
+                        decision.update(status="unverified", reason="模型视觉依据未指向本轮可信商品观察。")
+                        continue
+                    if field["kind"] == "dictionary":
+                        selected = proposal.get("option_ids")
+                        options = offered.get(aid) or []
+                        options_by_id = {row["id"]: row["value"] for row in options}
+                        if (not isinstance(selected, list) or any(type(key) is not int or key not in options_by_id for key in selected)
+                                or not 1 <= len(selected) <= min(field["maxValues"], 5)):
+                            decision.update(status="no_dictionary_match", reason="视觉候选没有匹配本属性官方字典。")
+                            continue
+                        try:
+                            validate_values(field, selected, set(options_by_id))
+                        except (AttributeEditError, KeyError):
+                            decision.update(status="unverified", reason="视觉候选未通过本类目字典校验。")
+                            continue
+                        labels = [options_by_id[key] for key in selected]
+                    else:
+                        if not isinstance(value, str) or not value.strip():
+                            decision.update(status="unverified", reason="视觉候选没有可校验的文本值。")
+                            continue
+                        try:
+                            validated = validate_values(field, [value], set())
+                        except AttributeEditError:
+                            decision.update(status="unverified", reason="视觉候选未通过该属性类型校验。")
+                            continue
+                        labels = [entry["value"] for entry in validated]
+                    decision.update(status="needs_review", source=f"image:{fact['imageIndex']}",
+                                    evidence=f"{fact['value']} · {fact['evidence']}",
+                                    confidence=min(float(proposal["confidence"]), float(fact["confidence"])),
+                                    dictionaryIds=selected if field["kind"] == "dictionary" else [],
+                                    values=labels, proposedValue=(value if field["kind"] != "dictionary" else None),
+                                    fieldKind=field["kind"], reviewable=field["kind"] in {"dictionary", "string"},
+                                    reason=("模型将图像事实匹配到 Ozon 官方候选，待人工核对后确认；本次未提交。"
+                                            if field["kind"] == "dictionary" else
+                                            "图像文本线索仅供人工核对；本次未提交。"))
                 elif aid == CANDLE_DIGITS_ID and positive_id(by_id[aid].get("dictionary_id")) == CANDLE_DIGITS_DICTIONARY_ID:
                     if proposal is not None:
                         decision.update(status="unverified", reason="没有原始资料明确给出蜡烛造型数字，不从型号或旧生成文案推断。")

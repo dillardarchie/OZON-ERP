@@ -235,7 +235,53 @@ def _same_product_source(session: Session, item: dict[str, Any]) -> dict[str, An
     product = next(iter(matches.values()))
     if product.variants:
         return {}  # Product-wide values cannot assert facts about a specific variant.
-    return {"title": product.title, "description": product.description, "attributes": product.attributes or []}
+    return {"title": product.title, "description": product.description, "attributes": product.attributes or [],
+            "originalUrl": product.original_url or "", "sourceLink": product.source_link or "",
+            "sourceLinks": product.source_links or []}
+
+
+class _OzonVisualPolicy:
+    """Map product observations to a matching, writable current-category field."""
+
+    _LABELS = {
+        "color": ("цвет", "color", "颜色", "色彩"),
+        "pattern": ("рисунок", "узор", "pattern", "图案", "花纹"),
+        "style": ("стиль", "style", "款式"),
+        "parts": ("комплект", "состав", "част", "component", "part", "包含", "组成", "部件"),
+    }
+
+    def visual_value(self, field: dict[str, Any], fact: dict[str, Any], proposal: dict[str, Any]) -> dict[str, Any] | None:
+        attr_id = attribute_plan.positive_id(field.get("id"))
+        if not attr_id or attr_id in attribute_plan.PROTECTED_IDS or field.get("kind") == "url" or not fact:
+            return None
+        labels = " ".join(attribute_plan._plain(value) for value in (
+            field.get("name"), field.get("name_zh"), *(field.get("labels") or ()),
+        ) if isinstance(value, str) and value.strip())
+        expected = next((kind for kind, tokens in self._LABELS.items()
+                         if (attr_id in {10096, 10097} and kind == "color")
+                         or any(attribute_plan._plain(token) in labels for token in tokens)), None)
+        if expected != fact.get("kind") or fact.get("scope") != "product":
+            return None
+        if type(fact.get("confidence")) not in (int, float) or fact["confidence"] < 0.85:
+            return None
+        result = {"source": "visual", "fact_id": fact["id"], "image_index": fact["imageIndex"],
+                  "quote": fact["value"] + " · " + fact["evidence"],
+                  "confidence": min(float(fact["confidence"]), float(proposal.get("confidence", 0.85))),
+                  "reason": "图像可见事实与该类目属性名称对应，待人工核对。"}
+        if field.get("kind") == "dictionary":
+            options = {row.get("id"): row for row in field.get("official_options") or []
+                       if isinstance(row, dict) and type(row.get("id")) is int}
+            ids = proposal.get("option_ids")
+            if (not isinstance(ids, list) or not 1 <= len(ids) <= (5 if field.get("multiple") else 1)
+                    or any(type(option_id) is not int or option_id not in options for option_id in ids)
+                    or len(set(ids)) != len(ids)):
+                return None
+            result["option_ids"] = ids
+        elif field.get("kind") == "string":
+            result["value"] = fact["value"]
+        else:
+            return None
+        return result
 
 
 def _previous_copy_fields(session: Session, item: dict[str, Any]) -> frozenset[str]:
@@ -1324,15 +1370,36 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         record.finished_at = datetime.now()
         return {"status": "failed", "note": record.error}
 
+    from ...capabilities import product_attribute_ai, product_vision
+
     gallery = media_plan.gallery_urls(data["attr_info"], data["info"])
     credentials = {"client_id": data["client_id"], "api_key": data["api_key"]}
     sku = rating.primary_sku(data["info"], record.sku)
+    all_attrs = list(data.get("attrs") or []) + media_plan.complex_fields(data["attr_info"])
+    platform: dict[str, Any] = {"version": 1, "sku": str(sku) if sku else ""}
+    visual_report: dict[str, Any] = {"status": "not_requested", "images": [], "facts": [], "unknown": []}
+    if flags.get("optimizeAttributes"):
+        if on_stage:
+            on_stage("vision", None)
+        candidates = product_vision.select_images(
+            primary=data["info"].get("primary_image") or item.get("image"),
+            gallery=gallery,
+            details=data["info"].get("detail_images") or data["info"].get("detailImages"),
+            variants=data["info"].get("color_image"),
+        )
+        visual_report = product_vision.analyze(
+            candidates, title=str(data["info"].get("name") or item.get("title") or ""),
+            category=f"{data['attr_info'].get('description_category_id') or ''} / {data['attr_info'].get('type_id') or ''}",
+        )
+        platform["visualAnalysis"] = visual_report
+        _checkpoint(record, platform)
+        if on_checkpoint:
+            on_checkpoint("vision", None)
     try:
         ozon_rating = rating.fetch(sku, credentials)
     except OzonAPIError:
         ozon_rating = {}
     media_info = {**data["info"], "primary_image": [], "color_image": "", "images": gallery}
-    all_attrs = list(data.get("attrs") or []) + media_plan.complex_fields(data["attr_info"])
     rich_state = rich_content_ai.inspect_rich_content(data["info"], all_attrs, data["description"])
     card, snapshot = build_score_card(item, data, ozon_rating, info=media_info)
     report = (report_from_card(item, data, ozon_rating, card, snapshot) if card.get("ready")
@@ -1352,7 +1419,6 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
             on_checkpoint(name, record.rating_before)
 
     record.rating_before = rating.score(ozon_rating)
-    platform: dict[str, Any] = {"version": 1, "sku": str(sku) if sku else ""}
     if flags.get("optimizeAttributes"):
         platform["attributeGroup"] = {"before": rating.attribute_snapshot(ozon_rating), "status": "checking"}
         _checkpoint(record, platform)
@@ -1484,7 +1550,7 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         model_status = get_purposes_summary() if any(workloads.values()) else {}
     except (RuntimeError, OSError, ValueError):
         model_status = {}
-    need_vision = bool((workloads["rich_content"] or workloads["attributes"])
+    need_vision = bool(workloads["rich_content"]
                        and product_context.configured(model_status.get("vision")) and media_urls)
     selection_info: dict[str, Any] = {}
     actual_delivered: list[dict[str, Any]] = []
@@ -1539,7 +1605,10 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
     def _build_request(outputs: dict[str, Any], delivered_now: list[dict[str, Any]], pending: list[dict[str, Any]]) -> dict[str, Any]:
         request = product_context.request(data, source, ozon_rating, flags, outputs, media_urls)
         request["pending_attributes"] = pending
-        request["sources"].update({})
+        request["source_links"] = product_attribute_ai.source_links(
+            source.get("originalUrl"), source.get("sourceLink"), source.get("sourceLinks"),
+            item.get("sourceLink"),
+        )
         request["product_info"]["vision_image_count"] = len(delivered_now)
         request["product_info"]["attached_images"] = [
             {"image_id": row.get("image_id"), "index": row.get("index")} for row in delivered_now
@@ -1547,6 +1616,9 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         request["fact_basis"] = product_context.fact_basis(data, source)
         known = {row["id"]: row for row in request["known_facts"]}
         request["known_facts"] = list(known.values())[:120]
+        request["visual_analysis"] = {"status": visual_report.get("status"),
+                                       "facts": visual_report.get("facts") or [],
+                                       "unknown": visual_report.get("unknown") or []}
         return request
 
     def compose(plan: dict[str, Any]) -> dict[str, Any]:
@@ -1591,7 +1663,10 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
                 try:
                     if hasattr(ai_service, "_reset_meta"):
                         ai_service._reset_meta()
-                    raw_text = _call_ai("product_optimization", json.dumps(request, ensure_ascii=False), params)
+                    model_reply = product_attribute_ai.generate(
+                        request, visual_report, _OzonVisualPolicy(), call=_call_ai,
+                        parse=product_context.parse, params=params,
+                    )
                 except ValueError:
                     raise
                 if hasattr(ai_service, "consume_generation_meta"):
@@ -1599,7 +1674,8 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
                     if isinstance(meta, dict) and meta:
                         used_meta.update(meta)
                 try:
-                    model_reply = product_context.parse(raw_text)
+                    if not isinstance(model_reply, dict):
+                        raise ValueError("模型未返回 JSON 对象")
                 except ValueError as exc:
                     if attempt == 0 and actual_delivered:
                         if not product_context.configured(model_status.get("text")):
@@ -1637,12 +1713,14 @@ def optimize_one(session: Session, item: dict[str, Any], flags_raw: dict[str, An
         try:
             new_attributes, attr_report = attribute_plan.build_plan(
                 data, ozon_rating, credentials, source=source, propose=compose if model_ready else None,
+                visual=visual_report,
                 image_count=lambda: len(actual_delivered),
                 historical_copy=_previous_copy_fields(session, item),
             )
         except (OzonAPIError, RuntimeError, ValueError) as exc:
             attr_report = {"status": "unavailable", "message": str(exc), "fields": []}
         report["attribute_completion"] = platform["attributeCompletion"] = attr_report
+        attr_report["visualAnalysis"] = visual_report
         if attr_report["status"] == "unavailable":
             warnings.append(f"属性补全未完成：{attr_report['message']}")
         elif attr_report["status"] == "already_max":
@@ -2368,7 +2446,7 @@ def history_row(row: ContentOptimizeRecord) -> dict[str, Any]:
     completion = platform.get("attributeCompletion")
     flags = json.loads(row.flags or "{}")
     if completion and row.finished_at and flags.get("optimizeAttributes"):
-        completion = {**completion, "fields": [
+        completion = {**completion, "visualAnalysis": platform.get("visualAnalysis"), "fields": [
             {**field, "reviewable": attribute_review.offered_values(field) is not None}
             for field in completion.get("fields", [])
         ]}

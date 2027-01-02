@@ -1856,6 +1856,7 @@ def _build_ai_request(
     desc_id: int,
     type_id: int,
     evidence_context: dict[str, Any] | None = None,
+    visual: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     outputs: dict[str, Any] = {}
     if need_title or rewrite_title:
@@ -1877,6 +1878,16 @@ def _build_ai_request(
         if dict_id > 0:
             # official_options 在调用方已按 attr 填入，见 _ai_pending_attributes
             entry["official_options"] = attr.get("_ai_options") or []
+        policy = _CatalogVisualPolicy()
+        observations = [fact for fact in (visual or {}).get("facts") or []
+                        if isinstance(fact, dict) and policy.supports(attr, fact)]
+        if observations:
+            entry["visual_observations"] = [
+                {"fact_id": fact["id"], "kind": fact["kind"], "value": fact["value"],
+                 "image_index": fact["imageIndex"], "evidence": fact["evidence"],
+                 "confidence": fact["confidence"], "scope": fact["scope"]}
+                for fact in observations[:4]
+            ]
         pending.append(entry)
     if pending:
         outputs["attributes"] = True
@@ -1893,9 +1904,18 @@ def _build_ai_request(
         "outputs": outputs,
         "pending_attributes": pending,
     }
+    from ...capabilities.product_attribute_ai import source_links
+
+    request["source_links"] = source_links(
+        product.get("originalUrl"), product.get("sourceLink"), product.get("sourceLinks"),
+    )
     if evidence_context:
         # 1688 证据上下文：仅结构化证据与计数，已剔除价格/凭证/URL。
         request["evidence_context"] = evidence_context
+    if visual:
+        request["visual_analysis"] = {"status": visual.get("status"),
+                                       "facts": visual.get("facts") or [],
+                                       "unknown": visual.get("unknown") or []}
     return request
 
 
@@ -1982,6 +2002,7 @@ def _verify_ai_attributes(
     type_id: int,
     dict_cache: dict[tuple[int, int, int], list[dict[str, Any]]],
     notes: list[dict[str, Any]],
+    visual: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     suggestions: list[dict[str, Any]] = []
     proposed = reply.get("attributes")
@@ -2005,6 +2026,49 @@ def _verify_ai_attributes(
         source_key = str(raw_entry.get("source") or "").strip()
         quote = str(raw_entry.get("quote") or "").strip()
         source_type = evidence_source_type(source_key)
+        if source_key == "visual" and raw_entry.get("vision_fact_id"):
+            fact = next((row for row in (visual or {}).get("facts") or []
+                         if row.get("id") == raw_entry.get("vision_fact_id") and row.get("usableForAttributes")), None)
+            if not fact or raw_entry.get("image_index") != fact.get("imageIndex") or not quote:
+                notes.append({"scope": f"attribute:{attr_id}", "reason": "视觉候选未链接到本次可信图像事实，已忽略"})
+                continue
+            try:
+                dict_id = content_score.positive_int(attr.get("dictionary_id"))
+                if dict_id:
+                    ids = raw_entry.get("option_ids")
+                    if not isinstance(ids, list) or not ids:
+                        raise EnrichmentError("视觉字典候选为空", code="dictionary_missing")
+                    validated = validate_attribute_values(
+                        session, attr, [{"dictionary_value_id": value} for value in ids],
+                        desc_id=desc_id, type_id=type_id, dict_cache=dict_cache,
+                    )
+                else:
+                    value = raw_entry.get("value")
+                    if not isinstance(value, str) or not value.strip():
+                        raise EnrichmentError("视觉候选为空", code="value_missing")
+                    validated = validate_attribute_values(
+                        session, attr, [{"value": value}], desc_id=desc_id, type_id=type_id,
+                        dict_cache=dict_cache,
+                    )
+            except EnrichmentError as exc:
+                notes.append({"scope": f"attribute:{attr_id}", "reason": f"视觉属性未通过类目校验：{exc.message}"})
+                continue
+            display = ", ".join(str(value.get("value") or "") for value in validated)
+            suggestion = _suggestion(
+                key=f"attribute:{attr_id}", field="attribute", label=content_score.attribute_display_name(attr),
+                before="", after=display, value=validated, source="ai",
+                reason="共用 AI 将同一商品图像事实匹配到 Ozon 类目属性，待人工核对",
+                evidence=[{"source": "image", "quote": quote[:240], "imageIndex": fact["imageIndex"],
+                           "confidence": min(float(raw_entry["confidence"]), float(fact["confidence"])),
+                           "factId": fact["id"]}], safe=False,
+            )
+            suggestion["attributeId"] = attr_id
+            suggestion["evidenceSource"] = {
+                "key": f"image:{fact['imageIndex']}", "type": "visual", "confidence": fact["confidence"],
+                "imageIndex": fact["imageIndex"], "factId": fact["id"],
+            }
+            suggestions.append(suggestion)
+            continue
         if source_key.startswith("image") or source_key in {"inference", "product_info", ""}:
             notes.append({
                 "scope": f"attribute:{attr_id}",
@@ -2125,6 +2189,56 @@ def _verify_ai_attributes(
     return suggestions
 
 
+class _CatalogVisualPolicy:
+    """Visual evidence is mapped only to an explicitly matching visible attribute."""
+
+    _LABELS = {
+        "color": ("цвет", "color", "颜色", "色彩", "颜色名称"),
+        "pattern": ("рисунок", "узор", "pattern", "图案", "花纹"),
+        "style": ("стиль", "style", "款式"),
+        "parts": ("комплект", "состав", "част", "component", "part", "包含", "组成", "部件"),
+    }
+
+    def field_kind(self, field: dict[str, Any]) -> str | None:
+        attr_id = content_score.normalize_attribute_id(field.get("id") or field.get("attribute_id"))
+        label = " ".join(_norm_label(value) for value in (
+            field.get("name"), field.get("name_zh"), field.get("name_ru"),
+        ) if isinstance(value, str) and value.strip())
+        return next((kind for kind, words in self._LABELS.items()
+                     if (attr_id in {10096, 10097} and kind == "color")
+                     or any(token in label for word in words if (token := _norm_label(word)))), None)
+
+    def supports(self, field: dict[str, Any], fact: dict[str, Any]) -> bool:
+        return (self.field_kind(field) == fact.get("kind") and fact.get("scope") == "product"
+                and fact.get("usableForAttributes") is True
+                and type(fact.get("confidence")) in (int, float) and fact["confidence"] >= 0.85)
+
+    def visual_value(self, field: dict[str, Any], fact: dict[str, Any], proposal: dict[str, Any]) -> dict[str, Any] | None:
+        attr_id = content_score.normalize_attribute_id(field.get("id"))
+        if not attr_id or attr_id == 85 or field.get("kind") == "url" or not fact:
+            return None
+        if not self.supports(field, fact):
+            return None
+        result = {"source": "visual", "fact_id": fact["id"], "image_index": fact["imageIndex"],
+                  "quote": fact["value"] + " · " + fact["evidence"],
+                  "confidence": min(float(fact["confidence"]), float(proposal.get("confidence", 0.85))),
+                  "reason": "图像可见线索与该类目属性名称对应，待人工核对。"}
+        if field.get("kind") == "dictionary":
+            options = {row.get("id"): row for row in field.get("official_options") or []
+                       if isinstance(row, dict) and type(row.get("id")) is int}
+            raw_ids = proposal.get("option_ids")
+            if (not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= (20 if field.get("multiple") else 1)
+                    or any(type(option_id) is not int or option_id not in options for option_id in raw_ids)
+                    or len(set(raw_ids)) != len(raw_ids)):
+                return None
+            result["option_ids"] = raw_ids
+        elif field.get("kind") == "string":
+            result["value"] = fact["value"]
+        else:
+            return None
+        return result
+
+
 def _ai_copy(
     product: dict[str, Any],
     *,
@@ -2142,6 +2256,7 @@ def _ai_copy(
     notes: list[dict[str, Any]],
     allow_ai: bool,
     evidence_context: dict[str, Any] | None = None,
+    visual: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """调用既有 AI 通道（按批），返回 {title?, description?, attributes, 统计}。
 
@@ -2207,6 +2322,7 @@ def _ai_copy(
             desc_id=desc_id,
             type_id=type_id,
             evidence_context=evidence_context,
+            visual=visual,
         )
         result["batchCount"] += 1
 
@@ -2219,10 +2335,11 @@ def _ai_copy(
                 notes.append({"scope": f"attribute:{attr_id}", "reason": reason})
 
         try:
-            raw = ai_service.generate(
-                "product_optimization",
-                json.dumps(request, ensure_ascii=False),
-                {"language": "ru", "purpose": "text", "max_tokens": 1200},
+            from ...capabilities import product_attribute_ai
+
+            reply = product_attribute_ai.generate(
+                request, visual, _CatalogVisualPolicy(), call=ai_service.generate, parse=product_context.parse,
+                params={"language": "ru", "purpose": "text", "max_tokens": 1200},
             )
         except Exception as exc:  # noqa: BLE001 - AI 不可用不阻断确定性补全
             notes.append({
@@ -2232,7 +2349,8 @@ def _ai_copy(
             _mark_batch_unprocessed(f"AI 调用失败，未处理：{str(exc)[:120]}")
             break
         try:
-            reply = product_context.parse(raw)
+            if not isinstance(reply, dict):
+                raise ValueError("AI 返回无效 JSON")
         except ValueError as exc:
             notes.append({"scope": "ai", "reason": f"AI 返回无效 JSON（第 {batch_index + 1} 批），已忽略：{exc}"})
             _mark_batch_unprocessed("AI 返回无效 JSON，未处理")
@@ -2277,6 +2395,7 @@ def _ai_copy(
             type_id=type_id,
             dict_cache=dict_cache,
             notes=notes,
+            visual=visual,
         )
         result["attributes"].extend(batch_suggestions)
         covered_ids = {
@@ -2553,6 +2672,22 @@ def generate_suggestions(
     optimize_description = bool(opts.get("optimizeDescription", True))
     optimize_hashtags = bool(opts.get("optimizeHashtags", True))
     optimize_attributes = bool(opts.get("optimizeAttributes", True))
+    from ...capabilities import product_attribute_ai, product_vision
+
+    image_urls = content_score.image_urls(product)
+    variant_urls = []
+    variant_rows = product.get("skuList") or product.get("sku_list") or product.get("skus") or product.get("variants") or []
+    for variant in variant_rows[:30] if isinstance(variant_rows, list) else []:
+        if isinstance(variant, dict):
+            variant_urls.extend(variant.get("images") or [variant.get("image")])
+    visual_candidates = product_vision.select_images(
+        primary=image_urls[:1], gallery=image_urls[1:], details=product.get("detailImages"), variants=variant_urls,
+    ) if optimize_attributes and allow_ai else []
+    visual_report = product_vision.analyze(
+        visual_candidates, title=str(product.get("title") or ""),
+        category=str(product.get("categoryName") or product.get("categoryPath") or product.get("category") or ""),
+        multiple_variants=bool(product.get("variants") or product.get("skus") or product.get("skuList")),
+    ) if optimize_attributes and allow_ai else {"status": "not_requested", "facts": [], "images": [], "unknown": []}
     schema_cache = schema_cache if schema_cache is not None else {}
     dict_cache: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
     notes: list[dict[str, Any]] = []
@@ -3081,6 +3216,7 @@ def generate_suggestions(
         notes=notes,
         allow_ai=allow_ai,
         evidence_context=evidence_context,
+        visual=visual_report,
     )
 
     if optimize_title and ai_result.get("title"):
@@ -3243,6 +3379,7 @@ def generate_suggestions(
         "aiPendingCount": ai_result.get("pendingCount", 0),
         "aiSkippedByBudget": ai_result.get("skippedByBudget", 0),
         "officialScoring": False,
+        "visualAnalysis": visual_report,
         "requestedOptions": {
             "allowRewriteTitle": rewrite_title,
             "allowRewriteDescription": rewrite_description,

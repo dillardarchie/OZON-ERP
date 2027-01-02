@@ -254,3 +254,37 @@ def test_review_never_overwrites_after_preview(api_client, platform, review_reco
     assert result.status_code == 409
     assert "保留原值" in result.json()["detail"]
     assert writes == []
+
+
+def test_visual_free_text_attribute_stays_unwritten_until_confirmation(api_client, platform, review_record, db_session, monkeypatch):
+    record, path = review_record
+    _, _, _, writes = platform
+    original_definitions = ozon_client.get_category_attributes
+
+    def definitions(category_id, type_id, **kwargs):
+        result = original_definitions(category_id, type_id, **kwargs)
+        result["result"].append({"id": 10097, "name": "Color text", "dictionary_id": 0, "type": "String"})
+        return result
+
+    monkeypatch.setattr(ozon_client, "get_category_attributes", definitions)
+    report = json.loads(record.report_after)
+    report["attributeCompletion"]["fields"].append({
+        "id": 10097, "name": "Color text", "status": "needs_review",
+        "source": "image:1", "evidence": "Red visible on the product body",
+        "fieldKind": "string", "proposedValue": "Red", "values": ["Red"], "dictionaryIds": [],
+    })
+    record.report_after = json.dumps(report)
+    db_session.commit()
+    text_path = path.removesuffix("10") + "10097"
+
+    preview = api_client.get(text_path)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["options"] == []
+    assert preview.json()["proposedValue"] == "Red"
+    assert writes == []
+
+    confirmed = api_client.post(text_path, json={"revision": preview.json()["revision"]})
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["status"] == "pending"
+    assert writes == [[{"offer_id": "offer-1", "attributes": [
+        {"id": 10097, "complex_id": 0, "values": [{"value": "Red"}]}]}]]
